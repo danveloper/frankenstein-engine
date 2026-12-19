@@ -1,0 +1,104 @@
+{
+  "providers": {
+    "frankenstein": {
+      "baseUrl": "http://127.0.0.1:8420/v1",
+      "api": "openai-completions",
+      "apiKey": "frankenstein-local",
+      "models": [
+        {
+          "id": "muse-glimmer-1.5-frankenstein",
+          "name": "Muse Glimmer 1.5 30B Frankenstein (6-Fabric + Vision + DFlash-2)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          },
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 262144,
+          "maxTokens": 32768,
+          "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsLongCacheRetention": false,
+            "maxTokensField": "max_tokens",
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai",
+            "supportsUsageInStreaming": true
+          }
+        },
+        {
+          "id": "muse-wonder-1.5-frankenstein",
+          "name": "Muse Wonder / Glimmer 1.5 30B Frankenstein (Alias)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          },
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 262144,
+          "maxTokens": 32768,
+          "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsLongCacheRetention": false,
+            "maxTokensField": "max_tokens",
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai",
+            "supportsUsageInStreaming": true
+          }
+        },
+        {
+          "id": "qwen4-35b-a3b-frankenstein",
+          "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + ANE + SSD PLE + MTP)",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 262144,
+          "maxTokens": 32768,
+          "compat": {
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai",
+            "supportsUsageInStreaming": true
+          }
+        }
+      ]
+    }
+  }
+}

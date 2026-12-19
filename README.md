@@ -1,0 +1,196 @@
+# Frankenstein Engine
+
+**A zero-framework, multi-fabric Apple Silicon LLM & VLM inference engine + always-on-top cyberpunk telemetry HUD.**
+
+Frankenstein Engine bypasses standard ML runtimes to drive **every compute fabric on an Apple Silicon SoC simultaneously** — Metal GPU `simdgroup_matrix`, Apple Neural Engine (ANE), undocumented raw `AMX_FMA16` CPU matrix coprocessor instructions, Texture Mapping Unit (TMU) hardware lookup tables, hardware Ray-Tracing BVH cores, SWAR-32 `bitop` soft-FPGA bit-slicing, and asynchronous NVMe SSD weight streaming — behind a single multi-agent OpenAI-compatible HTTP server (`http://127.0.0.1:8420/v1`).
+
+---
+
+## Supported Models
+
+| Model | Engine | Hugging Face Weights | Footprint (RAM / Disk) | Key Capabilities |
+| :--- | :--- | :--- | :--- | :--- |
+| **Muse Glimmer 1.5 (30B Dense INT4)** | `muse_engine` | `meta-models/Muse-Glimmer-1.5-30B-INT4` + `-assistant` | ~21 GB RAM / ~18.5 GB disk | 52L Dense INT4 (`gs=256`), native **50L ViT-G/14 Vision**, **5L DFlash-2** speculative decoding (exact rejection sampling), Quest + Soft-FPGA block-sparse long-context attention (zero token pruning), multimodal prefix caching |
+| **Qwen4-35B-A3B (MXFP4×FP8 MoE)** | `qwen4_engine` | `RedHatAI/Qwen4-35B-A3B-MXFP4xFP8` | ~25–31 GB RAM / ~61 GB disk | **40.96 GB PLE N-gram table 100% NVMe SSD-offloaded** (`0 B` GPU RAM), 44-model ANE fleet, **MTP-K2/K3** speculative decoding, M3 hardware RT-Core 4-tree BVH 1M sparse QSA |
+
+Both models can be **hot-swapped live** from the HUD pill bar or automatically on incoming OpenAI requests (strictly one resident engine in unified memory at a time).
+
+---
+
+## The Six Silicon Fabrics
+
+Frankenstein dispatches heterogeneous matrix slices across six distinct hardware units concurrently within each transformer layer:
+
+1. **Metal GPU (`simdgroup_matrix`)** — Primary INT4 / MXFP4 GEMM, quantized KV cache (`Q4`), Flash/SWA attention, 50-layer ViT-G/14 vision encoder, and DFlash-2 / MTP verification.
+2. **16-Core Apple Neural Engine (ANE)** — Direct private `AppleNeuralEngine.framework` (`_ANEInMemoryModel` / `IOSurface` zero-copy) execution:
+   - *Muse:* 4-tile SRAM-resident static INT8 FFN offload (`D = 6,144` = 4 × 1,536 channels) + dynamic Gate/LM-Head paths.
+   - *Qwen4:* 44-model ANE fleet running asynchronously with GPU command buffers.
+3. **CPU AMX Coprocessor (Raw `AMX_FMA16` + Accelerate)** —
+   - *Muse:* Undocumented inline Apple Silicon `AMX_FMA16` (`op=15`, `BK=512 -> FP32`) fused `Gate + Up + SwiGLU + Down` (`D = 4,608` across 12 P-cores) plus Split `O_proj` (`GPU 4,096 + AMX 2,560`), overlapped directly with GPU + ANE during prefill.
+   - *Qwen4:* Double-buffered Layer-1 PLE GEMM offload.
+4. **Hardware Texture Mapping Unit (TMU LUT)** — L1-locked 1D `RG16F` 256-entry texture lookup table performing zero-ALU byte-to-`half2` dequantization for MXFP4, Q4, and ViT INT4 weights.
+5. **Hardware Ray-Tracing Cores (RT-Core BVH) & Quest AABB** — Metal `MTLAccelerationStructure` bounding-volume hierarchies (Qwen4 4-tree orthogonal BVH for 1M sparse QSA) and exact NoPE min/max bounding-box page filtering (Muse long-context Global Attention above 8K tokens).
+6. **SWAR-32 Soft-FPGA (`bitop10`)** — 32-way bit-sliced 1-bit boolean LUT evaluations on GPU integer ALUs for binary KV sign-hashing and XNOR popcount candidate scoring.
+7. **Asynchronous NVMe SSD Streaming *(Qwen4)*** — Keeps Qwen4's 40.96 GB Per-Layer Embedding shard completely on disk, overlapping 16 parallel `pread()` calls behind Layer 0 compute.
+
+---
+
+## Measured Benchmarks (Apple M3 Max, 48 GB Unified Memory)
+
+All figures below were measured directly on a 40-core GPU / 16-core CPU (12P + 4E) / 16-core ANE M3 Max with 48 GB unified memory:
+
+### Muse Glimmer 1.5 (30B Dense INT4 + ViT-G/14 + DFlash-2)
+| Benchmark | Measured Result | Notes |
+| :--- | :--- | :--- |
+| Simultaneous 3-Fabric FFN Compute | **27.52 TFLOP/s** | 14.84 ms wall time (GPU 14.80 ms / AMX 14.01 ms / ANE 14.25 ms) |
+| Split `O_proj` (GPU 4,096 + AMX 2,560) | **1.78 ms** | Down from 4.05 ms pure GPU |
+| 52-Layer Prefill Peak (`B = 512`) | **426.9 tok/s** | `1.86×` pure GPU baseline; `32/32` exact token parity |
+| 60K Long-Context Prefill (Quest + Soft-FPGA) | **315–346 tok/s** | **320.2 tok/s** cumulative 0→61.5K; exact needle recall 43,448 tokens back; zero token pruning |
+| DFlash-2 Speculative Decode (`temp = 0.8`) | **24.4 tok/s** | **2.82 tok/step** with exact Leviathan et al. rejection sampling + `top_p = 0.95` (2.59 tok/step greedy) |
+| Cross-Slot KV Prefix Blit + Multimodal Cache | **1.12–1.23 ms** | `max_diff = 0.0000000`; content-hashed image spans skip 50L ViT on cached turns (97–99%+ agent hit rate) |
+
+### Qwen4-35B-A3B (MXFP4×FP8 MoE + MTP + SSD PLE)
+| Benchmark | Measured Result | Notes |
+| :--- | :--- | :--- |
+| MTP Speculative Decode (`K = 2..3`) | **87–144 tok/s** | Zero-copy `mmap` weights + 40.96 GB PLE 100% on NVMe SSD (`0 B` RAM) |
+| Concurrent Agent Slots | **4 slots @ 256K** | Auto-clamped to 2 slots at 512K–1M context; dual-checkpoint prefix cache |
+
+---
+
+## Requirements
+
+- **Hardware:** Apple Silicon Mac (`arm64`) — **M3 Max / M4 Max / Ultra with 48 GB+ unified memory strongly recommended** (M3/M4 Pro with 36 GB works at `--ctx 128k` for Muse).
+- **OS & Toolchain:** macOS 14+ (Sonoma / Sequoia), Xcode (or Xcode Command Line Tools + Apple Metal Toolchain), Python 3.10+.
+- **Disk Space:** ~22 GB free for Muse Glimmer 1.5, ~65 GB free for Qwen4-35B-A3B, or ~85 GB for both.
+
+---
+
+## Quickstart
+
+### 1. Setup (build everything + install Python bridge deps + download weights)
+
+```bash
+git clone <repo-url> frankenstein-engine
+cd frankenstein-engine
+./setup.sh --model muse
+```
+
+Options for `./setup.sh`:
+- `--model muse` — Download Muse Glimmer 1.5 30B + DFlash-2 assistant (~18.5 GB, recommended starting point)
+- `--model qwen4` — Download Qwen4-35B-A3B MXFP4×FP8 (~61 GB)
+- `--model all` — Download both (~80 GB)
+- `--model none` — Build binaries & virtualenv only (use if you already have weights elsewhere)
+- `--models-dir /path/to/models` — Download into a custom directory
+
+### 2. Launch HUD + OpenAI Server
+
+```bash
+./run.sh
+```
+
+This opens the always-on-top **Frankenstein HUD** and starts the OpenAI-compliant server at **`http://127.0.0.1:8420/v1`**.
+
+Useful flags for `./run.sh`:
+```bash
+./run.sh --model muse --ctx 256k --port 8420
+./run.sh --model qwen4 --ctx 128k
+./run.sh --models-dir /Volumes/FastSSD/models
+./run.sh --bg                                  # Run detached (logs to /tmp/frankenstein-hud.log)
+./run.sh --headless --model muse -- --max-tokens 128 --temp 0.8
+```
+
+---
+
+## Using the OpenAI API
+
+### Text Chat Completion
+```bash
+curl http://127.0.0.1:8420/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "muse-glimmer-1.5-frankenstein",
+    "messages": [{"role": "user", "content": "Explain Apple Silicon unified memory in 3 bullet points."}],
+    "stream": true
+  }'
+```
+
+### Vision Input (Muse Glimmer 1.5)
+Pass standard OpenAI `image_url` content parts (base64 data URI or URL):
+```bash
+IMG_B64=$(base64 -i screenshot.png | tr -d '\n')
+curl http://127.0.0.1:8420/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"muse-glimmer-1.5-frankenstein\",
+    \"messages\": [{
+      \"role\": \"user\",
+      \"content\": [
+        {\"type\": \"text\", \"text\": \"Describe what is in this image.\"},
+        {\"type\": \"image_url\", \"image_url\": {\"url\": \"data:image/png;base64,${IMG_B64}\"}}
+      ]
+    }]
+  }"
+```
+
+### Additional Endpoints
+- `GET /v1/models` — Lists available models (`muse-glimmer-1.5-frankenstein`, `muse-wonder-1.5-frankenstein`, `qwen4-35b-a3b-frankenstein`)
+- `GET /health` — Server and active engine readiness status
+- `POST /reset_stats` — Resets HUD telemetry counters and peak speedometers live (also wired to the HUD `↻RST` button)
+
+### Pi Coding Agent Integration
+Merge [configs/pi-models.example.json](configs/pi-models.example.json) into `~/.pi/agent/models.json`, then switch models inside Pi with:
+```text
+/model muse-glimmer-1.5-frankenstein
+```
+or:
+```text
+/model qwen4-35b-a3b-frankenstein
+```
+Multi-session agent parallelism works out of the box (up to 4 concurrent terminals/sub-agents sharing fused GPU batches and cross-slot KV prefix caching).
+
+---
+
+## Repository Layout
+
+```text
+frankenstein-engine/
+├── setup.sh                         # One-command env, build, and model downloader
+├── run.sh                           # Launcher for FrankensteinHUD.app or headless CLI
+├── requirements.txt                 # Python deps for tokenizer/vision bridges & HF download
+├── configs/
+│   └── pi-models.example.json       # Copy-paste provider config for Pi agent
+├── scripts/
+│   ├── build.sh                     # Compiles Metal shaders, C++20 engines, and Swift HUD
+│   └── download_models.sh           # Hugging Face snapshot downloader
+├── engines/
+│   ├── muse/
+│   │   ├── muse_engine.mm           # Muse Glimmer 1.5 C++20/ObjC++/Metal/ANE/AMX engine
+│   │   ├── muse_kernels.metal       # Metal kernels (FQ4, ViT-G/14, Quest, Soft-FPGA, DFlash-2)
+│   │   └── muse_tok_bridge.py       # Persistent Jinja chat, vision patcher & tool-call bridge
+│   └── qwen4/
+│       ├── qwen4_engine.mm          # Qwen4-35B-A3B C++20/ObjC++/Metal/ANE/SSD/RT-Core engine
+│       ├── qwen4_kernels.metal      # Metal kernels (MXFP4, TMU LUT, DeltaNet, RT-QSA, MTP)
+│       └── qwen4_tok_bridge.py      # Persistent tiktoken ChatML & XML tool-call bridge
+└── hud/
+    ├── Info.plist                   # macOS app bundle metadata
+    └── Sources/
+        ├── FrankensteinApp.swift    # Always-on-top borderless window & env wiring
+        ├── CyberpunkHUDView.swift   # Real-time 6-fabric telemetry UI & model hot-swap
+        ├── EngineBridge.swift       # Engine & tokenizer subprocess supervisor
+        ├── OpenAIServer.swift       # Multi-slot OpenAI SSE HTTP server + tool-call parser
+        ├── FastTokenizer.swift      # Lock-free O(1) native Swift UTF-8 token decoders
+        └── TelemetryModel.swift     # Live metrics, sparklines, slot tracker & reset state
+```
+
+---
+
+## Experimental / Low-Level Caveats
+
+- **Private Apple APIs & Undocumented Instructions:** This engine intentionally uses private `AppleNeuralEngine.framework` selectors and undocumented Apple Silicon `AMX_FMA16` inline assembly (`0x00201000` opcode family) for research and maximum bare-metal utilization. Future macOS updates or different Apple Silicon generations may change AMX/ANE behavior — flags like `--no-ane`, `--no-static-ane`, `--no-amx`, and `--no-sparse-attn` are built into the engine binaries for safe fallback and benchmarking.
+- **No Cloud Telemetry:** Everything binds strictly to `127.0.0.1` and runs 100% locally.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

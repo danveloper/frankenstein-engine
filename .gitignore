@@ -1,0 +1,28 @@
+# Build outputs & compiled artifacts
+build/
+*.metallib
+*.air
+*.o
+*.dSYM/
+*.app/
+
+# Downloaded model weights & tokenizer caches
+models/
+*.safetensors
+*.gguf
+*.bin
+*.musv
+tiktoken.model
+
+# Python virtualenvs & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# macOS / editor noise
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

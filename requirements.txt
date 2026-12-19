@@ -1,0 +1,6 @@
+tokenizers>=0.20.0
+jinja2>=3.1.0
+pillow>=10.0.0
+numpy>=1.26.0
+tiktoken>=0.7.0
+huggingface_hub>=0.26.0
