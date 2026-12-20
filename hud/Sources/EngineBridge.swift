@@ -13,6 +13,7 @@ struct EncodeChatResult: Sendable {
     let nTokens: Int
     let imgFile: String?
     let nVisTokens: Int
+    let startsInThink: Bool?
 }
 
 final class EngineBridge: @unchecked Sendable {
@@ -401,7 +402,8 @@ final class EngineBridge: @unchecked Sendable {
               let nToks = resp["n_tokens"] as? Int else { return nil }
         let imgFile = (resp["img_file"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let nVis = (resp["n_vis_tokens"] as? Int) ?? 0
-        return EncodeChatResult(nTokens: nToks, imgFile: imgFile, nVisTokens: nVis)
+        let startsInThink = resp["starts_in_think"] as? Bool
+        return EncodeChatResult(nTokens: nToks, imgFile: imgFile, nVisTokens: nVis, startsInThink: startsInThink)
     }
 
     func encodeRaw(model: FrankensteinModel, prompt: String, outFile: String) -> Int? {

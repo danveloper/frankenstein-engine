@@ -1028,9 +1028,11 @@ final class OpenAIServer: @unchecked Sendable {
         let defaultTemp: Double = (resolvedModel == .nemotron3) ? 1.0 : (resolvedModel == .muse15 ? 0.8 : 0.0)
         let temp = (bodyObj["temperature"] as? Double) ?? defaultTemp
         let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .qwen4 ? 20 : 64)
+        let chatTemplateKwargs = bodyObj["chat_template_kwargs"] as? [String: Any]
         let reasoningEffort = (bodyObj["reasoning_effort"] as? String)
             ?? ((bodyObj["reasoning"] as? [String: Any])?["effort"] as? String)
-        let enableThinking = (bodyObj["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool
+            ?? (chatTemplateKwargs?["reasoning_effort"] as? String)
+        let enableThinking = (chatTemplateKwargs?["enable_thinking"] as? Bool)
             ?? (bodyObj["enable_thinking"] as? Bool)
         let includeUsage = ((bodyObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? true
 
@@ -1074,10 +1076,15 @@ final class OpenAIServer: @unchecked Sendable {
         defer { writer.stopWatchdog() }
 
         // Qwen4 / Nemotron Cascade-3 XML <think> + <tool_call> state
-        // Cascade-3 chat_template defaults enable_thinking=True and appends "<think>" unless disabled!
-        var inThink = (resolvedModel == .nemotron3)
-            ? ((enableThinking != false) && (reasoningEffort != "off"))
-            : ((enableThinking == true) || (reasoningEffort != nil && reasoningEffort != "off"))
+        // Prefer the tokenizer bridge's authoritative starts_in_think flag so stream routing
+        // always matches whether the prompt ended with `<think>` vs `<think></think>`.
+        let effLower = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effortIsOff = (effLower == "off" || effLower == "none" || effLower == "disabled" || effLower == "false" || effLower == "0")
+        var inThink = encRes.startsInThink ?? (
+            (resolvedModel == .nemotron3)
+                ? ((enableThinking != false) && !effortIsOff)
+                : ((enableThinking == true) || (enableThinking != false && effLower != nil && !effortIsOff))
+        )
         var inToolCall = false
         var textDec = StreamingUTF8Decoder()
         var thinkDec = StreamingUTF8Decoder()

@@ -81,6 +81,15 @@
           "id": "qwen4-35b-a3b-frankenstein",
           "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + 27L Vision + ANE + SSD PLE + MTP)",
           "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
           "input": [
             "text",
             "image"
@@ -94,6 +103,11 @@
           "contextWindow": 262144,
           "maxTokens": 32768,
           "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsLongCacheRetention": false,
+            "maxTokensField": "max_tokens",
             "sendSessionAffinityHeaders": true,
             "sessionAffinityFormat": "openai",
             "supportsUsageInStreaming": true

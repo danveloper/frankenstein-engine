@@ -177,9 +177,10 @@ def main():
                 msgs = normalize_messages(req.get("messages", []))
                 tools = req.get("tools") or []
                 enable_thinking = req.get("enable_thinking", None)
-                reasoning_effort = req.get("reasoning_effort", None)
+                raw_effort = req.get("reasoning_effort", None)
+                reasoning_effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
                 if enable_thinking is None:
-                    enable_thinking = (reasoning_effort != "off")
+                    enable_thinking = (reasoning_effort not in ("off", "none", "disabled", "false", "0"))
                 try:
                     rendered = tpl.render(
                         messages=msgs,
@@ -214,7 +215,7 @@ def main():
                 out_file = req["out_file"]
                 with open(out_file, "wb") as bf:
                     bf.write(struct.pack(f"<{len(ids)}I", *ids))
-                resp = {"ok": True, "n_tokens": len(ids)}
+                resp = {"ok": True, "n_tokens": len(ids), "starts_in_think": bool(enable_thinking)}
             elif op == "encode_raw":
                 ids = tk.encode(req.get("prompt", ""), add_special_tokens=False).ids
                 out_file = req["out_file"]

@@ -373,14 +373,29 @@ def main():
                 msgs = normalize_messages(req.get("messages", []))
                 tools = req.get("tools") or None
                 enable_thinking = req.get("enable_thinking", None)
-                reasoning_effort = req.get("reasoning_effort", None)
-                # Default to off unless caller asked for reasoning_effort or enable_thinking=True
-                if enable_thinking is None and reasoning_effort is None:
-                    enable_thinking = False
-                if reasoning_effort in ("minimal", "medium"):
-                    reasoning_effort = "low" if reasoning_effort == "minimal" else "high"
-                if reasoning_effort not in (None, "off", "low", "high", "xhigh"):
+                raw_effort = req.get("reasoning_effort", None)
+                reasoning_effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
+                # Normalize synonyms to Qwen4's exact 4 native levels: ("off", "low", "high", "xhigh")
+                if reasoning_effort in ("none", "disabled", "false", "0"):
+                    reasoning_effort = "off"
+                elif reasoning_effort == "minimal":
                     reasoning_effort = "low"
+                elif reasoning_effort == "medium":
+                    reasoning_effort = "high"
+                elif reasoning_effort == "max":
+                    reasoning_effort = "xhigh"
+                # Resolve enable_thinking + reasoning_effort cleanly so Qwen4ChatEncoder never raises on conflicts
+                if enable_thinking is False:
+                    reasoning_effort = "off"
+                elif enable_thinking is True:
+                    if reasoning_effort in (None, "off"):
+                        reasoning_effort = "high"
+                elif reasoning_effort is None:
+                    # Default to off unless caller requested thinking
+                    reasoning_effort = "off"
+                if reasoning_effort not in ("off", "low", "high", "xhigh"):
+                    reasoning_effort = "high"
+                starts_in_think = (reasoning_effort != "off")
                 # Reorder consecutive tool results before harvesting images so image order matches emitted pads 1:1
                 ordered_msgs = chat_enc._reorder_tool_results(msgs) if hasattr(chat_enc, "_reorder_tool_results") else msgs
                 img_srcs = harvest_image_sources(ordered_msgs)
@@ -395,12 +410,13 @@ def main():
                         ordered_msgs,
                         tools,
                         add_generation_prompt=True,
-                        enable_thinking=enable_thinking,
+                        enable_thinking=None,
                         reasoning_effort=reasoning_effort,
                         preserve_thinking=True,
                     )
                 except Exception:
                     # Fallback safe ChatML render if exotic message shape
+                    starts_in_think = False
                     parts = []
                     for m in ordered_msgs:
                         c = m.get("content", "")
@@ -431,6 +447,8 @@ def main():
                     "n_tokens": len(ids),
                     "img_file": img_file,
                     "n_vis_tokens": sum(per_image_counts),
+                    "starts_in_think": starts_in_think,
+                    "reasoning_effort": reasoning_effort,
                 }
             elif op == "encode_raw":
                 ids = tk.encode(req.get("prompt", ""), allowed_special="all")
