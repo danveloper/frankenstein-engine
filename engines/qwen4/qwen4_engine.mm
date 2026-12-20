@@ -35,6 +35,7 @@
 #include <deque>
 #include <functional>
 #include "../common/hw_profile.h"
+#include "../common/prompt_reflex.h"
 
 // ============================================================================
 // Pure C++ / Objective-C++ / Metal Inference Engine for
@@ -8200,6 +8201,9 @@ public:
         uint32_t prevRefreshPos = 0;
         uint32_t dynMtpK = 2;
         double   mtpAcceptEma = 0.85;
+        frank::PromptSuffixDrafter suffixDrafter;
+        frank::AdaptiveKController adaptiveK;
+        frank::AdaptiveKController::Route lastRoute = frank::AdaptiveKController::Route::Model;
         uint64_t reqDrafted = 0, reqAccepted = 0, reqCycles = 0, reqMtpGenToks = 0;
         std::chrono::high_resolution_clock::time_point pfStart, dcStart;
         double reqPfMs = 0.0, reqPfTps = 0.0, lastSlotTps = 0.0;
@@ -8256,6 +8260,7 @@ public:
     };
 
     std::vector<SessionSlot> daemonSlots;
+    frank::AdaptiveKController reflexCalib;
     int boundSlotIdx = 0;
 
     // Layer-sliced T=1024 interleaved prefill + double-buffered SSD+2xAMX state!
@@ -10568,6 +10573,8 @@ public:
                 else if (sl.isPrefilling) stStr = "PREFILL";
                 else if (decCnt == 2 && useMtp && sl.mtpSynced) stStr = "FUSED-K1";
                 else if (decCnt >= 2) stStr = "FUSED";
+                else if (sl.lastRoute == frank::AdaptiveKController::Route::Copy) stStr = "COPY-K" + std::to_string(sl.dynMtpK);
+                else if (sl.lastRoute == frank::AdaptiveKController::Route::Mono) stStr = "MONO";
                 else stStr = "MTP-K" + std::to_string(sl.dynMtpK);
                 if (i > 0) js << ",";
                 js << "{\"id\":" << i
@@ -10599,6 +10606,15 @@ public:
             int decSteps = std::max(1, sl.generated - 1);
             double reqDecTps = (dcMs > 0.01 && sl.generated > 1) ? (decSteps * 1000.0 / dcMs) : 0.0;
             if (sl.generated > 1) lastDecodeTps = reqDecTps;
+            if (sl.adaptiveK.copySteps > 0 || sl.adaptiveK.monoSteps > 0) {
+                std::cerr << "[Qwen4 Reflex] req=" << sl.reqId
+                          << " copy=" << sl.adaptiveK.copySteps << " (" << sl.adaptiveK.copyAccepted << "/" << sl.adaptiveK.copyDrafted << ")"
+                          << " mtp=" << sl.adaptiveK.modelSteps
+                          << " mono=" << sl.adaptiveK.monoSteps
+                          << " costMs=[0:" << std::fixed << std::setprecision(1) << reflexCalib.costMs[0]
+                          << " m3:" << reflexCalib.costMs[3] << " c3:" << reflexCalib.copyCostMs[3]
+                          << " c6:" << reflexCalib.copyCostMs[6] << "]\n";
+            }
             {
                 std::lock_guard<std::mutex> olk(outMtx);
                 std::cout << "DONE " << sl.reqId << " " << reason << " " << sl.totalPromptToks << " "
@@ -10853,6 +10869,17 @@ public:
                 sl.mtpK = std::max(1u, std::min(6u, std::max(req.mtpK, defaultMtpK)));
                 sl.dynMtpK = std::min<uint32_t>(sl.mtpK, 3u);
                 sl.mtpAcceptEma = 0.85;
+                // Sync shared box-level silicon calibration into this slot's AdaptiveK controller
+                sl.adaptiveK.costMs      = reflexCalib.costMs;
+                sl.adaptiveK.copyCostMs  = reflexCalib.copyCostMs;
+                sl.adaptiveK.pricedRound = reflexCalib.pricedRound;
+                sl.adaptiveK.rounds      = reflexCalib.rounds;
+                sl.adaptiveK.accHits     = reflexCalib.accHits;
+                sl.adaptiveK.accTrials   = reflexCalib.accTrials;
+                sl.adaptiveK.copySteps = 0; sl.adaptiveK.copyDrafted = 0; sl.adaptiveK.copyAccepted = 0;
+                sl.adaptiveK.monoSteps = 0; sl.adaptiveK.modelSteps  = 0;
+                sl.adaptiveK.beginRequest(0.75f, 0.78f);
+                sl.lastRoute = (useMtp ? frank::AdaptiveKController::Route::Model : frank::AdaptiveKController::Route::Mono);
                 sl.generated = 0;
                 sl.totalPromptToks = (int)promptIds.size();
                 sl.genPromptBoundary = reqGenBoundary;
@@ -11167,8 +11194,30 @@ public:
                     if (quitFlag.load(std::memory_order_relaxed)) break;
                     if (burst > 0 && hasPendingReq()) break;
 
-                    if (useMtp && sl.mtpSynced) {
-                        uint32_t K = std::min<uint32_t>(sl.dynMtpK, (uint32_t)std::max(1, maxG - sl.generated));
+                    // 1. Zero-cost (<0.3 us) O(1) Prompt-Suffix Copy-Drafter + Measured-Cost AdaptiveK Arbiter
+                    uint32_t maxRemDrafts = (maxG > sl.generated + 1) ? (uint32_t)(maxG - sl.generated - 1) : 0u;
+                    uint32_t maxCopyK = std::min<uint32_t>(6u, maxRemDrafts);
+                    uint32_t copyDraft[8] = {0};
+                    uint32_t copyGram = 0u;
+                    uint32_t copyLen = (maxCopyK >= 2u)
+                        ? sl.suffixDrafter.propose(sl.tokens, sl.nextTok, maxCopyK, copyDraft, &copyGram,
+                                                   sl.adaptiveK.copyAlpha() >= 0.45f)
+                        : 0u;
+
+                    frank::AdaptiveKController::Input akIn;
+                    akIn.maxModelK     = (useMtp && sl.mtpSynced) ? std::min<uint32_t>(6u, sl.mtpK) : 0u;
+                    akIn.baseModelK    = std::min<uint32_t>(3u, akIn.maxModelK);
+                    akIn.fixedModelK   = false;
+                    akIn.maxCopyK      = maxCopyK;
+                    akIn.copyLen       = copyLen;
+                    akIn.copyMatchGram = copyGram;
+                    akIn.maxDrafts     = maxRemDrafts;
+                    auto akChoice = sl.adaptiveK.decide(akIn);
+                    sl.lastRoute = akChoice.route;
+
+                    if (akChoice.route == frank::AdaptiveKController::Route::Model && akChoice.k >= 1u && useMtp && sl.mtpSynced) {
+                        uint32_t K = akChoice.k;
+                        sl.dynMtpK = K;
                         lastMtpK = K;
                         uint32_t draftToks[8] = {0};
                         double mtpMs = 0.0, verMs = 0.0;
@@ -11230,31 +11279,119 @@ public:
                         cumMtpDrafted += K; cumMtpAccepted += numAccept;
                         winWallMs += cyMs; winGpuMs += (mtpMs + verMs); winToks += emittedThisCycle; winCycs++;
 
-                        // Adaptive K controller: EWMA acceptance rate selects optimal K in {1, 2, 3}
-                        // (drops to K=1 on very high-entropy prose where draft 2+ misses, stays K=3 on code/JSON!)
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, K, numAccept, (float)cyMs });
                         double stepRate = (double)numAccept / (double)std::max(1u, K);
                         sl.mtpAcceptEma = 0.80 * sl.mtpAcceptEma + 0.20 * stepRate;
-                        uint32_t maxK = std::max(1u, std::min(3u, sl.mtpK));
-                        if (sl.mtpAcceptEma >= 0.65 && maxK >= 3u) sl.dynMtpK = 3u;
-                        else if (sl.mtpAcceptEma >= 0.35 && maxK >= 2u) sl.dynMtpK = 2u;
-                        else sl.dynMtpK = 1u;
 
                         sl.prevRefreshPos = sl.mtpPos + 1u;
                         sl.prevNumAccept  = numAccept;
                         curHidIdx         = numAccept;
                         sl.pos    += (numAccept + 1u);
                         sl.mtpPos += (numAccept + 1u);
-                    } else {
-                        // Direct B=1 fallback (if MTP disabled)
-                        double gMs = 0.0;
+                    } else if (akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 1u) {
+                        // ZERO-COST PROMPT-SUFFIX COPY SPECULATION (skips MTP draft pass completely, verifies K=2..6!)
+                        uint32_t K = std::min<uint32_t>(akChoice.k, copyLen);
+                        sl.dynMtpK = K;
+                        lastMtpK = K;
+                        double mtpSyncMs = 0.0, verMs = 0.0;
                         auto cy0 = std::chrono::high_resolution_clock::now();
+
+                        // Keep bMtpKCache 100% contiguous (KV-only ~0.15ms) so seamless .copy <-> .model switching stays bit-exact!
+                        if (useMtp && sl.mtpSynced) {
+                            auto s0 = std::chrono::high_resolution_clock::now();
+                            if (sl.prevNumAccept > 0) {
+                                runMtpPrefillExtend(sl.prevAcceptedToks, sl.prevNumAccept, sl.prevRefreshPos, curHidBuf);
+                                sl.prevNumAccept = 0;
+                            }
+                            copyHyperSlot(curHidBuf, curHidIdx, sl.bSavedHyper0, 0);
+                            runMtpPrefillExtend(&sl.nextTok, 1u, sl.mtpPos, sl.bSavedHyper0);
+                            mtpSyncMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s0).count();
+                        }
+
+                        uint32_t B = K + 1u;
+                        uint32_t verIn[8] = { sl.nextTok, copyDraft[0], copyDraft[1], copyDraft[2], copyDraft[3], copyDraft[4], copyDraft[5], 0 };
+                        uint32_t targetOut[8] = {0}, outSlots[8] = {0};
+                        NgramSnapshot ngSnaps[8];
+                        if (B <= 4u) {
+                            forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                            curHidBuf = bHyperState;
+                        } else {
+                            forwardBatchSpec8(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                            curHidBuf = bMsHyper;
+                        }
+
+                        uint32_t numAccept = 0;
+                        {
+                            std::lock_guard<std::mutex> olk(outMtx);
+                            while (numAccept < K && copyDraft[numAccept] == targetOut[numAccept]) {
+                                uint32_t tok = copyDraft[numAccept];
+                                sl.prevAcceptedToks[numAccept] = tok;
+                                numAccept++;
+                                if (sl.generated < maxG) {
+                                    sl.generated++; totalToksGen++;
+                                    if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
+                                    std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                                }
+                            }
+                        }
+                        sl.tokens.push_back(sl.nextTok);
+                        for (uint32_t a = 0; a < numAccept; a++) sl.tokens.push_back(copyDraft[a]);
+
+                        commitSpeculativeState(outSlots, B, numAccept);
+                        if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
+                        if (numAccept > 0u) recordDraftTokens(copyDraft, numAccept);
+
+                        uint32_t emittedThisCycle = numAccept;
+                        if (!sl.hitEos && sl.generated < maxG) {
+                            sl.nextTok = targetOut[numAccept];
+                            recordDraftTokens(&sl.nextTok, 1u);
+                            sl.generated++; totalToksGen++; emittedThisCycle++;
+                            if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
+                                sl.hitEos = true;
+                            } else {
+                                std::lock_guard<std::mutex> olk(outMtx);
+                                std::cout << "TOK " << sl.reqId << " " << sl.nextTok << " T\n";
+                            }
+                        }
+                        { std::lock_guard<std::mutex> olk(outMtx); std::cout << std::flush; }
+
+                        double cyMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - cy0).count();
+                        sl.reqDrafted += K; sl.reqAccepted += numAccept; sl.reqCycles++; sl.reqMtpGenToks += emittedThisCycle;
+                        cumMtpDrafted += K; cumMtpAccepted += numAccept;
+                        winWallMs += cyMs; winGpuMs += (mtpSyncMs + verMs); winToks += emittedThisCycle; winCycs++;
+
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, K, numAccept, (float)cyMs });
+
+                        if (useMtp && sl.mtpSynced) {
+                            sl.prevRefreshPos = sl.mtpPos + 1u;
+                            sl.prevNumAccept  = numAccept;
+                            sl.mtpPos        += (numAccept + 1u);
+                        }
+                        curHidIdx = numAccept;
+                        sl.pos   += (numAccept + 1u);
+                    } else {
+                        // Direct B=1 Mono decode (K=0 parked by AdaptiveK, or MTP disabled)
+                        double gMs = 0.0, mtpSyncMs = 0.0;
+                        auto cy0 = std::chrono::high_resolution_clock::now();
+                        if (useMtp && sl.mtpSynced) {
+                            auto s0 = std::chrono::high_resolution_clock::now();
+                            if (sl.prevNumAccept > 0) {
+                                runMtpPrefillExtend(sl.prevAcceptedToks, sl.prevNumAccept, sl.prevRefreshPos, curHidBuf);
+                                sl.prevNumAccept = 0;
+                            }
+                            copyHyperSlot(curHidBuf, curHidIdx, sl.bSavedHyper0, 0);
+                            runMtpPrefillExtend(&sl.nextTok, 1u, sl.mtpPos, sl.bSavedHyper0);
+                            mtpSyncMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s0).count();
+                        }
                         uint32_t outT[4] = {0}, outS[4] = {0};
                         uint32_t fed = sl.nextTok;
                         forwardBatch(&fed, 1, sl.pos, false, true, outT, outS, nullptr, &gMs);
                         curHidBuf = bHyperState;
                         sl.tokens.push_back(fed);
                         sl.pos++;
+                        if (useMtp && sl.mtpSynced) sl.mtpPos++;
                         sl.nextTok = outT[0];
+                        recordDraftTokens(&sl.nextTok, 1u);
                         sl.generated++; totalToksGen++;
                         if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
                             sl.hitEos = true;
@@ -11263,8 +11400,17 @@ public:
                             std::cout << "TOK " << sl.reqId << " " << sl.nextTok << " T\n" << std::flush;
                         }
                         double cyMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - cy0).count();
-                        winWallMs += cyMs; winGpuMs += gMs; winToks++; winCycs++; curHidIdx = 0;
+                        winWallMs += cyMs; winGpuMs += (mtpSyncMs + gMs); winToks++; winCycs++; curHidIdx = 0;
+                        sl.reqCycles++; sl.reqMtpGenToks++;
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)cyMs });
                     }
+                    // Sync measured silicon costs back to shared engine calibration
+                    reflexCalib.costMs      = sl.adaptiveK.costMs;
+                    reflexCalib.copyCostMs  = sl.adaptiveK.copyCostMs;
+                    reflexCalib.pricedRound = sl.adaptiveK.pricedRound;
+                    reflexCalib.rounds      = sl.adaptiveK.rounds;
+                    reflexCalib.accHits     = sl.adaptiveK.accHits;
+                    reflexCalib.accTrials   = sl.adaptiveK.accTrials;
                     // Emit live HUD telemetry every 4 cycles without breaking out / draining Metal CBs!
                     if (winCycs >= 4u && burst + 1 < maxBurst && !sl.hitEos && sl.generated < maxG) {
                         if ((sl.reqCycles % 16ULL) < winCycs) runSoftFpgaSignHash(sl.pos);

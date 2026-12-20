@@ -57,6 +57,7 @@
 #include <unordered_map>
 #include <vector>
 #include "../common/hw_profile.h"
+#include "../common/prompt_reflex.h"
 
 // ============================================================================
 // Model Constants (Nemotron-Labs-Cascade-3-30B-A3B)
@@ -938,6 +939,10 @@ struct NemSlot {
     std::vector<uint32_t> promptToks;
     std::vector<uint32_t> historyToks;
     NgramIndex ngram;
+    frank::PromptSuffixDrafter reflexDrafter;
+    frank::AdaptiveKController adaptiveK;
+    frank::AdaptiveKController::Route lastRoute = frank::AdaptiveKController::Route::Mono;
+    uint32_t lastSpecK = 0;
     float e3AccEma = 0.45f;
     float ngAccEma = 0.50f;
     uint32_t pos = 0;
@@ -1087,14 +1092,17 @@ struct NemotronEngine {
     double profDraftMs = 0.0, profVerifyMs = 0.0, profPostMs = 0.0;
     uint64_t profSpecCalls = 0;
 
-    // Pipelined deferred post-verify (Mamba fixup + EAGLE KV refresh) overlapped into next step's draft CB!
+    // Pipelined deferred post-verify (Mamba fixup + optional EAGLE KV refresh) overlapped into next step!
     struct PendingSpecPost {
         bool active = false;
         int slotId = 0;
         uint32_t K = 0;
         uint32_t nAcc = 0;
         uint32_t startPos = 0;
+        bool doEagle = false;
     } pendingPost;
+    frank::AdaptiveKController reflexCalib;
+    uint32_t lastCopySpecK = 0;
 
     // EAGLE-3 1-Layer Speculative Draft Head (Quantized 8-bit gs=64 -> ~222 MB, ~0.55 ms/draft!)
     bool eagleReady = false;
@@ -1763,6 +1771,7 @@ struct NemotronEngine {
     // Mamba-2 State Reset & Blit Checkpoint Helpers (<0.15ms!)
     // ========================================================================
     void zeroSlotMambaState(int slotId) {
+        if (pendingPost.active && pendingPost.slotId == slotId) pendingPost.active = false;
         size_t oneConv = (size_t)NEM_N_MAMBA * 3ULL * MAMBA_CONV_DIM * 4ULL;
         size_t oneSsm  = (size_t)NEM_N_MAMBA * MAMBA_NH * MAMBA_HD * MAMBA_N * 4ULL;
         memset((uint8_t *)bConvStates.contents + (size_t)slotId * oneConv, 0, oneConv);
@@ -2958,7 +2967,7 @@ struct NemotronEngine {
         }
     }
 
-    // Flush deferred post-verify Mamba fixup + EAGLE-3 KV refresh (called only on stop/cancel/slot-switch!)
+    // Flush deferred post-verify Mamba fixup + optional EAGLE-3 KV refresh (called on next forward/stop/cancel/slot-switch!)
     void flushPendingSpecPost() {
         if (!pendingPost.active) return;
         PendingSpecPost pp = pendingPost;
@@ -2966,6 +2975,7 @@ struct NemotronEngine {
         uint32_t nCommitted = pp.nAcc + 1u;
         size_t oneConv = (size_t)NEM_N_MAMBA * 3ULL * MAMBA_CONV_DIM * 4ULL;
         size_t oneSsm  = (size_t)NEM_N_MAMBA * MAMBA_NH * MAMBA_HD * MAMBA_N * 4ULL;
+        bool doEagle = (eagleReady && useEagle && pp.doEagle);
 
         id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
         {
@@ -2977,17 +2987,19 @@ struct NemotronEngine {
             }
             [bl endEncoding];
         }
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-        auto bar = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
-        if (pp.nAcc < pp.K) encodeParallelMambaReplayConv(enc, pp.slotId, nCommitted);
-        encodeAffineLinear(enc, bAuxCat, e3Fc, bE3NormF16, bE3GTarget, nCommitted, 1u);
-        bar();
-        if (pp.nAcc < pp.K) encodeParallelMambaReplaySsm(enc, pp.slotId, nCommitted);
-        if (pp.nAcc > 0u) {
-            encodeEagleKvWrite(enc, bE3DraftToks, 4ULL, bE3GTarget, 0, pp.nAcc, pp.slotId, pp.startPos, true);
+        if (pp.nAcc < pp.K || doEagle) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            auto bar = [&]() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+            if (pp.nAcc < pp.K) encodeParallelMambaReplayConv(enc, pp.slotId, nCommitted);
+            if (doEagle) encodeAffineLinear(enc, bAuxCat, e3Fc, bE3NormF16, bE3GTarget, nCommitted, 1u);
+            bar();
+            if (pp.nAcc < pp.K) encodeParallelMambaReplaySsm(enc, pp.slotId, nCommitted);
+            if (doEagle && pp.nAcc > 0u) {
+                encodeEagleKvWrite(enc, bE3DraftToks, 4ULL, bE3GTarget, 0, pp.nAcc, pp.slotId, pp.startPos, true);
+            }
+            [enc endEncoding];
         }
-        [enc endEncoding];
-        {
+        if (doEagle) {
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
             [bl copyFromBuffer:bE3GTarget sourceOffset:(size_t)pp.nAcc * NEM_H * 4ULL toBuffer:slots[pp.slotId].bE3LastG destinationOffset:0 size:(size_t)NEM_H * 4ULL];
             [bl endEncoding];
@@ -3461,7 +3473,7 @@ struct NemotronEngine {
         // 4+5. Defer Mamba-2 fixup + EAGLE-3 KV refresh into NEXT step's concurrent draft CB!
         //      (Zero extra CB sync! Flushed automatically on stop/cancel/slot-switch!)
         uint32_t nCommitted = nAcc + 1u;
-        pendingPost = { true, s.slotId, Kuse, nAcc, startPos };
+        pendingPost = { true, s.slotId, Kuse, nAcc, startPos, true };
         double tPostEnd = nowMs();
         profDraftMs  += (tDraftEnd - tDraft0);
         profVerifyMs += (tVerEnd - tDraftEnd);
@@ -3480,13 +3492,19 @@ struct NemotronEngine {
         outSrcs.push_back('T');
         s.nextTok = bonusTok;
 
-        // Update per-slot adaptive EAGLE-3 & N-gram acceptance EMAs
+        // Update per-slot adaptive EAGLE-3 & N-gram acceptance EMAs + AdaptiveKController
         float stepAcc = (Kuse > 0u) ? ((float)nAcc / (float)Kuse) : 0.0f;
         if (usedNgram) {
             s.ngAccEma = 0.80f * s.ngAccEma + 0.20f * stepAcc;
         } else {
             s.e3AccEma = 0.80f * s.e3AccEma + 0.20f * stepAcc;
         }
+        double roundMs = nowMs() - t0;
+        s.adaptiveK.observe({ usedNgram ? frank::AdaptiveKController::Route::Copy : frank::AdaptiveKController::Route::Model,
+                              Kuse, nAcc, (float)roundMs });
+        s.lastRoute = usedNgram ? frank::AdaptiveKController::Route::Copy : frank::AdaptiveKController::Route::Model;
+        s.lastSpecK = Kuse;
+        lastCopySpecK = Kuse;
 
         uint64_t totD = specDrafted.fetch_add(Kuse, std::memory_order_relaxed) + Kuse;
         uint64_t totA = specAccepted.fetch_add(nAcc, std::memory_order_relaxed) + nAcc;
@@ -3494,7 +3512,112 @@ struct NemotronEngine {
         lastSpecAcceptPct  = (totD > 0) ? (100.0 * (double)totA / (double)totD) : 0.0;
         lastSpecTokPerStep = (totS > 0) ? ((double)(totA + totS) / (double)totS) : 1.0;
 
-        return std::max((nowMs() - t0) / 1000.0, 1e-4);
+        return std::max(roundMs / 1000.0, 1e-4);
+    }
+
+    // Zero-Weight Prompt-Suffix Copy Speculative Step (Works WITHOUT EAGLE-3 weights!)
+    // Verifies B = Kuse + 1 tokens in ONE batched Metal pass with exact No-Clobber Mamba-2 SSM + deferred-tape rollback!
+    double runCopySpecStep(NemSlot &s, const uint32_t *copyDraft, uint32_t Kuse,
+                           std::vector<uint32_t> &outToks, std::vector<char> &outSrcs, uint32_t *outAccPtr = nullptr) {
+        double t0 = nowMs();
+        uint32_t startPos = s.pos;
+        uint32_t Bver = Kuse + 1u;
+
+        uint32_t verToks[MAX_SPEC_K + 1u], verPos[MAX_SPEC_K + 1u], verSlot[MAX_SPEC_K + 1u];
+        verToks[0] = s.nextTok;
+        verPos[0]  = startPos;
+        verSlot[0] = (uint32_t)s.slotId;
+        for (uint32_t i = 0u; i < Kuse; ++i) {
+            verToks[i + 1u] = copyDraft[i];
+            verPos[i + 1u]  = startPos + 1u + i;
+            verSlot[i + 1u] = (uint32_t)s.slotId;
+        }
+        forwardBatch(verToks, verPos, verSlot, Bver, true, false, s.temp, false, true);
+
+        const float    *allLogits = (const float *)bLogits.contents;
+        const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+        uint32_t nAcc = 0u;
+        uint32_t bonusTok = 0u;
+        bool rejected = false;
+        std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+        if (s.temp <= 1e-4f) {
+            for (uint32_t i = 0u; i < Kuse; ++i) {
+                uint32_t tgt = allArgmax[i];
+                if (verToks[i + 1u] == tgt) {
+                    nAcc++;
+                } else {
+                    bonusTok = tgt;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) bonusTok = allArgmax[Kuse];
+        } else {
+            std::vector<std::pair<uint32_t, float>> pDist;
+            for (uint32_t i = 0u; i < Kuse; ++i) {
+                buildTargetDist(i, allLogits + (size_t)i * NEM_V, s.temp, s.topK, 0.95f, pDist);
+                uint32_t dTok = verToks[i + 1u];
+                float pTarget = 0.0f;
+                for (const auto &kv : pDist) {
+                    if (kv.first == dTok) { pTarget = kv.second; break; }
+                }
+                if (u01(rng) < pTarget) {
+                    nAcc++;
+                } else {
+                    std::vector<std::pair<uint32_t, float>> resDist;
+                    resDist.reserve(pDist.size());
+                    float resSum = 0.0f;
+                    for (const auto &kv : pDist) {
+                        if (kv.first != dTok && kv.second > 0.0f) {
+                            resDist.push_back({kv.first, kv.second});
+                            resSum += kv.second;
+                        }
+                    }
+                    if (resSum > 1e-7f) {
+                        float r = u01(rng) * resSum, acc = 0.0f;
+                        bonusTok = resDist[0].first;
+                        for (const auto &kv : resDist) { acc += kv.second; if (r <= acc) { bonusTok = kv.first; break; } }
+                    } else {
+                        float r = u01(rng), acc = 0.0f;
+                        bonusTok = pDist[0].first;
+                        for (const auto &kv : pDist) { acc += kv.second; if (r <= acc) { bonusTok = kv.first; break; } }
+                    }
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                bonusTok = sampleFromCandidates(Kuse, allLogits + (size_t)Kuse * NEM_V, s.temp, s.topK, allArgmax[Kuse]);
+            }
+        }
+
+        uint32_t nCommitted = nAcc + 1u;
+        pendingPost = { true, s.slotId, Kuse, nAcc, startPos, false };
+        for (uint32_t i = 0u; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
+        s.pos += nCommitted;
+
+        for (uint32_t i = 0u; i < nAcc; ++i) {
+            outToks.push_back(verToks[i + 1u]);
+            outSrcs.push_back('M');
+        }
+        outToks.push_back(bonusTok);
+        outSrcs.push_back('T');
+        s.nextTok = bonusTok;
+        if (outAccPtr) *outAccPtr = nAcc;
+
+        double roundMs = nowMs() - t0;
+        s.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, Kuse, nAcc, (float)roundMs });
+        s.lastRoute = frank::AdaptiveKController::Route::Copy;
+        s.lastSpecK = Kuse;
+        lastCopySpecK = Kuse;
+
+        uint64_t totD = specDrafted.fetch_add(Kuse, std::memory_order_relaxed) + Kuse;
+        uint64_t totA = specAccepted.fetch_add(nAcc, std::memory_order_relaxed) + nAcc;
+        uint64_t totS = specSteps.fetch_add(1, std::memory_order_relaxed) + 1;
+        lastSpecAcceptPct  = (totD > 0) ? (100.0 * (double)totA / (double)totD) : 0.0;
+        lastSpecTokPerStep = (totS > 0) ? ((double)(totA + totS) / (double)totS) : 1.0;
+        return std::max(roundMs / 1000.0, 1e-4);
     }
 
     // ========================================================================
@@ -3692,7 +3815,7 @@ struct NemotronEngine {
            << "\"decode_tps\":" << lastDecodeTps << ","
            << "\"mtp_accept_pct\":" << lastSpecAcceptPct << ","
            << "\"mtp_tok_per_step\":" << lastSpecTokPerStep << ","
-           << "\"mtp_k\":" << (eagleReady && useEagle ? eagleK : 0u) << ","
+           << "\"mtp_k\":" << (eagleReady && useEagle ? eagleK : (useNgram ? lastCopySpecK : 0u)) << ","
            << "\"mtp_accepted\":" << specAccepted.load() << ","
            << "\"mtp_drafted\":" << specDrafted.load() << ","
            << "\"ctx_pos\":" << maxSlotPos << ","
@@ -3710,10 +3833,15 @@ struct NemotronEngine {
            << "\"slots\":[";
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto &s = slots[i];
-            const char *st = s.active ? (s.prefilling ? "PREFILL" : "DECODE") : (s.pos > 0 ? "WARM" : "EMPTY");
+            std::string stStr;
+            if (!s.active) stStr = (s.pos > 0 ? "WARM" : "EMPTY");
+            else if (s.prefilling) stStr = "PREFILL";
+            else if (s.lastRoute == frank::AdaptiveKController::Route::Copy && s.lastSpecK > 0) stStr = "COPY-K" + std::to_string(s.lastSpecK);
+            else if (s.lastRoute == frank::AdaptiveKController::Route::Model && s.lastSpecK > 0) stStr = "MTP-K" + std::to_string(s.lastSpecK);
+            else stStr = "DECODE";
             if (i > 0) os << ",";
             os << "{\"id\":" << s.slotId
-               << ",\"state\":\"" << st << "\""
+               << ",\"state\":\"" << stStr << "\""
                << ",\"client\":\"" << s.clientTag << "\""
                << ",\"pos\":" << s.pos
                << ",\"cached\":" << s.cachedPromptToks
@@ -3928,6 +4056,18 @@ struct NemotronEngine {
                     s.e3AccEma = 0.45f;
                     s.ngAccEma = 0.50f;
                     s.ngram.clear();
+                    s.reflexDrafter.clear();
+                    s.adaptiveK.costMs      = reflexCalib.costMs;
+                    s.adaptiveK.copyCostMs  = reflexCalib.copyCostMs;
+                    s.adaptiveK.pricedRound = reflexCalib.pricedRound;
+                    s.adaptiveK.rounds      = reflexCalib.rounds;
+                    s.adaptiveK.accHits     = reflexCalib.accHits;
+                    s.adaptiveK.accTrials   = reflexCalib.accTrials;
+                    s.adaptiveK.copySteps = 0; s.adaptiveK.copyDrafted = 0; s.adaptiveK.copyAccepted = 0;
+                    s.adaptiveK.monoSteps = 0; s.adaptiveK.modelSteps  = 0;
+                    s.adaptiveK.beginRequest(0.50f, 0.72f);
+                    s.lastRoute = frank::AdaptiveKController::Route::Mono;
+                    s.lastSpecK = 0;
                     totalReqCount.fetch_add(1);
                     totalPromptToks.fetch_add(s.promptToks.size());
                     totalCachedToks.fetch_add(lcp);
@@ -4045,14 +4185,44 @@ struct NemotronEngine {
 
                 uint32_t B = (uint32_t)decSlots.size();
 
-                // Single-Slot EAGLE-3 Speculative Decode Path (K=4 -> B=5 parallel verify + exact Mamba-2 rollback!)
-                if (B == 1u && eagleReady && useEagle) {
+                // Single-Slot Speculative Path: EAGLE-3 + AdaptiveK OR Zero-Weight Prompt-Suffix Copy Speculation!
+                if (B == 1u) {
                     auto &s = slots[decSlots[0]];
-                    if (s.e3Primed && s.pos >= 1u && s.pos + eagleK + 2u < maxCtx && s.genCount + 1u < s.maxTokens) {
-                        uint32_t kUse = std::min(eagleK, std::min<uint32_t>(MAX_SPEC_K, s.maxTokens - s.genCount));
+                    bool canEagle = (eagleReady && useEagle && s.e3Primed && s.pos >= 1u &&
+                                     s.pos + eagleK + 2u < maxCtx && s.genCount + 1u < s.maxTokens);
+                    uint32_t maxRemDrafts = (s.maxTokens > s.genCount + 1u) ? (s.maxTokens - s.genCount - 1u) : 0u;
+                    uint32_t maxCopyK = (useNgram && s.pos + MAX_SPEC_K + 2u < maxCtx)
+                        ? std::min<uint32_t>(MAX_SPEC_K, maxRemDrafts) : 0u;
+                    uint32_t copyDraft[MAX_SPEC_K] = {0};
+                    uint32_t copyGram = 0u;
+                    uint32_t copyLen = (!canEagle && maxCopyK >= 2u)
+                        ? s.reflexDrafter.propose(s.historyToks, s.nextTok, maxCopyK, copyDraft, &copyGram,
+                                                  s.adaptiveK.copyAlpha() >= 0.45f)
+                        : 0u;
+
+                    frank::AdaptiveKController::Input akIn;
+                    akIn.maxModelK     = canEagle ? std::min<uint32_t>(eagleK, std::min<uint32_t>(MAX_SPEC_K, maxRemDrafts)) : 0u;
+                    akIn.baseModelK    = akIn.maxModelK;
+                    akIn.fixedModelK   = false;
+                    akIn.maxCopyK      = maxCopyK;
+                    akIn.copyLen       = copyLen;
+                    akIn.copyMatchGram = copyGram;
+                    akIn.maxDrafts     = maxRemDrafts;
+                    auto akChoice = s.adaptiveK.decide(akIn);
+
+                    if ((canEagle && akChoice.route != frank::AdaptiveKController::Route::Mono && akChoice.k >= 1u) ||
+                        (!canEagle && akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 1u && copyLen >= akChoice.k)) {
                         std::vector<uint32_t> eToks;
                         std::vector<char> eSrcs;
-                        double dtSpec = runEagleSpecStep(s, kUse, eToks, eSrcs);
+                        double dtSpec = canEagle
+                            ? runEagleSpecStep(s, akChoice.k, eToks, eSrcs)
+                            : runCopySpecStep(s, copyDraft, akChoice.k, eToks, eSrcs);
+                        reflexCalib.costMs      = s.adaptiveK.costMs;
+                        reflexCalib.copyCostMs  = s.adaptiveK.copyCostMs;
+                        reflexCalib.pricedRound = s.adaptiveK.pricedRound;
+                        reflexCalib.rounds      = s.adaptiveK.rounds;
+                        reflexCalib.accHits     = s.adaptiveK.accHits;
+                        reflexCalib.accTrials   = s.adaptiveK.accTrials;
 
                         if (checkCancelled(s.reqId)) {
                             { std::lock_guard<std::mutex> lk(reqMtx); cancelMap.erase(s.reqId); }
@@ -4114,7 +4284,16 @@ struct NemotronEngine {
 
                 double tD0 = nowMs();
                 forwardBatch(toks, poss, sids, B, true, false, maxBatchTemp);
-                double dtD = std::max((nowMs() - tD0) / 1000.0, 1e-4);
+                double dtDMs = std::max(nowMs() - tD0, 0.1);
+                double dtD = dtDMs / 1000.0;
+                if (B == 1u) {
+                    auto &s = slots[decSlots[0]];
+                    s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)dtDMs });
+                    s.lastRoute = frank::AdaptiveKController::Route::Mono;
+                    s.lastSpecK = 0u;
+                    reflexCalib.costMs[0]      = s.adaptiveK.costMs[0];
+                    reflexCalib.pricedRound[0] = s.adaptiveK.pricedRound[0];
+                }
 
                 const float    *allLogits = (const float *)bLogits.contents;
                 const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
@@ -4284,6 +4463,8 @@ struct NemotronEngine {
         s.e3AccEma = 0.45f;
         s.ngAccEma = 0.50f;
         s.ngram.clear();
+        s.reflexDrafter.clear();
+        s.adaptiveK.beginRequest(0.50f, 0.72f);
         s.historyToks.clear();
 
         uint32_t pos = 0;
@@ -4324,11 +4505,30 @@ struct NemotronEngine {
         uint32_t emittedAfterFirst = 0;
         while (genToks.size() < maxGen && !isStopToken(s.nextTok) && s.pos + 2u < maxCtx) {
             s.genCount = (uint32_t)genToks.size();
-            if (eagleReady && useEagle && s.e3Primed && s.pos >= 1u && s.pos + eagleK + 2u < maxCtx && genToks.size() + 1u < maxGen) {
-                uint32_t kUse = std::min(eagleK, std::min<uint32_t>(MAX_SPEC_K, maxGen - (uint32_t)genToks.size()));
+            bool canEagle = (eagleReady && useEagle && s.e3Primed && s.pos >= 1u &&
+                             s.pos + eagleK + 2u < maxCtx && genToks.size() + 1u < maxGen);
+            uint32_t maxRem = (maxGen > genToks.size() + 1u) ? (uint32_t)(maxGen - genToks.size() - 1u) : 0u;
+            uint32_t maxCopyK = (useNgram && s.pos + MAX_SPEC_K + 2u < maxCtx) ? std::min<uint32_t>(MAX_SPEC_K, maxRem) : 0u;
+            uint32_t copyDraft[MAX_SPEC_K] = {0};
+            uint32_t copyGram = 0u;
+            uint32_t copyLen = (!canEagle && maxCopyK >= 2u)
+                ? s.reflexDrafter.propose(s.historyToks, s.nextTok, maxCopyK, copyDraft, &copyGram, s.adaptiveK.copyAlpha() >= 0.45f)
+                : 0u;
+            frank::AdaptiveKController::Input akIn;
+            akIn.maxModelK     = canEagle ? std::min(eagleK, std::min<uint32_t>(MAX_SPEC_K, maxRem)) : 0u;
+            akIn.baseModelK    = akIn.maxModelK;
+            akIn.maxCopyK      = maxCopyK;
+            akIn.copyLen       = copyLen;
+            akIn.copyMatchGram = copyGram;
+            akIn.maxDrafts     = maxRem;
+            auto akChoice = s.adaptiveK.decide(akIn);
+
+            if ((canEagle && akChoice.route != frank::AdaptiveKController::Route::Mono && akChoice.k >= 1u) ||
+                (!canEagle && akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 1u && copyLen >= akChoice.k)) {
                 std::vector<uint32_t> eToks;
                 std::vector<char> eSrcs;
-                runEagleSpecStep(s, kUse, eToks, eSrcs);
+                if (canEagle) runEagleSpecStep(s, akChoice.k, eToks, eSrcs);
+                else          runCopySpecStep(s, copyDraft, akChoice.k, eToks, eSrcs);
                 steps++;
                 bool stopped = false;
                 for (uint32_t t : eToks) {
@@ -4340,7 +4540,11 @@ struct NemotronEngine {
                 if (stopped) break;
             } else {
                 uint32_t s0 = 0u;
+                double tM0 = nowMs();
                 forwardBatch(&s.nextTok, &s.pos, &s0, 1u, true, false, temp);
+                double dtMMs = std::max(nowMs() - tM0, 0.1);
+                s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)dtMMs });
+                s.historyToks.push_back(s.nextTok);
                 s.pos++;
                 steps++;
                 uint32_t nextA = ((const uint32_t *)bArgmax.contents)[0];

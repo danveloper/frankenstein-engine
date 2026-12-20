@@ -830,13 +830,15 @@ struct CyberpunkHUDView: View {
     private func slotMiniCard(_ sl: SlotStatus) -> some View {
         let color: Color = {
             if sl.state.hasPrefix("FUSED") { return Cyber.magenta }
+            if sl.state.hasPrefix("COPY-") { return Cyber.acidLime }
             if sl.state.hasPrefix("MTP-")  { return Cyber.emerald }
             if sl.state == "VISION"        { return Cyber.violet }
             if sl.state == "PREFILL"       { return Cyber.cyan }
+            if sl.state == "DECODE" || sl.state == "MONO" { return Cyber.emerald }
             if sl.state == "WARM"          { return Cyber.violet }
             return Cyber.dimText
         }()
-        let isHot = sl.state.hasPrefix("FUSED") || sl.state.hasPrefix("MTP-") || sl.state == "PREFILL" || sl.state == "VISION"
+        let isHot = sl.state.hasPrefix("FUSED") || sl.state.hasPrefix("COPY-") || sl.state.hasPrefix("MTP-") || sl.state == "PREFILL" || sl.state == "VISION" || sl.state == "DECODE" || sl.state == "MONO"
         let isWarm = sl.state == "WARM"
         let hitPct = sl.prompt > 0 ? Int((Double(sl.cached) * 100.0 / Double(sl.prompt)).rounded()) : 0
         let posStr = sl.pos >= 1000 ? String(format: "%.1fK", Double(sl.pos) / 1000.0) : "\(sl.pos)"
