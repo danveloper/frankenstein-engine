@@ -638,3 +638,328 @@ B16COOP_INST(32, 64, 4)
 B16COOP_INST(16, 256, 2)
 B16COOP_INST(32, 256, 1)
 B16COOP_INST(32, 256, 2)
+
+// ============================================================================
+// Tensor-op FlashAttention for prefill (GQA-16, head_dim 128)
+//
+// Same math as k_muse_attn_swa_gqa16_bq8 / k_muse_attn_global_gqa16_bq8 /
+// k_muse_attn_global_gqa16_sparse_bq8 in muse_kernels.metal, with QK^T and PV on
+// matmul2d (GPU Neural Accelerators) instead of simdgroup_matrix:
+//   - Q is pre-scaled by scale*log2(e) and rounded to half; K/V tiles are half
+//     (FP16 SWA ring, or the fractional_q4 global cache dequantized exactly as the
+//     stock kernels do); S = Q K^T accumulates in FP32.
+//   - Online softmax in the exp2 domain with the same lazy rescale as the stock
+//     kernels (the running max only moves when a tile's max exceeds it by > 10,
+//     then to tileMax - 4); P is rounded to half for PV, the row sum uses FP32 P.
+//   - O accumulates in FP32; out = O / l. Masking: SWA [pos+1-win, pos], global
+//     causal [0, pos], sparse global: causal over the Quest-selected 64-token blocks.
+// One threadgroup = one KV head x BQ tokens x 16 query heads (M = 16*BQ rows,
+// row = token*16 + head), NSG = BQ simdgroups. KV tiles of 32 tokens are staged in
+// threadgroup memory and shared by all M rows; each simdgroup owns one token's 16 rows and runs its
+// own matmul2d ops (cooperative input tensors need a single simdgroup). nSplits must be 1
+// (prefill, B >= 128, one slot per launch). Grid: (nHeadKV, ceil(B / BQ)) x (32 * NSG) threads.
+// ============================================================================
+struct AttnParamsT {
+    uint  B, nHeadQ, nHeadKV, swaWin, kvStrideTok, nSplits;
+    float scale;
+    uint  isNonCausalDraft, draftBlockSize;
+};
+
+constant constexpr int FA_BK = 32;   // keys per tile
+constant constexpr int FA_D  = 128;  // head dim
+
+enum : int { FA_SWA_F16 = 0, FA_GLOB_Q4 = 1, FA_GLOB_Q4_SPARSE = 2 };
+
+template <int NSG, int MODE>
+kernel void muse_attn_gqa16_tops(device const float*  Q           [[buffer(0)]],
+                                 device const half*   kF16        [[buffer(1)]],
+                                 device const half*   vF16        [[buffer(2)]],
+                                 device const uchar*  kPackQ4     [[buffer(3)]],
+                                 device const half2*  kMetaQ4     [[buffer(4)]],
+                                 device const uchar*  vPackQ4     [[buffer(5)]],
+                                 device const half2*  vMetaQ4     [[buffer(6)]],
+                                 device const uint*   posArr      [[buffer(7)]],
+                                 device const uint*   slotArr     [[buffer(8)]],
+                                 device float*        outF32      [[buffer(9)]],
+                                 constant AttnParamsT& p          [[buffer(10)]],
+                                 device const uint*   sparseIdx   [[buffer(11)]],
+                                 device const uint*   sparseCount [[buffer(12)]],
+                                 uint tid   [[thread_index_in_threadgroup]],
+                                 uint lane  [[thread_index_in_simdgroup]],
+                                 uint sg    [[simdgroup_index_in_threadgroup]],
+                                 uint2 tgid [[threadgroup_position_in_grid]]) {
+    // One simdgroup per token: 16 query-head rows. All simdgroups share the K/V tiles.
+    constexpr int BQ  = NSG;            // tokens per threadgroup
+    constexpr int M   = 16 * BQ;        // query rows in the threadgroup
+    constexpr int MS  = 16;             // rows per simdgroup
+    constexpr int NT  = 32 * NSG;       // threads
+    constexpr int CPT = FA_BK / 2;      // softmax: 2 lanes per row, 16 keys each
+
+    const uint hk = tgid.x, bBase = tgid.y * (uint)BQ;
+    if (hk >= p.nHeadKV || bBase >= p.B) return;
+
+    // ---- per-threadgroup KV range (same as the stock BQ8 kernels) ----
+    const uint slot = slotArr[bBase];
+    uint pMin = posArr[bBase], pMax = pMin;
+    for (uint k = 1u; k < (uint)BQ; ++k) {
+        uint pk = posArr[min(bBase + k, p.B - 1u)];
+        pMin = min(pMin, pk); pMax = max(pMax, pk);
+    }
+    const uint kvEnd = pMax + 1u;
+
+    // ---- softmax row owned by this lane: row sg*16 + lane/2 (token bBase+sg), keys [half*16, +16) ----
+    const uint sRowL = lane >> 1u;                 // row within the simdgroup
+    const uint sHalf = lane & 1u;
+    const uint sTok  = min(bBase + sg, p.B - 1u);
+    const uint posMy = posArr[sTok];
+    const uint myEnd = posMy + 1u;
+    const uint myStart = (MODE == FA_SWA_F16 && posMy + 1u > p.swaWin) ? (posMy + 1u - p.swaWin) : 0u;
+
+    // ---- threadgroup memory (one pool) ----
+    //   [0, 16K)          K tile [32][128] half, V tile [32][128] half
+    //   [16K, 16K+M*128)  per row r, 128 B: S[r][0..31] float; after the softmax the same bytes hold
+    //                     P[r][0..31] half (bytes 0..63) and the row's rescale factor (float at byte 64)
+    //   Q staging [M][128] half aliases the start of the pool before the tile loop.
+    constexpr int KV_B   = 2 * FA_BK * FA_D * 2;
+    constexpr int ROW_B  = FA_BK * 4;
+    constexpr int LOOP_B = KV_B + M * ROW_B;
+    constexpr int QS_B   = M * FA_D * 2;
+    constexpr int POOL_B = LOOP_B > QS_B ? LOOP_B : QS_B;
+    static_assert(POOL_B <= 32768, "threadgroup memory");
+    threadgroup uchar pool[POOL_B] __attribute__((aligned(16)));
+    threadgroup half  *sQ = (threadgroup half *)pool;
+    threadgroup half  *sK = (threadgroup half *)pool;
+    threadgroup half  *sV = sK + FA_BK * FA_D;
+    threadgroup float *sSg = (threadgroup float *)(pool + KV_B) + sg * MS * FA_BK;   // this simdgroup's 16 rows
+
+    // ---- stage Q (scaled to the log2 domain, half) ----
+    const float qScaleLog2 = p.scale * 1.44269504088896f;
+    for (uint e = tid * 4u; e < (uint)(M * FA_D); e += (uint)NT * 4u) {
+        uint r = e / (uint)FA_D, d = e % (uint)FA_D;
+        uint b = min(bBase + r / 16u, p.B - 1u);
+        float4 q = *(device const float4 *)(Q + ((ulong)b * p.nHeadQ + hk * 16u + (r % 16u)) * (ulong)FA_D + d);
+        *(threadgroup half4 *)(sQ + e) = half4(q * qScaleLog2);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    using QTile = tensor<threadgroup half,  extents<int32_t, FA_D,  MS>,    tensor_inline>; // [16][128]
+    using KTile = tensor<threadgroup half,  extents<int32_t, FA_D,  FA_BK>, tensor_inline>; // [32][128]
+    using STile = tensor<threadgroup float, extents<int32_t, FA_BK, MS>,    tensor_inline>; // [16][32]
+    using PTile = tensor<threadgroup half,  extents<int32_t, FA_BK, MS>,    tensor_inline>; // [16][32], row stride 64
+    QTile tQ(sQ + sg * MS * FA_D, extents<int32_t, FA_D, MS>());
+    KTile tK(sK, extents<int32_t, FA_D, FA_BK>());
+    KTile tV(sV, extents<int32_t, FA_D, FA_BK>());
+    STile tS(sSg, extents<int32_t, FA_BK, MS>());
+    PTile tP((threadgroup half *)sSg, extents<int32_t, FA_BK, MS>(), array<int32_t, 2>{1, 2 * FA_BK});
+
+    constexpr auto dQK = matmul2d_descriptor(MS, FA_BK, FA_D, false, true, false,
+                                             matmul2d_descriptor::mode::multiply);
+    constexpr auto dPV = matmul2d_descriptor(MS, FA_D, FA_BK, false, false, false,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dQK, execution_simdgroup> opQK;
+    matmul2d<dPV, execution_simdgroup> opPV;
+
+    auto cQ = opQK.template get_left_input_cooperative_tensor<half, half, float>();
+    cQ.load(tQ);
+    auto cS = opQK.template get_destination_cooperative_tensor<decltype(cQ), KTile, float>();
+    auto cO = opPV.template get_destination_cooperative_tensor<PTile, KTile, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);   // pool (sQ) is reused for K/V tiles
+
+    float mRow = -1e30f, lRow = 0.0f;                  // running max (log2 domain) and sum
+
+    // ---- K/V tile loader: NT/32 threads per key row. The next tile is fetched into registers
+    //      while the current one is being computed, then committed to threadgroup memory. ----
+    constexpr int TPK = NT / FA_BK;
+    constexpr int EPT = FA_D / TPK;                    // halves per thread per tile (K and V each)
+    const uint kvRow = tid / (uint)TPK;
+    const uint kvCol = (tid % (uint)TPK) * (uint)EPT;
+    const ulong slotBase = (ulong)slot * p.kvStrideTok;
+
+    // Prefetch registers: FP16 -> EPT/4 half4 of K and of V; Q4 -> EPT/8 (ushort2 + half2) of K and of V.
+    constexpr int NF16 = (MODE == FA_SWA_F16) ? EPT / 4 : 1;
+    constexpr int NQ4  = (MODE == FA_SWA_F16) ? 1 : EPT / 8;
+    half4 fK[NF16], fV[NF16];
+    ushort2 qK[NQ4], qV[NQ4];
+    half2 mK[NQ4], mV[NQ4];
+    bool fValid = false;
+
+    auto fetch = [&](uint t0, uint tStop) {
+        uint t = t0 + kvRow;
+        fValid = (t < tStop);
+        if (!fValid) return;
+        if (MODE == FA_SWA_F16) {
+            ulong off = ((slotBase + t % p.kvStrideTok) * p.nHeadKV + hk) * (ulong)FA_D + kvCol;
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < NF16; ++j) {
+                fK[j] = *(device const half4 *)(kF16 + off + 4 * j);
+                fV[j] = *(device const half4 *)(vF16 + off + 4 * j);
+            }
+        } else {
+            ulong tokBase = (slotBase + t) * p.nHeadKV + hk;
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < NQ4; ++j) {
+                uint col = kvCol + 8u * (uint)j;               // 8 elements of the 32-dim group g
+                uint g = col >> 5u, w = col & 31u;
+                mK[j] = kMetaQ4[tokBase * 4ul + g];
+                mV[j] = vMetaQ4[tokBase * 4ul + g];
+                qK[j] = *(device const ushort2 *)(kPackQ4 + tokBase * 64ul + g * 16u + (w >> 1u));
+                qV[j] = *(device const ushort2 *)(vPackQ4 + tokBase * 64ul + g * 16u + (w >> 1u));
+            }
+        }
+    };
+    auto commit = [&]() {
+        threadgroup half *dK = sK + kvRow * FA_D + kvCol;
+        threadgroup half *dV = sV + kvRow * FA_D + kvCol;
+        if (fValid) {
+            if (MODE == FA_SWA_F16) {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < NF16; ++j) {
+                    *(threadgroup half4 *)(dK + 4 * j) = fK[j];
+                    *(threadgroup half4 *)(dV + 4 * j) = fV[j];
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (int j = 0; j < NQ4; ++j) {
+                    half ksc = mK[j].x, kb = mK[j].y * mK[j].x;
+                    half vsc = mV[j].x, vb = mV[j].y * mV[j].x;
+                    *(threadgroup half4 *)(dK + 8 * j)     = fq4t_unpack4(qK[j].x, ksc, kb);
+                    *(threadgroup half4 *)(dK + 8 * j + 4) = fq4t_unpack4(qK[j].y, ksc, kb);
+                    *(threadgroup half4 *)(dV + 8 * j)     = fq4t_unpack4(qV[j].x, vsc, vb);
+                    *(threadgroup half4 *)(dV + 8 * j + 4) = fq4t_unpack4(qV[j].y, vsc, vb);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < EPT / 4; ++j) {
+                *(threadgroup half4 *)(dK + 4 * j) = half4(0.0h);
+                *(threadgroup half4 *)(dV + 4 * j) = half4(0.0h);
+            }
+        }
+    };
+
+    auto compute = [&](uint t0, uint tStop) {
+        opQK.run(cQ, tK, cS);
+        cS.store(tS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // online softmax: row sRowL of this simdgroup, keys [sHalf*16, sHalf*16+16)
+        float sc[CPT];
+        float mBlk = -1e30f;
+        threadgroup const float *srow = sSg + sRowL * FA_BK + sHalf * CPT;
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < CPT; ++c) {
+            uint tk = t0 + sHalf * CPT + (uint)c;
+            bool ok = (tk < tStop) && (tk < myEnd) && (tk >= myStart);
+            sc[c] = ok ? srow[c] : -1e30f;
+            mBlk = max(mBlk, sc[c]);
+        }
+        mBlk = max(mBlk, simd_shuffle_xor(mBlk, 1u));
+        simdgroup_barrier(mem_flags::mem_threadgroup);   // all S of this simdgroup read: P overwrites it
+        float mNew = mRow, alpha = 1.0f;
+        bool needScale = false;
+        if (mRow < -1e29f) {
+            if (mBlk > -1e29f) { mNew = mBlk - 4.0f; alpha = 0.0f; }
+        } else if (mBlk - mRow > 10.0f) {
+            mNew = mBlk - 4.0f;
+            alpha = fast::exp2(mRow - mNew);
+            needScale = true;
+        }
+        float lBlk = 0.0f;
+        threadgroup half *prow = (threadgroup half *)(sSg + sRowL * FA_BK) + sHalf * CPT;
+        #pragma clang loop unroll(full)
+        for (int c = 0; c < CPT; ++c) {
+            float pr = (sc[c] > -1e29f && mNew > -1e29f) ? fast::exp2(sc[c] - mNew) : 0.0f;
+            lBlk += pr;
+            prow[c] = half(pr);
+        }
+        lBlk += simd_shuffle_xor(lBlk, 1u);
+        mRow = mNew;
+        lRow = lRow * alpha + lBlk;
+        if (sHalf == 0u) sSg[sRowL * FA_BK + 16u] = alpha;
+        bool anyScale = simd_any(needScale);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (anyScale) {
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                if (!cO.is_valid_element(i)) continue;
+                auto idx = cO.get_multidimensional_index(i);
+                cO[i] *= sSg[idx[1] * FA_BK + 16];
+            }
+        }
+        opPV.run(tP, tV, cO);
+    };
+
+    // ---- tile schedule: tile k -> [t0, tStop) or done (uniform across the threadgroup) ----
+    uint kvStart = 0u, nAct = 0u, groupFlat = 0u;
+    if (MODE == FA_SWA_F16) {
+        kvStart = (pMin + 1u > p.swaWin) ? (pMin + 1u - p.swaWin) : 0u;
+    } else if (MODE == FA_GLOB_Q4_SPARSE) {
+        uint qgSz = (p.draftBlockSize > 0u) ? p.draftBlockSize : 64u;
+        uint nQGroups = (p.B + qgSz - 1u) / qgSz;
+        groupFlat = hk * nQGroups + bBase / qgSz;
+        nAct = sparseCount[groupFlat];
+    }
+    auto getTile = [&](uint k, thread uint &t0, thread uint &tStop) -> bool {
+        if (MODE == FA_GLOB_Q4_SPARSE) {
+            // Blocks are sorted ascending: the first block at/after kvEnd ends the list.
+            uint bi = k >> 1u;
+            if (bi >= nAct) return false;
+            uint blkId = sparseIdx[groupFlat * 128u + bi];
+            t0 = blkId * 64u + (k & 1u) * 32u;
+            if (t0 >= kvEnd) return false;
+            tStop = min(blkId * 64u + 64u, kvEnd);
+            return true;
+        }
+        t0 = kvStart + k * (uint)FA_BK;
+        tStop = kvEnd;
+        return t0 < kvEnd;
+    };
+
+    // The next tile's K/V loads are issued into registers before the current tile's matmuls.
+    // M5 Pro, B=512 chunk: SWA 1.46 -> 1.10 ms with 8 simdgroups (no gain for Q4 at 4 simdgroups,
+    // where the extra registers cost occupancy).
+    constexpr bool PREFETCH = true;
+    uint t0 = 0u, tStop = 0u;
+    bool have = getTile(0u, t0, tStop);
+    if (PREFETCH && have) fetch(t0, tStop);
+    for (uint k = 0u; have; ++k) {
+        if (!PREFETCH) fetch(t0, tStop);
+        commit();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint nt0 = 0u, ntStop = 0u;
+        bool nhave = getTile(k + 1u, nt0, ntStop);
+        if (PREFETCH && nhave) fetch(nt0, ntStop);     // next tile's loads in flight during compute
+        compute(t0, tStop);
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // K/V tiles are overwritten next
+        t0 = nt0; tStop = ntStop; have = nhave;
+    }
+
+    // ---- normalize and store (row scale factors reuse sAlpha) ----
+    if (sHalf == 0u) sSg[sRowL * FA_BK + 16u] = (lRow > 0.0f) ? (1.0f / lRow) : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b = bBase + sg;
+    if (b < p.B) {
+        device float *orow = outF32 + ((ulong)b * p.nHeadQ + hk * 16u) * (ulong)FA_D;
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+            if (!cO.is_valid_element(i)) continue;
+            auto idx = cO.get_multidimensional_index(i);   // [0] = dim, [1] = head row
+            orow[(uint)idx[1] * (uint)FA_D + (uint)idx[0]] = cO[i] * sSg[idx[1] * FA_BK + 16];
+        }
+    }
+}
+
+#define FA_INST(NSG, MODE, NAME) \
+  template [[host_name(NAME)]] kernel void muse_attn_gqa16_tops<NSG, MODE>( \
+    device const float*, device const half*, device const half*, device const uchar*, device const half2*, \
+    device const uchar*, device const half2*, device const uint*, device const uint*, device float*, \
+    constant AttnParamsT&, device const uint*, device const uint*, uint, uint, uint, uint2);
+// BQ = 8 tokens (8 simdgroups, 256 threads) per threadgroup. M5 Pro microbenchmark, B=512 chunk vs the
+// stock BQ8 kernels: SWA 2048 window 3.6 -> 1.1-1.25 ms, Q4 global 7.7K ctx 13.5 -> 3.9 ms (17 TFLOP/s),
+// sparse Q4 global 13.9 -> 4.0-4.2 ms. 4 simdgroups (BQ = 4) was 1.5x slower on SWA, equal on Q4.
+FA_INST(8, FA_SWA_F16,        "k_muse_attn_swa_gqa16_tops")
+FA_INST(8, FA_GLOB_Q4,        "k_muse_attn_global_gqa16_tops")
+FA_INST(8, FA_GLOB_Q4_SPARSE, "k_muse_attn_global_gqa16_sparse_tops")

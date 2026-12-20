@@ -26,8 +26,9 @@ Both engines log what they picked:
 
 ```
 [Muse HW] Apple M5 Pro | 20-core GPU (Apple10) | CPU 6S+12P (3 big clusters) | 64 GB -> profile 'm5-pro' (matched)
-[Muse HW] prefill split: GPU ffn [0..12288) | AMX ffn [12288..12288) x6 workers | ANE ffn [12288..19968) 5 tiles | ...
+[Muse HW] prefill split: GPU ffn [0..12288) | AMX ffn [12288..12288) x6 workers | ANE ffn [12288..19968) 5 tiles | ... | tensor-ops=on tensor-attn=on
 [Muse HW] Metal 4 tensor-op GEMMs: ENABLED (GPU Neural Accelerators)
+[Muse HW] Metal 4 tensor-op prefill attention: ENABLED (GPU Neural Accelerators)
 [Qwen4 HW] fabrics: ANE=on AMX=on MTP-K=3 (profile)
 ```
 
@@ -48,6 +49,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse Metal 4 tensor-op GEMMs | off | **on** | `MUSE_TENSOR_OPS` |
 | Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
 | Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
+| Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
@@ -66,8 +68,9 @@ The M5 GPU has a matrix unit in each core, the Neural Accelerator. Shaders reach
 Metal 4 tensor ops (`MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d`). The stock kernels use
 `simdgroup_matrix`, which runs on the regular ALUs and never touches these units.
 
-`engines/muse/muse_tensor_kernels.metal` adds three kernels. They are compiled with `-std=metal4.0`
-into the same metallib; toolchains without Metal 4 skip them with a warning.
+`engines/muse/muse_tensor_kernels.metal` adds three GEMM kernels (below) and the prefill attention
+kernels (next section). They are compiled with `-std=metal4.0` into the same metallib; toolchains
+without Metal 4 skip them with a warning, and the engine falls back to the stock kernels.
 
 | Kernel | Replaces | Used for |
 |---|---|---|
@@ -110,6 +113,121 @@ Tile search for the 512-token GEMM (TFLOP/s):
 The tensor-op kernels are at least as accurate as the stock ones. End-to-end, Muse logits move by
 about 1e-3 relative (FP32 accumulation order), the first token is unchanged, and greedy output
 matches token for token until the first near-tie.
+
+### Prefill attention (`MUSE_TENSOR_ATTN`)
+
+With the GEMMs on the Neural Accelerators, prefill attention became the part of a chunk that grows
+with context: the stock BQ8 FlashAttention kernels (`simdgroup_matrix`) run at about 4.5–5 TFLOP/s,
+and on long prompts they took about a quarter of the GPU time of every 512-token chunk.
+
+`muse_tensor_kernels.metal` adds one tensor-op FlashAttention kernel, instantiated for the three
+prefill cases:
+
+| Kernel | Replaces | Cache |
+|---|---|---|
+| `k_muse_attn_swa_gqa16_tops` | `k_muse_attn_swa_gqa16_bq8` | 39 sliding-window layers, FP16 ring (2,048 window) |
+| `k_muse_attn_global_gqa16_tops` | `k_muse_attn_global_gqa16_bq8` | 13 global layers, fractional_q4 cache, dense causal |
+| `k_muse_attn_global_gqa16_sparse_tops` | `k_muse_attn_global_gqa16_sparse_bq8` | global layers past 8,192 tokens (Quest-selected 64-token blocks) |
+
+A threadgroup handles one KV head, 8 tokens and their 16 query heads (8 simdgroups, one token
+each). 32-key K and V tiles are staged in threadgroup memory and shared by all 128 query rows; the
+next tile's loads are issued into registers before the current tile's matmuls. Each simdgroup runs
+`S = Q·Kᵀ` (16×32, K = 128) and `O += P·V` (16×128, K = 32) with `matmul2d`; Q stays in a cooperative
+input tensor for the whole kernel and O in a cooperative destination. The math is the stock
+kernels': Q is pre-scaled by `scale·log2(e)` and rounded to half, the Q4 cache is dequantised with
+the same half arithmetic, S and O accumulate in FP32, the online softmax works in the exp2 domain
+with the same lazy rescale (the running max only moves when a tile exceeds it by more than 10), P is
+rounded to half for PV, and the masks (window, causal, sparse block lists) and KV ranges per
+8-token group are identical. It is used for single-slot chunks of B ≥ 128 (the same gate as the
+BQ8 kernels): CLI chunks and both halves of the two-step daemon step. Smaller batches, decode and
+DFlash verify keep the stock kernels.
+
+Microbenchmark, B = 512 chunk, 32 query heads, 2 KV heads, against the stock BQ8 kernels on the same
+inputs (K/V written by the engine's own QK-norm/RoPE/KV-store kernel; median of 10; ranges are two
+sessions):
+
+| Case | Stock BQ8 | Tensor ops | Speed-up |
+|---|---|---|---|
+| SWA, chunk at 0 (causal 512) | 0.61–0.66 ms | 0.20–0.24 ms | 2.5–3.3× |
+| SWA, chunk at 1,536 | 3.24–3.33 ms (4.6 TFLOP/s) | 1.01–1.12 ms (13.4–15.0) | 2.9–3.3× |
+| SWA, full 2,048 window (chunk at 15,872) | 3.61–3.73 ms (4.7 TFLOP/s) | 1.11–1.26 ms (13.7–15.5) | 2.9–3.4× |
+| Q4 global, chunk at 1,536 | 3.16–3.21 ms (4.7 TFLOP/s) | 0.90 ms (16.7) | 3.5× |
+| Q4 global, chunk at 7,680 | 13.5 ms (4.9 TFLOP/s) | 3.89–3.94 ms (17.0) | 3.5× |
+| Q4 sparse global, chunk at 15,872 (128 blocks) | 13.9 ms | 4.07–4.16 ms (16.5–16.8) | 3.3–3.4× |
+| Q4 sparse global, chunk at 60,416 | 13.9–14.0 ms | 4.04–4.25 ms (16.1–17.0) | 3.3–3.5× |
+
+Variants tried: 4 simdgroups (4 tokens) per threadgroup was 1.5× slower on SWA (each K/V tile is
+reused by half as many rows) and the same on Q4; without the register prefetch SWA was 1.5 ms. A
+single 4-simdgroup `matmul2d` per tile is not possible because cooperative input tensors need a
+single simdgroup.
+
+Numerics on the same inputs: tensor ops vs stock differ by a mean relative 4e-6–5e-5 (max
+2.6e-3 absolute on outputs up to 4.5), and both are equally far from an FP64 reference computed from
+the same half-rounded Q and dequantised K/V (mean relative 7e-5 for SWA, 2e-4 for Q4; this is the
+half rounding of P that both kernels share). On the real model (`FRANKENSTEIN_ATTN_CHECK`, below),
+layers 0, 3, 26 and 47 of the 2,159-token parity prompt agree with the stock kernel to a mean
+relative 1e-6–7e-6 and at most 9e-4 of the row maximum.
+
+`--test-parity` on the 2,159-token prompt:
+
+| Configuration | `PARITY_LM_TOP5` |
+|---|---|
+| `m3-max` (stock, upstream) | `328:18.2747 1043:8.7942 200023:8.3950 38:7.8670 43:7.6956` |
+| `m3-max` + tensor-op attention only | `328:18.2541 1043:8.7852 200023:8.4454 38:7.8666 43:7.7505` |
+| `m5-pro` with `MUSE_TENSOR_ATTN=0` (GEMMs only) | `328:18.3253 1043:8.8909 200023:8.4505 38:7.9435 43:7.8222` |
+| `m5-pro` | `328:18.2918 1043:9.1185 200023:8.6209 38:8.1944 43:8.1756` |
+
+On its own the attention kernel moves the top logits by at most 0.055, less than the tensor-op GEMMs
+did (0.05–0.13). Combined with them, the perturbations compound through the 52 layers to at most
+0.35; the top-5 order is unchanged.
+
+#### End-to-end effect
+
+Attention's share of GPU time over a whole CLI prefill (`FRANKENSTEIN_ATTN_PROF=1`; the 16K figure is
+from the first 16K tokens of the 61K prompt):
+
+| Prompt | Stock BQ8 | Tensor ops | Per 512-token chunk, at the end of the prompt |
+|---|---|---|---|
+| 2,159 tokens | 5.6% | 2.3% | 162 → 60 ms (chunk at 1,536) |
+| 16,384 tokens | 20.0% | 7.4% | 360 → 120 ms |
+| 61,189 tokens | 24.0% | 8.9% | 355–390 → 120–148 ms |
+
+In the daemon's two-step B = 1,024 steps at 9–12K tokens, attention went from 807–818 ms (25%) to
+262–267 ms (9.6%) per step.
+
+Prefill throughput, `m5-pro` with `MUSE_TENSOR_ATTN=0` against `=1`, same build, runs alternated on
+the same machine (two runs each, five for the daemon at 2K):
+
+| Prompt | CLI, B = 512 chunks | Daemon, two-step |
+|---|---|---|
+| 2,159 tokens | 437–441 → 438–455 tok/s (+2%) | 341–376 → 373–402 tok/s (+7%, median of 5; noisy) |
+| 16,384 tokens | 344–347 → 374–377 tok/s (+9%) | 323–325 → 363–369 tok/s (+12%) |
+| 61,189 tokens | 321–329 → 372–373 tok/s (+15%) | 314–316 → 352–358 tok/s (+13%) |
+
+Daemon prefill is measured as prompt tokens over time to first token, with a different prompt per
+request so the prefix cache never hits. At 2K the last chunk (fewer than 128 tokens) still runs on the
+stock kernel, and attention was only 6% of the time to begin with.
+
+Greedy output: through the daemon, the 2,159-token and 16,384-token prompts give the same 48 tokens
+with and without the kernel. On the 61K needle prompt the answers are coherent either way, but
+long-context runs are not deterministic even on the stock path (two stock runs at 16K differ by up to
+0.44 in the second logit, and at 61K by 0.12 in the top logit), so they are not token-for-token
+comparable. Of two tensor-op runs, one recalled "PURPLE-OTTER-7731" exactly and one said it
+could not find a passphrase; two stock runs answered "PURPLE-OTTER-7777" and "PURPLE-RAINBOW-??". On the real model, layers 3 (global,
+sparse past 8K) and 40 (SWA) match the stock kernel in every chunk of the 16K prompt (mean relative
+4e-6–8e-6, at most 6.4e-4 of the row maximum), so the kernel does not drift at long context.
+
+#### Measuring attention's share of prefill
+
+Two opt-in debug switches (off by default, no cost when unset):
+
+- `FRANKENSTEIN_ATTN_PROF=1` moves every prefill attention block into its own compute encoder with
+  GPU timestamps at its start and end (stage-boundary counter sampling) and prints, per forward,
+  the command buffer's GPU time and the SWA and global attention time:
+  `[AttnProf] fwd pos=15360 B=512 wall=1474.6ms cbGPU=1473.4ms attn=359.6ms (24.4%: swa 170.7ms x39, glob 189.0ms x12) | cum 16384 tok: attn 20.0% of GPU`.
+  It covers CLI chunks (`fwd`) and daemon two-step steps (`2S`).
+- `FRANKENSTEIN_ATTN_CHECK=<layer>` runs the stock kernel next to the tensor-op one on that layer of
+  every CLI chunk and prints the difference.
 
 ## How `m5-pro` was tuned
 
@@ -177,6 +295,11 @@ Qwen4 keeps the upstream kernels. Its decode is close to memory-bandwidth-bound:
 spends 7.3 ms in MoE GEMMs, against about 5.7 ms needed just to read the weights. Its prefill does
 about 6 GFLOP per token, so it is not limited by matmul throughput either. Porting its MXFP4 MoE
 kernels to tensor ops is left for later.
+
+Its prefill attention (`k_qsa_attend_sparse_chunk`, 10 of 40 layers) is not ported either. Each
+token attends to its own top-2,048 selection of KV positions, so tokens in a chunk share no K/V tiles,
+and the tile reuse that makes the Muse kernel fast does not exist. A tensor-op version would have to
+work one token at a time (8 query heads sharing a 256-dimension KV head), with gathered K/V rows.
 
 ## Muse decode: where one speculative step goes
 

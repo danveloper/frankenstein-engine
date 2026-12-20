@@ -93,6 +93,7 @@ struct HwProfile {
     bool     museTensorOps    = false; // Metal 4 matmul2d GEMMs for prefill + DFlash verify (M5 GPU Neural Accelerators)
     bool     museB16SplitK    = false; // decode-shaped (B<=16) tensor-op GEMMs: split-K + per-shape K-stage (needs tensor ops)
     bool     museB16Coop      = false; // decode-shaped (B<=16) GEMV-style tensor-op GEMMs, no threadgroup staging (needs tensor ops)
+    bool     museTensorAttn   = false; // Metal 4 matmul2d FlashAttention for prefill chunks (B >= 128)
 
     // ---- Qwen4 ----
     uint32_t qwenMtpK         = 3;     // default MTP draft depth (daemon + CLI)
@@ -138,6 +139,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museTensorOps   = true;
         p.museB16SplitK   = true;   // DFlash verify GEMMs 119.6 -> 110.7 ms per step, greedy output unchanged (HW_PROFILES.md)
         p.museB16Coop     = true;   // B=16 GEMMs stream 205-225 GB/s instead of 100-180; verify 110.7 -> 90.1 ms per step (HW_PROFILES.md)
+        p.museTensorAttn  = true;   // prefill attention 3-3.5x faster (microbenchmark), see docs
         p.qwenMtpK        = 3;
         v.push_back(p);
     }
@@ -263,6 +265,7 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     p.museTensorOps = h.hasGpuTensorOps && base.museTensorOps;
     p.museB16SplitK = p.museTensorOps && base.museB16SplitK;
     p.museB16Coop   = p.museTensorOps && base.museB16Coop;
+    p.museTensorAttn = h.hasGpuTensorOps && base.museTensorAttn;
     return p;
 }
 
@@ -324,13 +327,14 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     note(envBool("MUSE_TENSOR_OPS",    p.museTensorOps),   "MUSE_TENSOR_OPS");
     note(envBool("MUSE_B16_SPLITK",    p.museB16SplitK),   "MUSE_B16_SPLITK");
     note(envBool("MUSE_B16_COOP",      p.museB16Coop),     "MUSE_B16_COOP");
+    note(envBool("MUSE_TENSOR_ATTN",   p.museTensorAttn),  "MUSE_TENSOR_ATTN");
     note(envU32 ("QWEN_MTP_K",         p.qwenMtpK),        "QWEN_MTP_K");
     note(envBool("QWEN_ANE",           p.qwenAne),         "QWEN_ANE");
     note(envBool("QWEN_AMX",           p.qwenAmx),         "QWEN_AMX");
     note(envF64 ("GPU_PEAK_TFLOPS",    p.gpuPeakTflops),   "GPU_PEAK_TFLOPS");
 
     // Tensor ops need hardware support no matter what the profile says.
-    if (!c.hw.hasGpuTensorOps) p.museTensorOps = false;
+    if (!c.hw.hasGpuTensorOps) { p.museTensorOps = false; p.museTensorAttn = false; }
     if (!p.museTensorOps) { p.museB16SplitK = false; p.museB16Coop = false; }
     if (c.hw.gpuCores) p.gpuCoresHint = c.hw.gpuCores;
     return c;
