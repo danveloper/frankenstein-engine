@@ -6,6 +6,7 @@ count and the telemetry peaks were all constants for that chip. They now come fr
 **hardware profile**, chosen at startup.
 
 The code is in `engines/common/hw_profile.h` (header-only, shared by both engines).
+See [inference performance on M5 Max](INFERENCE_PERF.md) for daemon and decode benchmarks.
 
 ## How a profile is chosen
 
