@@ -13,6 +13,7 @@ struct EncodeChatResult: Sendable {
     let nTokens: Int
     let imgFile: String?
     let nVisTokens: Int
+    let startsInThink: Bool?
 }
 
 final class EngineBridge: @unchecked Sendable {
@@ -80,11 +81,20 @@ final class EngineBridge: @unchecked Sendable {
         return "\(museModelDir)-assistant"
     }()
 
+    static let nemotronEngineBin = "\(buildDir)/nemotron_engine"
+    static let nemotronMetallib  = "\(buildDir)/nemotron_kernels.metallib"
+    static let nemotronTokScript = "\(repoRoot)/engines/nemotron/nemotron_tok_bridge.py"
+    static let nemotronModelDir: String = {
+        if let n = ProcessInfo.processInfo.environment["NEMOTRON_WEIGHTS"], !n.isEmpty { return n }
+        return "\(modelsDir)/Nemotron-Labs-Cascade-3-30B-A3B-oQ4e"
+    }()
+
     static func isModelInstalled(_ model: FrankensteinModel) -> Bool {
         let fm = FileManager.default
         switch model {
-        case .muse15: return fm.fileExists(atPath: "\(museModelDir)/config.json")
-        case .qwen4:  return fm.fileExists(atPath: "\(qwenWeightsDir)/config.json")
+        case .muse15:    return fm.fileExists(atPath: "\(museModelDir)/config.json")
+        case .qwen4:     return fm.fileExists(atPath: "\(qwenWeightsDir)/config.json")
+        case .nemotron3: return fm.fileExists(atPath: "\(nemotronModelDir)/config.json")
         }
     }
 
@@ -92,17 +102,20 @@ final class EngineBridge: @unchecked Sendable {
         if let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_MODEL"]?
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if raw.contains("nemotron") || raw.contains("cascade") { return .nemotron3 }
             if raw.contains("qwen") { return .qwen4 }
             if raw.contains("muse") { return .muse15 }
         }
-        if isModelInstalled(.muse15) { return .muse15 }
-        if isModelInstalled(.qwen4)  { return .qwen4 }
+        if isModelInstalled(.nemotron3) { return .nemotron3 }
+        if isModelInstalled(.muse15)    { return .muse15 }
+        if isModelInstalled(.qwen4)     { return .qwen4 }
         return .muse15
     }
 
     let state: FrankensteinState
     let fastQwenDecoder: FastQwen4Decoder
     let fastMuseDecoder: FastMuseDecoder
+    let fastNemotronDecoder: FastMuseDecoder
 
     // Active model + swap serialization (48 GB RAM rule: strictly 1 resident engine at a time!)
     private let swapLock = NSLock()
@@ -203,6 +216,7 @@ final class EngineBridge: @unchecked Sendable {
 
     private let qwenTok: TokProcess
     private let museTok: TokProcess
+    private let nemotronTok: TokProcess
 
     // Engine subprocess (true multi-slot concurrent routing!)
     private let engLock = NSLock()
@@ -230,17 +244,24 @@ final class EngineBridge: @unchecked Sendable {
     private var activeReqs: [String: ActiveReq] = [:]
     private var readySem = DispatchSemaphore(value: 0)
     private var isEngineReady = false
+    private var isStoppingEngine = false
+    private var lastEngineStderr = ""
 
     init(state: FrankensteinState) {
         self.state = state
         self.fastQwenDecoder = FastQwen4Decoder(weightsDir: Self.qwenWeightsDir)
         self.fastMuseDecoder = FastMuseDecoder(modelDir: Self.museModelDir)
+        self.fastNemotronDecoder = FastMuseDecoder(modelDir: Self.nemotronModelDir, vocabSize: 131072)
         self.qwenTok = TokProcess(scriptPath: Self.qwenTokScript, extraEnv: [
             "QWEN4_WEIGHTS": Self.qwenWeightsDir,
             "FRANKENSTEIN_MODELS_DIR": Self.modelsDir
         ])
         self.museTok = TokProcess(scriptPath: Self.museTokScript, extraEnv: [
             "MUSE_MODEL_DIR": Self.museModelDir,
+            "FRANKENSTEIN_MODELS_DIR": Self.modelsDir
+        ])
+        self.nemotronTok = TokProcess(scriptPath: Self.nemotronTokScript, extraEnv: [
+            "NEMOTRON_WEIGHTS": Self.nemotronModelDir,
             "FRANKENSTEIN_MODELS_DIR": Self.modelsDir
         ])
     }
@@ -253,8 +274,9 @@ final class EngineBridge: @unchecked Sendable {
 
     func tokenBytes(for tid: UInt32, model: FrankensteinModel) -> [UInt8] {
         switch model {
-        case .qwen4:  return fastQwenDecoder.bytes(for: tid)
-        case .muse15: return fastMuseDecoder.bytes(for: tid)
+        case .qwen4:     return fastQwenDecoder.bytes(for: tid)
+        case .muse15:    return fastMuseDecoder.bytes(for: tid)
+        case .nemotron3: return fastNemotronDecoder.bytes(for: tid)
         }
     }
 
@@ -347,13 +369,15 @@ final class EngineBridge: @unchecked Sendable {
         stopEngine()
         qwenTok.stop()
         museTok.stop()
+        nemotronTok.stop()
     }
 
     // MARK: - Tokenizer Bridges
     private func tokProcess(for model: FrankensteinModel) -> TokProcess {
         switch model {
-        case .qwen4:  return qwenTok
-        case .muse15: return museTok
+        case .qwen4:     return qwenTok
+        case .muse15:    return museTok
+        case .nemotron3: return nemotronTok
         }
     }
 
@@ -378,7 +402,8 @@ final class EngineBridge: @unchecked Sendable {
               let nToks = resp["n_tokens"] as? Int else { return nil }
         let imgFile = (resp["img_file"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let nVis = (resp["n_vis_tokens"] as? Int) ?? 0
-        return EncodeChatResult(nTokens: nToks, imgFile: imgFile, nVisTokens: nVis)
+        let startsInThink = resp["starts_in_think"] as? Bool
+        return EncodeChatResult(nTokens: nToks, imgFile: imgFile, nVisTokens: nVis, startsInThink: startsInThink)
     }
 
     func encodeRaw(model: FrankensteinModel, prompt: String, outFile: String) -> Int? {
@@ -399,7 +424,12 @@ final class EngineBridge: @unchecked Sendable {
     // MARK: - Engine Daemon Process
     private func startEngine(model: FrankensteinModel, maxCtx: UInt32) {
         if !Self.isModelInstalled(model) {
-            let expected = (model == .muse15) ? Self.museModelDir : Self.qwenWeightsDir
+            let expected: String
+            switch model {
+            case .muse15:    expected = Self.museModelDir
+            case .qwen4:     expected = Self.qwenWeightsDir
+            case .nemotron3: expected = Self.nemotronModelDir
+            }
             NSLog("FrankensteinHUD: %@ weights not found at %@", model.shortName, expected)
             Task { @MainActor in
                 self.state.isReady = false
@@ -411,6 +441,8 @@ final class EngineBridge: @unchecked Sendable {
         }
         engLock.lock()
         isEngineReady = false
+        isStoppingEngine = false
+        lastEngineStderr = ""
         readySem = DispatchSemaphore(value: 0)
         let p = Process()
         switch model {
@@ -438,20 +470,41 @@ final class EngineBridge: @unchecked Sendable {
                 "--max-ctx", "\(maxCtx)",
                 "--chunk-size", "512"
             ]
+        case .nemotron3:
+            p.executableURL = URL(fileURLWithPath: Self.nemotronEngineBin)
+            p.arguments = [
+                "--weights", Self.nemotronModelDir,
+                "--metallib", Self.nemotronMetallib,
+                "--daemon",
+                "--frankenstein",
+                "--max-ctx", "\(maxCtx)",
+                "--chunk-size", "512"
+            ]
         }
         let inPipe = Pipe()
         let outPipe = Pipe()
+        let errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        p.standardError = errPipe
 
         do {
             try p.run()
             self.engProc = p
             self.engIn = inPipe.fileHandleForWriting
             let outFH = outPipe.fileHandleForReading
+            let errFH = errPipe.fileHandleForReading
+            let errDone = DispatchSemaphore(value: 0)
+            let errThr = Thread { [weak self] in
+                defer { errDone.signal() }
+                self?.engineStderrLoop(errFH, proc: p, model: model)
+            }
+            errThr.name = "FrankensteinEngineStderr-\(model.shortName)"
+            errThr.qualityOfService = .utility
+            errThr.start()
+
             let thr = Thread { [weak self] in
-                self?.engineReadLoop(outFH)
+                self?.engineReadLoop(outFH, proc: p, model: model, errDone: errDone)
             }
             thr.name = "FrankensteinEngineReader-\(model.shortName)"
             thr.qualityOfService = .userInteractive
@@ -459,12 +512,20 @@ final class EngineBridge: @unchecked Sendable {
             thr.start()
         } catch {
             NSLog("FrankensteinHUD: failed to launch %@ engine: %@", model.shortName, "\(error)")
+            let msg = "LAUNCH FAILED (\(model.shortName)): \(error.localizedDescription)"
+            Task { @MainActor in
+                self.state.isReady = false
+                self.state.phase = "ERROR"
+                self.state.bootStage = msg
+            }
+            self.readySem.signal()
         }
         engLock.unlock()
     }
 
     private func stopEngine() {
         engLock.lock()
+        isStoppingEngine = true
         if let fh = engIn {
             try? fh.write(contentsOf: Data("QUIT\n".utf8))
         }
@@ -502,7 +563,40 @@ final class EngineBridge: @unchecked Sendable {
         }
     }
 
-    private func engineReadLoop(_ fh: FileHandle) {
+    private func engineStderrLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel) {
+        var buf = Data()
+        while true {
+            let chunk = fh.availableData
+            if chunk.isEmpty { break }
+            buf.append(chunk)
+            while let nl = buf.firstIndex(of: 0x0A) {
+                let lineData = buf.subdata(in: buf.startIndex..<nl)
+                buf.removeSubrange(buf.startIndex...nl)
+                guard let raw = String(data: lineData, encoding: .utf8) else { continue }
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                NSLog("[%@ stderr] %@", model.shortName, line)
+                engLock.lock()
+                if self.engProc === proc {
+                    self.lastEngineStderr = line
+                }
+                engLock.unlock()
+            }
+        }
+        if !buf.isEmpty, let raw = String(data: buf, encoding: .utf8) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty {
+                NSLog("[%@ stderr] %@", model.shortName, line)
+                engLock.lock()
+                if self.engProc === proc {
+                    self.lastEngineStderr = line
+                }
+                engLock.unlock()
+            }
+        }
+    }
+
+    private func engineReadLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel, errDone: DispatchSemaphore) {
         var buf = Data()
         let decoder = JSONDecoder()
         while true {
@@ -514,6 +608,33 @@ final class EngineBridge: @unchecked Sendable {
                 buf.removeSubrange(buf.startIndex...nl)
                 guard let line = String(data: lineData, encoding: .utf8), !line.isEmpty else { continue }
                 handleEngineLine(line, decoder: decoder)
+            }
+        }
+        // If this process exited unexpectedly (not via stopEngine), unblock waiters and surface stderr in the HUD.
+        proc.waitUntilExit()
+        _ = errDone.wait(timeout: .now() + 0.25)
+        engLock.lock()
+        let unexpected = (self.engProc === proc && !self.isStoppingEngine)
+        let wasReady = self.isEngineReady
+        let errSnippet = self.lastEngineStderr
+        let rs = self.readySem
+        if unexpected {
+            self.isEngineReady = false
+            self.engProc = nil
+            self.engIn = nil
+        }
+        engLock.unlock()
+        if unexpected {
+            if !wasReady { rs.signal() }
+            let code = proc.terminationStatus
+            let detail = errSnippet.isEmpty ? "EXITED WITH STATUS \(code)" : errSnippet
+            let phase = wasReady ? "CRASH" : "ERROR"
+            let stage = "\(model.shortName) \(wasReady ? "EXITED" : "BOOT FAILED"): \(detail)"
+            NSLog("FrankensteinHUD: %@", stage)
+            Task { @MainActor in
+                self.state.isReady = false
+                self.state.phase = phase
+                self.state.bootStage = stage
             }
         }
         activeLock.lock()
@@ -630,6 +751,7 @@ final class EngineBridge: @unchecked Sendable {
                        imgFile: String? = nil,
                        maxTokens: Int,
                        temp: Double,
+                       topP: Double = 0.95,
                        topK: Int,
                        mtpK: Int = 3,
                        clientLabel: String,
@@ -660,9 +782,10 @@ final class EngineBridge: @unchecked Sendable {
             }
         }
 
-        let specK = (model == .muse15) ? 15 : mtpK
-        let imgArg = (model == .muse15 && imgFile != nil) ? " \(imgFile!)" : ""
-        let cmd = "REQ \(reqId) \(maxTokens) \(String(format: "%.3f", temp)) \(topK) \(specK) \(tagToSend) \(tokFile)\(imgArg)\n"
+        let specK = (model == .muse15) ? 15 : (model == .nemotron3 ? 0 : mtpK)
+        let imgArg = ((model == .muse15 || model == .qwen4) && imgFile != nil) ? " \(imgFile!)" : ""
+        let topPArg = (model == .qwen4) ? " top_p=\(String(format: "%.3f", topP))" : ""
+        let cmd = "REQ \(reqId) \(maxTokens) \(String(format: "%.3f", temp)) \(topK) \(specK) \(tagToSend) \(tokFile)\(imgArg)\(topPArg)\n"
         engLock.lock()
         let writeOK: Bool
         if let writeFH = engIn {
@@ -693,7 +816,7 @@ final class EngineBridge: @unchecked Sendable {
     func fireDemoPulse() {
         let port = state.serverPort
         let modelId = state.activeModel.rawValue
-        let isMuse = (state.activeModel == .muse15)
+        let activeM = state.activeModel
         DispatchQueue.global(qos: .userInitiated).async {
             guard let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions") else { return }
             var req = URLRequest(url: url)
@@ -701,9 +824,15 @@ final class EngineBridge: @unchecked Sendable {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("FrankensteinHUD/DemoPulse", forHTTPHeaderField: "User-Agent")
             let hw = HardwareInfo.current
-            let sysMsg = isMuse
-                ? "You are Muse Glimmer 1.5 (30B Dense + 50L ViT-G/14 Vision + 5L DFlash-2 16-token parallel speculator) running on a 6-fabric \(hw.chip) Frankenstein engine."
-                : "You are Qwen4 running on a 6-fabric \(hw.chip) Frankenstein engine (\(hw.gpuCores)c Metal GPU, 16c ANE 44-model fleet, HW TMU LUT, \(hw.amxUnits)x AMX, \(hw.hasHardwareRT ? "HW RT-Core" : "software") BVH, Soft-FPGA bitop10, 40.96GB NVMe SSD PLE)."
+            let sysMsg: String
+            switch activeM {
+            case .muse15:
+                sysMsg = "You are Muse Glimmer 1.5 (30B Dense + 50L ViT-G/14 Vision + 5L DFlash-2 16-token parallel speculator) running on a 6-fabric \(hw.chip) Frankenstein engine."
+            case .nemotron3:
+                sysMsg = "You are Nemotron-Labs Cascade-3-30B-A3B (23 Mamba-2 + 23 MoE + 6 Global NoPE Attention + 46-Model ANE SRAM fleet) running on a 6-fabric \(hw.chip) Frankenstein engine."
+            case .qwen4:
+                sysMsg = "You are Qwen4 running on a 6-fabric \(hw.chip) Frankenstein engine (\(hw.gpuCores)c Metal GPU, 16c ANE 44-model fleet, HW TMU LUT, \(hw.amxUnits)x AMX, \(hw.hasHardwareRT ? "HW RT-Core" : "software") BVH, Soft-FPGA bitop10, 40.96GB NVMe SSD PLE)."
+            }
             let body: [String: Any] = [
                 "model": modelId,
                 "stream": true,

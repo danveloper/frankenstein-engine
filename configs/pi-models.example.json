@@ -79,8 +79,53 @@
         },
         {
           "id": "qwen4-35b-a3b-frankenstein",
-          "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + ANE + SSD PLE + MTP)",
+          "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + 27L Vision + ANE + SSD PLE + MTP)",
           "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "input": [
+            "text",
+            "image"
+          ],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "contextWindow": 262144,
+          "maxTokens": 32768,
+          "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsLongCacheRetention": false,
+            "maxTokensField": "max_tokens",
+            "sendSessionAffinityHeaders": true,
+            "sessionAffinityFormat": "openai",
+            "supportsUsageInStreaming": true
+          }
+        },
+        {
+          "id": "nemotron-cascade-3-frankenstein",
+          "name": "Nemotron-Labs Cascade-3-30B-A3B Frankenstein (6-Fabric • 23M+23E+6A • 46-ANE)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "off",
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "xhigh"
+          },
           "input": [
             "text"
           ],
@@ -92,7 +137,15 @@
           },
           "contextWindow": 262144,
           "maxTokens": 32768,
+          "samplingParams": {
+            "temperature": 1.0
+          },
           "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": true,
+            "supportsLongCacheRetention": false,
+            "maxTokensField": "max_tokens",
             "sendSessionAffinityHeaders": true,
             "sessionAffinityFormat": "openai",
             "supportsUsageInStreaming": true

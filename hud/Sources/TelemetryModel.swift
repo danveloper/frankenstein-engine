@@ -3,25 +3,31 @@ import SwiftUI
 import Darwin
 
 enum FrankensteinModel: String, Sendable, CaseIterable {
-    case qwen4  = "qwen4-35b-a3b-frankenstein"
-    case muse15 = "muse-glimmer-1.5-frankenstein"
+    case qwen4     = "qwen4-35b-a3b-frankenstein"
+    case muse15    = "muse-glimmer-1.5-frankenstein"
+    case nemotron3 = "nemotron-cascade-3-frankenstein"
 
     var shortName: String {
         switch self {
-        case .qwen4:  return "QWEN4"
-        case .muse15: return "MUSE 1.5"
+        case .qwen4:     return "QWEN4"
+        case .muse15:    return "MUSE 1.5"
+        case .nemotron3: return "CASCADE 3"
         }
     }
 
     var hudBanner: String {
         switch self {
-        case .qwen4:  return "QWEN4-35B-A3B • 44-ANE FLEET"
-        case .muse15: return "MUSE GLIMMER 1.5 • 52L+ViT+DFLASH2"
+        case .qwen4:     return "QWEN4-35B-A3B • 27L ViT • 44-ANE FLEET"
+        case .muse15:    return "MUSE GLIMMER 1.5 • 52L+ViT+DFLASH2"
+        case .nemotron3: return "NEMOTRON CASCADE-3 30B-A3B • 23M+23E+6A • 46-ANE"
         }
     }
 
     static func resolve(_ modelStr: String) -> FrankensteinModel {
         let low = modelStr.lowercased()
+        if low.contains("nemotron") || low.contains("cascade") {
+            return .nemotron3
+        }
         if low.contains("muse") || low.contains("glimmer") || low.contains("wonder") {
             return .muse15
         }

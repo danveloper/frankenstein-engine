@@ -83,16 +83,25 @@ struct HardwareInfo: Sendable {
     }
 
     /// Fabric list for GET /health.
-    func fabrics(muse: Bool, profile: String, amx: Bool = true, tensorOps: Bool? = nil) -> [String] {
+    func fabrics(model: FrankensteinModel, profile: String, amx: Bool = true, tensorOps: Bool? = nil) -> [String] {
         let gpu = "\(gpuCores)c-Metal-GPU" + ((tensorOps ?? hasTensorOps) ? "+NeuralAccel" : "")
         let rt = hasHardwareRT ? "HW-RT-Core-BVH" : "SW-BVH"
-        if muse {
+        switch model {
+        case .muse15:
             var f = [gpu + "-FQ4", "16c-ANE-Static-Fleet"]
             if amx { f.append("\(amxUnits)x-AMX-FMA16") }
             f += ["Quest-SoftFPGA-Sparse8K", "Cross-Slot-KV-Blit", "50L-ViT-G14-Vision", "5L-DFlash2-B16", "HW-TMU-LUT", "profile:\(profile)"]
             return f
+        case .nemotron3:
+            var f = [gpu + "-oQ4e", "23L-Mamba2-SSM", "23L-MoE-128E-Top6", "6L-NoPE-FP16-KV-1M", "16c-ANE-46-SRAM-Fleet", "HW-TMU-LUT"]
+            if amx { f.append("\(amxUnits)x-CPU-AMX") }
+            f += ["Soft-FPGA-bitop10", rt, "NVMe-DiskKV", "profile:\(profile)"]
+            return f
+        case .qwen4:
+            var f = [gpu, "27L-ViT-Vision", "16c-ANE-44-Fleet", "HW-TMU-LUT"]
+            if amx { f.append("\(amxUnits)x-CPU-AMX") }
+            f += [rt, "Soft-FPGA-bitop10", "NVMe-SSD-40.96GB-PLE", "profile:\(profile)"]
+            return f
         }
-        return [gpu, "16c-ANE-44-Fleet", "HW-TMU-LUT", "\(amxUnits)x-CPU-AMX", rt, "Soft-FPGA-bitop10",
-                "NVMe-SSD-40.96GB-PLE", "profile:\(profile)"]
     }
 }

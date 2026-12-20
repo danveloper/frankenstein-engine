@@ -35,6 +35,7 @@
 #include <deque>
 #include <functional>
 #include "../common/hw_profile.h"
+#include "../common/prompt_reflex.h"
 
 // ============================================================================
 // Pure C++ / Objective-C++ / Metal Inference Engine for
@@ -76,9 +77,9 @@ struct Mxfp4GemvParams { uint64_t packByteOff; uint64_t scaleByteOff; uint32_t M
 struct Mxfp4ConvParams { uint64_t packByteOff; uint64_t scaleByteOff; uint64_t convWByteOff; uint32_t M; uint32_t K; };
 struct DeltaNetStepParams { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; };
 struct QsaPrepParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t pos; uint32_t maxSeq; float eps; float ropeTheta; };
-struct QsaPrepQuantParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t pos; uint32_t maxSeq; float eps; float ropeTheta; uint32_t kvQuant; uint32_t pad; };
+struct QsaPrepQuantParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t pos; uint32_t maxSeq; float eps; float ropeTheta; uint32_t kvQuant; uint32_t pad; int32_t ropeDelta; uint32_t pad2; };
 struct QsaIdxUpdateParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t pos; uint32_t maxGroups; float eps; float ropeTheta; };
-struct QsaIdxUpdateBParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t zeroHist; uint32_t outSlots[4]; };
+struct QsaIdxUpdateBParams { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t zeroHist; uint32_t outSlots[4]; int32_t ropeDelta; uint32_t pad2; };
 struct QsaIdxScoreParams { uint32_t baseSeqLen; uint32_t scoreStride; };
 struct QsaIdxScoreMbParams { uint32_t baseSeqLen; uint32_t scoreStride; uint32_t B; uint32_t pad; };
 struct QsaAttnParams { uint32_t seqLen; uint32_t maxSeq; uint32_t budget; };
@@ -93,7 +94,7 @@ struct GemmMxfp4ChunkParams { uint64_t packByteOff; uint64_t scaleByteOff; uint3
 struct ConvChunkParams      { uint64_t convWByteOff; uint32_t T; uint32_t inSlot; uint32_t outSlot; uint32_t pad; };
 struct ConvSplitParams      { uint64_t convWByteOff; uint32_t T; uint32_t inSlot; uint32_t outSlot; uint32_t qkvStride; uint32_t fromAne; uint32_t aneStrideHalf; uint32_t pad; };
 struct DeltaNetChunkParams  { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; uint32_t T; uint32_t inSlot; uint32_t outSlot; uint32_t pad; };
-struct QsaIdxChunkParams    { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t T; uint32_t inSlot; uint32_t outSlot; uint32_t pad; };
+struct QsaIdxChunkParams    { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t T; uint32_t inSlot; uint32_t outSlot; uint32_t pad; int32_t ropeDelta; uint32_t pad2; };
 struct QsaIdxSbParams       { uint32_t baseSeqLen; uint32_t scoreStride; uint32_t tOff; uint32_t sbLen; };
 struct AneChunkUnpackParams { uint32_t tOff; uint32_t S; uint32_t rowStrideHalf; uint32_t pad; };
 struct PackAneChanParams    { uint32_t B; uint32_t rowStrideHalf; uint32_t isF32; uint32_t pad; };
@@ -133,12 +134,25 @@ struct DeltaNetSessParams  { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint6
 struct PleConvB8Params          { uint64_t convWByteOff; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t outSlots[8]; };
 struct DnConvSpecB8Params       { uint64_t convWByteOff; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t outSlots[8]; };
 struct DeltaNetStepSpecB8Params { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t outSlots[8]; };
-struct QsaIdxUpdateB8Params     { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t zeroHist; uint32_t outSlots[8]; };
+struct QsaIdxUpdateB8Params     { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t zeroHist; uint32_t outSlots[8]; int32_t ropeDelta; uint32_t pad2; };
 struct UniqExpert16        { uint32_t eid; uint32_t tokMask; uint32_t pad0; uint32_t pad1; float w4[16]; };
 // Section 23: Yukon Overdrive structs (Draft Shortlist + Deferred DeltaNet Tape Replay)
 struct Q4ShortlistParams       { uint32_t leadRows; uint32_t totalRows; uint32_t K; uint32_t B; };
 struct DeltaNetDeferredParams  { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; uint32_t B; uint32_t inSlot; uint32_t outSlotFinal; uint32_t writeTape; uint32_t prevBaseSlot; uint32_t prevReplayKeep; uint32_t pad0; uint32_t pad1; };
 struct DeltaNetFlushParams     { uint32_t baseSlot; uint32_t dstSlot; uint32_t replayKeep; uint32_t pad; };
+// Section 24: Qwen4-VL 27L ViT + 3D M-RoPE structs
+struct VisGemmParams           { uint64_t wOff; uint64_t bOff; uint32_t N; uint32_t M; uint32_t K; uint32_t actOp; uint32_t addResidual; uint32_t hasBias; };
+struct VisPosParams            { uint64_t posOff; uint32_t gt; uint32_t gh; uint32_t gw; uint32_t D; };
+struct VisLnParams             { uint64_t wOff; uint64_t bOff; uint32_t N; uint32_t D; float eps; uint32_t pad; };
+struct VisQkvRopeParams        { uint32_t gt; uint32_t gh; uint32_t gw; uint32_t N; float ropeTheta; uint32_t pad; };
+struct VisAttnParams           { uint32_t N; uint32_t frameLen; uint32_t numHeads; uint32_t headDim; float scale; uint32_t pad; };
+struct ScatterVisRep4Params    { uint32_t T; uint32_t H; uint32_t nVis; uint32_t nStreams; };
+struct Int4Pos                 { int32_t t; int32_t h; int32_t w; int32_t pad; };
+struct VisImgSpan {
+    uint64_t hash = 0;
+    uint32_t gt = 0, gh = 0, gw = 0, nOut = 0;
+    size_t   firstTok = 0, lastTok = 0;
+};
 
 // macOS Real-Time Audio Workgroup Interval (AudioWorkIntervalCreate + os_workgroup_interval_start):
 // Pins host command-buffer submission thread to a P-core at full clock without DVFS dips!
@@ -1257,6 +1271,58 @@ public:
     // Section 23: Yukon Overdrive pipelines (Draft Vocab Shortlist + Deferred DeltaNet Tape Replay!)
     id<MTLComputePipelineState> pQ4GemvShort, pQ4GemvBShort, pArgmax2Short, pArgmax2BShort;
     id<MTLComputePipelineState> pDnStepBDef, pDnStepSpecB8Def, pDnTapeFlush;
+    // Section 24: Qwen4-VL 27-Layer ViT + Interleaved 3D M-RoPE pipelines & weights
+    static constexpr uint32_t IM_START_ID    = 248045u;
+    static constexpr uint32_t IM_END_ID      = 248046u;
+    static constexpr uint32_t IMAGE_PAD_ID   = 248056u;
+    static constexpr uint32_t Q4V_MAGIC      = 0x51345631u;
+    static constexpr uint32_t VIS_DEPTH      = 27u;
+    static constexpr uint32_t VIS_HIDDEN     = 1152u;
+    static constexpr uint32_t VIS_MLP_DIM    = 4304u;
+    static constexpr uint32_t VIS_HEADS      = 16u;
+    static constexpr uint32_t VIS_HEAD_DIM   = 72u;
+    static constexpr uint32_t VIS_PATCH_DIM  = 1536u; // 3 * 2 * 16 * 16
+    static constexpr uint32_t VIS_MERGE_DIM  = 4608u; // 4 * 1152
+    static constexpr float    VIS_LN_EPS     = 1e-6f;
+    static constexpr float    VIS_ROPE_THETA = 10000.0f;
+    static constexpr size_t   MAX_VIS_CACHE_BYTES = 256ULL * 1024ULL * 1024ULL; // ~65-100 screenshots in RAM!
+
+    struct CachedVisEmb {
+        uint32_t gt = 0, gh = 0, gw = 0, nOut = 0;
+        uint64_t lruTick = 0;
+        std::vector<__fp16> data; // [nOut * HIDDEN] FP16 -> 4 KiB/tok
+    };
+    std::unordered_map<uint64_t, CachedVisEmb> visEmbCache;
+    size_t   visCacheBytes = 0;
+    uint64_t visCacheTick  = 0;
+
+    struct VisBlockWeights {
+        TensorRef norm1W, norm1B, norm2W, norm2B;
+        TensorRef qkvW, qkvB, projW, projB;
+        TensorRef fc1W, fc1B, fc2W, fc2B;
+    };
+    struct VisionWeights {
+        bool ready = false;
+        TensorRef patchProjW, patchProjB, posEmbedW;
+        VisBlockWeights blocks[VIS_DEPTH];
+        TensorRef mergerNormW, mergerNormB;
+        TensorRef mergerFc1W, mergerFc1B, mergerFc2W, mergerFc2B;
+    } vis;
+
+    id<MTLComputePipelineState> pQsaPrepQuantMropeB, pQsaPrepKvOnlyMropeB, pQsaPrepQFromAneMropeB;
+    id<MTLComputePipelineState> pQsaIdxQMropeChunk, pQsaIdxKTailMropeChunk;
+    id<MTLComputePipelineState> pVisFp16ToF32, pVisBf16Gemm, pVisPosEmbedAdd, pVisLayerNorm;
+    id<MTLComputePipelineState> pVisQkvRope, pVisFlashAttn, pScatterVisRep4;
+    id<MTLBuffer> bChMropePos = nil;      // [chunkSize] Int4Pos (t, h, w, 0)
+    id<MTLBuffer> bChMropeGrpStart = nil; // [chunkSize] Int4Pos of group-start token (pos & ~3)
+    id<MTLBuffer> bChVisIdx = nil;        // [chunkSize] int32 (-1 or index in curVisEmbBuf)
+    int32_t  curRopeDelta = 0;            // bound slot's M-RoPE decode/text offset (0 for text-only!)
+    bool     curChunkUseMrope = false;    // true while active chunk uses 3D M-RoPE buffers!
+    id<MTLBuffer> curVisEmbBuf = nil;     // [curVisTokCount, 2048] FP32 vision embeddings (for CLI/single-slot)
+    uint32_t curVisTokCount = 0;
+    std::vector<int32_t> curPromptVisSlot;
+    std::vector<Int4Pos> curPromptPosTHW;
+    double lastVisMs = 0.0;
     bool useDraftShortlist = true;
     bool useDeferredDn     = true;
     static constexpr uint32_t DRAFT_LEAD_ROWS = 65536u;
@@ -1577,6 +1643,19 @@ public:
         pDnStepBDef            = mk(@"k_deltanet_step_b_deferred");
         pDnStepSpecB8Def       = mk(@"k_deltanet_step_spec_b8_deferred");
         pDnTapeFlush           = mk(@"k_deltanet_tape_flush");
+        // Section 24: Qwen4-VL 27L ViT + Interleaved 3D M-RoPE pipelines
+        pQsaPrepQuantMropeB    = mk(@"k_qsa_prep_kv_quant_mrope_b");
+        pQsaPrepKvOnlyMropeB   = mk(@"k_qsa_prep_kv_only_mrope_b");
+        pQsaPrepQFromAneMropeB = mk(@"k_qsa_prep_q_from_ane_mrope_b");
+        pQsaIdxQMropeChunk     = mk(@"k_qsa_idx_q_mrope_chunk");
+        pQsaIdxKTailMropeChunk = mk(@"k_qsa_idx_k_tail_mrope_chunk");
+        pVisFp16ToF32          = mk(@"k_vis_fp16_to_f32");
+        pVisBf16Gemm           = mk(@"k_vis_bf16_gemm");
+        pVisPosEmbedAdd        = mk(@"k_vis_pos_embed_add");
+        pVisLayerNorm          = mk(@"k_vis_layernorm");
+        pVisQkvRope            = mk(@"k_vis_qkv_rope");
+        pVisFlashAttn          = mk(@"k_vis_flash_attn");
+        pScatterVisRep4        = mk(@"k_scatter_vision_repeat4");
         bDraftTailIds          = [dev newBufferWithLength:DRAFT_MAX_TAIL * 4 options:MTLResourceStorageModeShared];
         resetDraftShortlist();
         workInterval.init(4.0);
@@ -1668,6 +1747,37 @@ public:
         embedTokens = getT("model.language_model.embed_tokens.weight");
         lmHead      = getT("lm_head.weight");
         finalMixer  = getHC("model.language_model.hyper_connection_mixer", false);
+
+        // Bind Qwen4-VL 27-Layer ViT + PatchMerger BF16 weights zero-copy from shard2 (0 B extra RAM!)
+        if (tmap.count("model.visual.patch_embed.proj.weight")) {
+            vis.patchProjW = getT("model.visual.patch_embed.proj.weight");
+            vis.patchProjB = getT("model.visual.patch_embed.proj.bias");
+            vis.posEmbedW  = getT("model.visual.pos_embed.weight");
+            for (uint32_t vb = 0; vb < VIS_DEPTH; vb++) {
+                std::string bp = "model.visual.blocks." + std::to_string(vb);
+                auto &blk = vis.blocks[vb];
+                blk.norm1W = getT(bp + ".norm1.weight");
+                blk.norm1B = getT(bp + ".norm1.bias");
+                blk.norm2W = getT(bp + ".norm2.weight");
+                blk.norm2B = getT(bp + ".norm2.bias");
+                blk.qkvW   = getT(bp + ".attn.qkv.weight");
+                blk.qkvB   = getT(bp + ".attn.qkv.bias");
+                blk.projW  = getT(bp + ".attn.proj.weight");
+                blk.projB  = getT(bp + ".attn.proj.bias");
+                blk.fc1W   = getT(bp + ".mlp.linear_fc1.weight");
+                blk.fc1B   = getT(bp + ".mlp.linear_fc1.bias");
+                blk.fc2W   = getT(bp + ".mlp.linear_fc2.weight");
+                blk.fc2B   = getT(bp + ".mlp.linear_fc2.bias");
+            }
+            vis.mergerNormW = getT("model.visual.merger.norm.weight");
+            vis.mergerNormB = getT("model.visual.merger.norm.bias");
+            vis.mergerFc1W  = getT("model.visual.merger.linear_fc1.weight");
+            vis.mergerFc1B  = getT("model.visual.merger.linear_fc1.bias");
+            vis.mergerFc2W  = getT("model.visual.merger.linear_fc2.weight");
+            vis.mergerFc2B  = getT("model.visual.merger.linear_fc2.bias");
+            vis.ready = true;
+            std::cerr << "[Qwen4 Vision] Bound 27L ViT + PatchMerger (333 BF16 tensors, 0 B extra RAM)!\n";
+        }
 
         // Read Layer 1 PLE N-gram hash constants directly from shard2!
         auto readI64Buf = [&](const std::string &k, int64_t *dst, size_t cnt) {
@@ -1960,6 +2070,9 @@ public:
         bChMoeOut        = mkPriv((size_t)chunkSize * 8 * HIDDEN * 2);
         bChShMid         = mkPriv((size_t)chunkSize * 512 * 2);
         bChBlkOut        = mkPriv((size_t)chunkSize * HIDDEN * 4);
+        bChMropePos      = mkSh((size_t)chunkSize * sizeof(Int4Pos));
+        bChMropeGrpStart = mkSh((size_t)chunkSize * sizeof(Int4Pos));
+        bChVisIdx        = mkSh((size_t)chunkSize * sizeof(int32_t));
         // Section 20B: Fused B=1..16 Multi-Session Decode Scratch Buffers (~22 MiB)
         bMsHyper        = mkPriv(MAX_MS_B * HC_HIDDEN * 4);
         bMsHyperNorm    = mkPriv(MAX_MS_B * HC_HIDDEN * 4);
@@ -2667,7 +2780,7 @@ public:
         bool needSparse = (maxGroupsT > 512u);
 
         // 1. Run KV quantization + Q/K RoPE CONCURRENTLY with QSA Indexer group update (+ zero hist if sparse)!
-        QsaPrepQuantParams qp = { qNorm.byteOff, kNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+        QsaPrepQuantParams qp = { qNorm.byteOff, kNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, curRopeDelta, 0u };
         [enc setComputePipelineState:pQsaPrepQuantB];
         [enc setBuffer:bQkv offset:0 atIndex:0];
         [enc setBuffer:bQsaK offset:0 atIndex:1];
@@ -2684,7 +2797,7 @@ public:
 
         QsaIdxUpdateBParams ip = { idxQN.byteOff, idxKN.byteOff, basePos, maxGroups, RMS_EPS, ROPE_THETA,
                                    B, inSlot, writeAll ? 1u : 0u, needSparse ? 1u : 0u,
-                                   { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
+                                   { outSlots[0], outSlots[1], outSlots[2], outSlots[3] }, curRopeDelta, 0u };
         [enc setComputePipelineState:pQsaIdxUpdateQ8B];
         [enc setBuffer:bQsaIdxQK offset:0 atIndex:0];
         [enc setBuffer:shards[idxQN.shardIdx] offset:0 atIndex:1];
@@ -4119,7 +4232,7 @@ public:
         }
         memBarrier(enc);
 
-        QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+        QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, curRopeDelta, 0u };
         [enc setComputePipelineState:pQsaPrepKvOnlyB];
         [enc setBuffer:bQsaK offset:0 atIndex:0];
         [enc setBuffer:bQsaV offset:0 atIndex:1];
@@ -4131,7 +4244,7 @@ public:
         [enc setBytes:&qp length:sizeof(qp) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(2, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        QsaIdxUpdateBParams ip = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, mtpPos, maxGroups, RMS_EPS, ROPE_THETA, B, 0u, 0u, 0u, {0,0,0,0} };
+        QsaIdxUpdateBParams ip = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, mtpPos, maxGroups, RMS_EPS, ROPE_THETA, B, 0u, 0u, 0u, {0,0,0,0}, curRopeDelta, 0u };
         [enc setComputePipelineState:pQsaIdxUpdateQ8B];
         [enc setBuffer:bQsaIdxQK offset:0 atIndex:0];
         [enc setBuffer:shards[mtp.idxQN.shardIdx] offset:0 atIndex:1];
@@ -4596,7 +4709,7 @@ public:
                 memBarrier(enc);
 
                 bool sp = ((basePos + B) >> 2u) > 512u;
-                QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+                QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, curRopeDelta, 0u };
                 [enc setComputePipelineState:pQsaPrepQuantB];
                 [enc setBuffer:bMsQkv offset:0 atIndex:0]; [enc setBuffer:bMsQsaK offset:0 atIndex:1]; [enc setBuffer:bMsQsaV offset:0 atIndex:2];
                 [enc setBuffer:shards[lw.qsaQNorm.shardIdx] offset:0 atIndex:3];
@@ -4608,7 +4721,7 @@ public:
 
                 QsaIdxUpdateB8Params ip = { lw.qsaIdxQN.byteOff, lw.qsaIdxKN.byteOff, basePos, maxGroups, RMS_EPS, ROPE_THETA,
                                             B, inSlot, writeAll ? 1u : 0u, sp ? 1u : 0u,
-                                            { outSlots[0], outSlots[1], outSlots[2], outSlots[3], outSlots[4], outSlots[5], outSlots[6], outSlots[7] } };
+                                            { outSlots[0], outSlots[1], outSlots[2], outSlots[3], outSlots[4], outSlots[5], outSlots[6], outSlots[7] }, curRopeDelta, 0u };
                 [enc setComputePipelineState:pQsaIdxUpdB8];
                 [enc setBuffer:bMsQsaIdxQK offset:0 atIndex:0]; [enc setBuffer:shards[lw.qsaIdxQN.shardIdx] offset:0 atIndex:1];
                 [enc setBuffer:bQsaTail[fi] offset:0 atIndex:2]; [enc setBuffer:bQsaCompKQ[fi] offset:0 atIndex:3];
@@ -4766,6 +4879,383 @@ public:
             const uint32_t *res = (const uint32_t *)bOutToken.contents;
             for (uint32_t t = 0; t < B; t++) outArgmaxToks[t] = res[t];
         }
+    }
+
+    // ========================================================================
+    // SECTION 17B: Qwen4-VL 27-Layer ViT + PatchMerger + 3D M-RoPE Helpers
+    // ========================================================================
+    static uint64_t hashBytesFnv64(const void *data, size_t len, uint64_t seed = 14695981039346656037ULL) {
+        const uint8_t *p = (const uint8_t *)data;
+        uint64_t h = seed;
+        size_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            uint64_t v = 0;
+            memcpy(&v, p + i, 8);
+            h ^= v;
+            h *= 1099511628211ULL;
+        }
+        for (; i < len; ++i) {
+            h ^= (uint64_t)p[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    static bool parseQ4VSpans(const std::string &q4vPath, const std::vector<uint32_t> &promptToks,
+                              std::vector<VisImgSpan> &outSpans) {
+        outSpans.clear();
+        if (q4vPath.empty()) return true;
+        std::ifstream f(q4vPath, std::ios::binary);
+        if (!f) return false;
+        uint32_t magic = 0, nImg = 0;
+        f.read((char *)&magic, 4);
+        f.read((char *)&nImg, 4);
+        if (!f || magic != Q4V_MAGIC || nImg == 0 || nImg > 64u) return false;
+
+        std::vector<size_t> padPos;
+        padPos.reserve(4096);
+        for (size_t i = 0; i < promptToks.size(); ++i) {
+            if (promptToks[i] == IMAGE_PAD_ID) padPos.push_back(i);
+        }
+
+        size_t pOff = 0;
+        std::vector<uint8_t> tmp;
+        for (uint32_t idx = 0; idx < nImg; ++idx) {
+            uint32_t gt = 0, gh = 0, gw = 0, pdim = 0;
+            f.read((char *)&gt, 4); f.read((char *)&gh, 4);
+            f.read((char *)&gw, 4); f.read((char *)&pdim, 4);
+            if (!f || gt == 0 || gh < 2 || gw < 2 || (gh & 1u) || (gw & 1u) || pdim != VIS_PATCH_DIM) return false;
+            size_t nPatches = (size_t)gt * gh * gw;
+            size_t patchBytes = nPatches * (size_t)pdim * 2ULL;
+            tmp.resize(patchBytes);
+            f.read((char *)tmp.data(), (std::streamsize)patchBytes);
+            if (!f) return false;
+            uint32_t hdr[4] = { gt, gh, gw, pdim };
+            uint64_t h = hashBytesFnv64(hdr, sizeof(hdr));
+            h = hashBytesFnv64(tmp.data(), tmp.size(), h);
+            uint32_t nOut = gt * (gh / 2u) * (gw / 2u);
+            if (nOut == 0 || pOff + nOut > padPos.size()) return false;
+            outSpans.push_back(VisImgSpan{ h, gt, gh, gw, nOut, padPos[pOff], padPos[pOff + nOut - 1u] });
+            pOff += nOut;
+        }
+        return (pOff == padPos.size());
+    }
+
+    static void computePromptMrope(const std::vector<uint32_t> &promptToks,
+                                   const std::vector<VisImgSpan> &spans,
+                                   std::vector<Int4Pos> &outPosTHW,
+                                   int32_t &outRopeDelta) {
+        size_t N = promptToks.size();
+        outPosTHW.resize(N);
+        int32_t curPos = 0;
+        size_t imgIdx = 0;
+        size_t i = 0;
+        while (i < N) {
+            if (promptToks[i] == IMAGE_PAD_ID && imgIdx < spans.size()) {
+                const auto &sp = spans[imgIdx++];
+                int32_t llmT = (int32_t)sp.gt;
+                int32_t llmH = (int32_t)(sp.gh / 2u);
+                int32_t llmW = (int32_t)(sp.gw / 2u);
+                int32_t maxP = curPos;
+                for (int32_t ti = 0; ti < llmT; ++ti) {
+                    for (int32_t hi = 0; hi < llmH; ++hi) {
+                        for (int32_t wi = 0; wi < llmW; ++wi) {
+                            if (i < N) {
+                                int32_t pt = curPos + ti;
+                                int32_t ph = curPos + hi;
+                                int32_t pw = curPos + wi;
+                                outPosTHW[i] = { pt, ph, pw, 0 };
+                                if (pt > maxP) maxP = pt;
+                                if (ph > maxP) maxP = ph;
+                                if (pw > maxP) maxP = pw;
+                                ++i;
+                            }
+                        }
+                    }
+                }
+                curPos = maxP + 1;
+            } else {
+                outPosTHW[i] = { curPos, curPos, curPos, 0 };
+                ++curPos;
+                ++i;
+            }
+        }
+        outRopeDelta = curPos - (int32_t)N;
+    }
+
+    void encodeVisGemm(id<MTLComputeCommandEncoder> enc, const TensorRef &w, const TensorRef &b,
+                       id<MTLBuffer> xBuf, id<MTLBuffer> yBuf, size_t yByteOff,
+                       uint32_t N, uint32_t M, uint32_t K, uint32_t actOp, bool addResidual) {
+        VisGemmParams gp = { w.byteOff, b.byteOff, N, M, K, actOp, addResidual ? 1u : 0u, 1u };
+        [enc setComputePipelineState:pVisBf16Gemm];
+        [enc setBuffer:shards[w.shardIdx] offset:0 atIndex:0];
+        [enc setBuffer:xBuf offset:0 atIndex:1];
+        [enc setBuffer:yBuf offset:yByteOff atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (N + 63u) / 64u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encodeVisLn(id<MTLComputeCommandEncoder> enc, const TensorRef &w, const TensorRef &b,
+                     id<MTLBuffer> src, id<MTLBuffer> dst, uint32_t N, uint32_t D) {
+        VisLnParams lp = { w.byteOff, b.byteOff, N, D, VIS_LN_EPS, 0u };
+        [enc setComputePipelineState:pVisLayerNorm];
+        [enc setBuffer:shards[w.shardIdx] offset:0 atIndex:0];
+        [enc setBuffer:src offset:0 atIndex:1];
+        [enc setBuffer:dst offset:0 atIndex:2];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    bool encodeVisionQ4V(const std::string &q4vPath, size_t skipFirstImages,
+                         __strong id<MTLBuffer> &outVisBuf, uint32_t &outTotalToks, double *outMs = nullptr,
+                         std::function<void(size_t doneImgs, size_t totalImgs, double imgMs)> onImageDone = nullptr,
+                         std::function<bool()> shouldCancel = nullptr,
+                         bool *outCancelled = nullptr) {
+        outVisBuf = nil;
+        outTotalToks = 0;
+        if (outCancelled) *outCancelled = false;
+        if (q4vPath.empty() || !vis.ready) return false;
+        auto vt0 = std::chrono::high_resolution_clock::now();
+
+        std::ifstream f(q4vPath, std::ios::binary);
+        if (!f) return false;
+        uint32_t magic = 0, nImg = 0;
+        f.read((char *)&magic, 4);
+        f.read((char *)&nImg, 4);
+        if (!f || magic != Q4V_MAGIC || nImg == 0 || nImg > 64u) return false;
+
+        struct ImgItem { uint32_t gt, gh, gw, pdim; uint64_t hash; std::vector<uint8_t> bytes; };
+        std::vector<ImgItem> items;
+        uint32_t totalOut = 0;
+        for (uint32_t idx = 0; idx < nImg; ++idx) {
+            uint32_t gt = 0, gh = 0, gw = 0, pdim = 0;
+            f.read((char *)&gt, 4); f.read((char *)&gh, 4);
+            f.read((char *)&gw, 4); f.read((char *)&pdim, 4);
+            if (!f || gt == 0 || gh < 2 || gw < 2 || (gh & 1u) || (gw & 1u) || pdim != VIS_PATCH_DIM) return false;
+            size_t patchBytes = (size_t)gt * gh * gw * pdim * 2ULL;
+            if (idx < skipFirstImages) {
+                f.seekg((std::streamoff)patchBytes, std::ios::cur);
+                if (!f) return false;
+                continue;
+            }
+            ImgItem it{ gt, gh, gw, pdim, 0ULL, {} };
+            it.bytes.resize(patchBytes);
+            f.read((char *)it.bytes.data(), (std::streamsize)patchBytes);
+            if (!f) return false;
+            uint32_t hdr[4] = { gt, gh, gw, pdim };
+            uint64_t h = hashBytesFnv64(hdr, sizeof(hdr));
+            it.hash = hashBytesFnv64(it.bytes.data(), it.bytes.size(), h);
+            totalOut += gt * (gh / 2u) * (gw / 2u);
+            items.push_back(std::move(it));
+        }
+
+        if (totalOut == 0) {
+            if (outMs) *outMs = 0.0;
+            return true;
+        }
+        outVisBuf = [dev newBufferWithLength:(size_t)totalOut * HIDDEN * sizeof(float) options:MTLResourceStorageModeShared];
+        outTotalToks = totalOut;
+
+        uint32_t outOff = 0;
+        size_t ramHits = 0, gpuRan = 0;
+        float *outPtrBase = (float *)outVisBuf.contents;
+
+        for (size_t ii = 0; ii < items.size(); ++ii) {
+            if (shouldCancel && shouldCancel()) {
+                outVisBuf = nil;
+                outTotalToks = 0;
+                if (outCancelled) *outCancelled = true;
+                std::cerr << "[Qwen4 Vision] Aborted mid-encode after " << ii << "/" << items.size() << " image(s) (cancelled)\n";
+                return false;
+            }
+            const auto &it = items[ii];
+            uint32_t N = it.gt * it.gh * it.gw;
+            uint32_t nOut = N / 4u;
+
+            // Fast-path: In-RAM LRU Vision Embedding Cache (~0.05ms vs ~1-3s ViT!)
+            auto cit = visEmbCache.find(it.hash);
+            if (cit != visEmbCache.end() && cit->second.gt == it.gt && cit->second.gh == it.gh &&
+                cit->second.gw == it.gw && cit->second.nOut == nOut) {
+                cit->second.lruTick = ++visCacheTick;
+                const __fp16 *srcH = cit->second.data.data();
+                float *dstF = outPtrBase + (size_t)outOff * HIDDEN;
+                size_t cnt = (size_t)nOut * HIDDEN;
+                for (size_t k = 0; k < cnt; ++k) dstF[k] = (float)srcH[k];
+                outOff += nOut;
+                ramHits++;
+                continue;
+            }
+
+            auto imgT0 = std::chrono::high_resolution_clock::now();
+            @autoreleasepool {
+                id<MTLBuffer> bPatchF16 = [dev newBufferWithLength:it.bytes.size() options:MTLResourceStorageModeShared];
+                memcpy(bPatchF16.contents, it.bytes.data(), it.bytes.size());
+                id<MTLBuffer> bPatchF32 = [dev newBufferWithLength:(size_t)N * VIS_PATCH_DIM * 4 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bHidden   = [dev newBufferWithLength:(size_t)N * VIS_HIDDEN * 4    options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bNorm     = [dev newBufferWithLength:(size_t)N * VIS_HIDDEN * 4    options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bQkv      = [dev newBufferWithLength:(size_t)N * (VIS_HIDDEN * 3u) * 4 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bQ        = [dev newBufferWithLength:(size_t)VIS_HEADS * N * VIS_HEAD_DIM * 2 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bK        = [dev newBufferWithLength:(size_t)VIS_HEADS * N * VIS_HEAD_DIM * 2 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bV        = [dev newBufferWithLength:(size_t)VIS_HEADS * N * VIS_HEAD_DIM * 2 options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> bAttnOut  = [dev newBufferWithLength:(size_t)N * VIS_HIDDEN * 4    options:MTLResourceStorageModePrivate];
+                size_t midBytes = std::max<size_t>((size_t)N * VIS_MLP_DIM * 4, (size_t)nOut * VIS_MERGE_DIM * 4);
+                id<MTLBuffer> bMlpMid   = [dev newBufferWithLength:midBytes options:MTLResourceStorageModePrivate];
+
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+                // 1. Patch fp16 -> fp32 + Conv3d/Linear patch_embed + Bilinear 48x48 pos_embed
+                uint32_t nEl = N * VIS_PATCH_DIM;
+                [enc setComputePipelineState:pVisFp16ToF32];
+                [enc setBuffer:bPatchF16 offset:0 atIndex:0];
+                [enc setBuffer:bPatchF32 offset:0 atIndex:1];
+                [enc setBytes:&nEl length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(nEl, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
+
+                encodeVisGemm(enc, vis.patchProjW, vis.patchProjB, bPatchF32, bHidden, 0, N, VIS_HIDDEN, VIS_PATCH_DIM, 0u, false);
+                memBarrier(enc);
+
+                VisPosParams pp = { vis.posEmbedW.byteOff, it.gt, it.gh, it.gw, VIS_HIDDEN };
+                [enc setComputePipelineState:pVisPosEmbedAdd];
+                [enc setBuffer:shards[vis.posEmbedW.shardIdx] offset:0 atIndex:0];
+                [enc setBuffer:bHidden offset:0 atIndex:1];
+                [enc setBytes:&pp length:sizeof(pp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
+
+                // 2. 27 ViT Transformer Blocks (LayerNorm + 2D RoPE FlashAttn + GELU-tanh MLP)
+                VisQkvRopeParams rp = { it.gt, it.gh, it.gw, N, VIS_ROPE_THETA, 0u };
+                VisAttnParams ap = { N, it.gh * it.gw, VIS_HEADS, VIS_HEAD_DIM, 1.0f / std::sqrt((float)VIS_HEAD_DIM), 0u };
+                for (uint32_t vb = 0; vb < VIS_DEPTH; ++vb) {
+                    const auto &blk = vis.blocks[vb];
+                    encodeVisLn(enc, blk.norm1W, blk.norm1B, bHidden, bNorm, N, VIS_HIDDEN);
+                    memBarrier(enc);
+                    encodeVisGemm(enc, blk.qkvW, blk.qkvB, bNorm, bQkv, 0, N, VIS_HIDDEN * 3u, VIS_HIDDEN, 0u, false);
+                    memBarrier(enc);
+
+                    [enc setComputePipelineState:pVisQkvRope];
+                    [enc setBuffer:bQkv offset:0 atIndex:0];
+                    [enc setBuffer:bQ   offset:0 atIndex:1];
+                    [enc setBuffer:bK   offset:0 atIndex:2];
+                    [enc setBuffer:bV   offset:0 atIndex:3];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, N, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    memBarrier(enc);
+
+                    [enc setComputePipelineState:pVisFlashAttn];
+                    [enc setBuffer:bQ offset:0 atIndex:0];
+                    [enc setBuffer:bK offset:0 atIndex:1];
+                    [enc setBuffer:bV offset:0 atIndex:2];
+                    [enc setBuffer:bAttnOut offset:0 atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, (N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    memBarrier(enc);
+
+                    encodeVisGemm(enc, blk.projW, blk.projB, bAttnOut, bHidden, 0, N, VIS_HIDDEN, VIS_HIDDEN, 0u, true);
+                    memBarrier(enc);
+
+                    encodeVisLn(enc, blk.norm2W, blk.norm2B, bHidden, bNorm, N, VIS_HIDDEN);
+                    memBarrier(enc);
+                    encodeVisGemm(enc, blk.fc1W, blk.fc1B, bNorm, bMlpMid, 0, N, VIS_MLP_DIM, VIS_HIDDEN, 1u, false);
+                    memBarrier(enc);
+                    encodeVisGemm(enc, blk.fc2W, blk.fc2B, bMlpMid, bHidden, 0, N, VIS_HIDDEN, VIS_MLP_DIM, 0u, true);
+                    memBarrier(enc);
+                }
+
+                // 3. Spatial PatchMerger (pre-shuffle LayerNorm D=1152 -> [nOut, 4608] -> exact GELU -> [nOut, 2048])
+                encodeVisLn(enc, vis.mergerNormW, vis.mergerNormB, bHidden, bNorm, N, VIS_HIDDEN);
+                memBarrier(enc);
+                encodeVisGemm(enc, vis.mergerFc1W, vis.mergerFc1B, bNorm, bMlpMid, 0, nOut, VIS_MERGE_DIM, VIS_MERGE_DIM, 2u, false);
+                memBarrier(enc);
+                encodeVisGemm(enc, vis.mergerFc2W, vis.mergerFc2B, bMlpMid, outVisBuf,
+                              (size_t)outOff * HIDDEN * sizeof(float), nOut, HIDDEN, VIS_MERGE_DIM, 0u, false);
+
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            // Store compact FP16 copy in bounded LRU RAM cache (256 MiB -> ~65-100 screenshots!)
+            size_t entryBytes = (size_t)nOut * HIDDEN * sizeof(__fp16);
+            if (entryBytes <= MAX_VIS_CACHE_BYTES / 2) {
+                while (!visEmbCache.empty() && visCacheBytes + entryBytes > MAX_VIS_CACHE_BYTES) {
+                    auto oldestIt = visEmbCache.begin();
+                    for (auto itC = visEmbCache.begin(); itC != visEmbCache.end(); ++itC) {
+                        if (itC->second.lruTick < oldestIt->second.lruTick) oldestIt = itC;
+                    }
+                    visCacheBytes -= oldestIt->second.data.size() * sizeof(__fp16);
+                    visEmbCache.erase(oldestIt);
+                }
+                CachedVisEmb ce;
+                ce.gt = it.gt; ce.gh = it.gh; ce.gw = it.gw; ce.nOut = nOut;
+                ce.lruTick = ++visCacheTick;
+                size_t cnt = (size_t)nOut * HIDDEN;
+                ce.data.resize(cnt);
+                const float *srcF = outPtrBase + (size_t)outOff * HIDDEN;
+                for (size_t k = 0; k < cnt; ++k) ce.data[k] = (__fp16)srcF[k];
+                visCacheBytes += entryBytes;
+                visEmbCache[it.hash] = std::move(ce);
+            }
+
+            outOff += nOut;
+            gpuRan++;
+            double imgMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - imgT0).count();
+            if (onImageDone) onImageDone(ii + 1, items.size(), imgMs);
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - vt0).count();
+        lastVisMs = ms;
+        if (outMs) *outMs = ms;
+        std::cerr << "[Qwen4 Vision] Encoded " << gpuRan << " GPU + " << ramHits << " RAM-cached image(s) (skipped "
+                  << skipFirstImages << " KV-cached) -> " << totalOut << " LLM tokens in "
+                  << std::fixed << std::setprecision(1) << ms << " ms\n";
+        return true;
+    }
+
+    void prepareChunkMropeAndVis(const std::vector<Int4Pos> &promptPosTHW,
+                                 const std::vector<int32_t> &promptVisSlot,
+                                 size_t globalStart, uint32_t T,
+                                 bool &outHasVis, bool &outUseMrope) {
+        outHasVis = false;
+        outUseMrope = false;
+        if (promptPosTHW.empty()) return;
+        Int4Pos *dstP = (Int4Pos *)bChMropePos.contents;
+        Int4Pos *dstG = (Int4Pos *)bChMropeGrpStart.contents;
+        int32_t *dstV = (int32_t *)bChVisIdx.contents;
+        for (uint32_t ti = 0; ti < T; ++ti) {
+            size_t gp = globalStart + ti;
+            Int4Pos p = (gp < promptPosTHW.size())
+                      ? promptPosTHW[gp]
+                      : Int4Pos{ (int32_t)gp + curRopeDelta, (int32_t)gp + curRopeDelta, (int32_t)gp + curRopeDelta, 0 };
+            dstP[ti] = p;
+            size_t gs = gp & ~3ULL;
+            Int4Pos g = (gs < promptPosTHW.size())
+                      ? promptPosTHW[gs]
+                      : Int4Pos{ (int32_t)gs + curRopeDelta, (int32_t)gs + curRopeDelta, (int32_t)gs + curRopeDelta, 0 };
+            dstG[ti] = g;
+            int32_t expected1d = (int32_t)gp + curRopeDelta;
+            int32_t expectedGs = (int32_t)gs + curRopeDelta;
+            if (p.t != expected1d || p.h != expected1d || p.w != expected1d ||
+                g.t != expectedGs || g.h != expectedGs || g.w != expectedGs) {
+                outUseMrope = true;
+            }
+            int32_t vs = (gp < promptVisSlot.size()) ? promptVisSlot[gp] : -1;
+            dstV[ti] = vs;
+            if (vs >= 0) outHasVis = true;
+        }
+    }
+
+    void encodeScatterVisChunk(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> visBuf, uint32_t nVis,
+                               uint32_t T, id<MTLBuffer> targetBuf, uint32_t nStreams) {
+        if (visBuf == nil || nVis == 0 || T == 0) return;
+        ScatterVisRep4Params sp = { T, HIDDEN, nVis, nStreams };
+        [enc setComputePipelineState:pScatterVisRep4];
+        [enc setBuffer:visBuf    offset:0 atIndex:0];
+        [enc setBuffer:bChVisIdx offset:0 atIndex:1];
+        [enc setBuffer:targetBuf offset:0 atIndex:2];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(T * HIDDEN, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     // ========================================================================
@@ -4956,9 +5446,9 @@ public:
         // 1. Prep KV (and Q if GPU-only) + Parallel Indexer Q + Sequential Indexer K/Tail CONCURRENTLY!
         //    When qFromAne, ANE is computing 100% of qsaQ [8192] RIGHT NOW while GPU runs KV + Indexer!
         QsaPrepQuantParams qp = { qNorm.byteOff, kNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant,
-                                  qFromAne ? AneLayerAttnFleet::STRIDE_HALF : 0u };
+                                  qFromAne ? AneLayerAttnFleet::STRIDE_HALF : 0u, curRopeDelta, 0u };
         if (qFromAne) {
-            [enc setComputePipelineState:pQsaPrepKvOnlyB];
+            [enc setComputePipelineState:(curChunkUseMrope ? pQsaPrepKvOnlyMropeB : pQsaPrepKvOnlyB)];
             [enc setBuffer:bChQsaK offset:0 atIndex:0];
             [enc setBuffer:bChQsaV offset:0 atIndex:1];
             [enc setBuffer:shards[kNorm.shardIdx] offset:0 atIndex:2];
@@ -4967,9 +5457,10 @@ public:
             [enc setBuffer:vQ offset:0 atIndex:5];
             [enc setBuffer:vS offset:0 atIndex:6];
             [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+            if (curChunkUseMrope) [enc setBuffer:bChMropePos offset:0 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(2, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            [enc setComputePipelineState:pQsaPrepQuantB];
+            [enc setComputePipelineState:(curChunkUseMrope ? pQsaPrepQuantMropeB : pQsaPrepQuantB)];
             [enc setBuffer:bChQkv offset:0 atIndex:0];
             [enc setBuffer:bChQsaK offset:0 atIndex:1];
             [enc setBuffer:bChQsaV offset:0 atIndex:2];
@@ -4981,24 +5472,27 @@ public:
             [enc setBuffer:vQ offset:0 atIndex:8];
             [enc setBuffer:vS offset:0 atIndex:9];
             [enc setBytes:&qp length:sizeof(qp) atIndex:10];
+            if (curChunkUseMrope) [enc setBuffer:bChMropePos offset:0 atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(18, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        QsaIdxChunkParams ip = { idxQN.byteOff, idxKN.byteOff, basePos, maxGroups, RMS_EPS, ROPE_THETA, T, inSlot, outSlot, 0u };
-        [enc setComputePipelineState:pQsaIdxQChunk];
+        QsaIdxChunkParams ip = { idxQN.byteOff, idxKN.byteOff, basePos, maxGroups, RMS_EPS, ROPE_THETA, T, inSlot, outSlot, 0u, curRopeDelta, 0u };
+        [enc setComputePipelineState:(curChunkUseMrope ? pQsaIdxQMropeChunk : pQsaIdxQChunk)];
         [enc setBuffer:bChQsaIdxQK offset:0 atIndex:0];
         [enc setBuffer:shards[idxQN.shardIdx] offset:0 atIndex:1];
         [enc setBuffer:bChQsaIdxQ offset:0 atIndex:2];
         [enc setBytes:&ip length:sizeof(ip) atIndex:3];
+        if (curChunkUseMrope) [enc setBuffer:bChMropePos offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:pQsaIdxKTailChunk];
+        [enc setComputePipelineState:(curChunkUseMrope ? pQsaIdxKTailMropeChunk : pQsaIdxKTailChunk)];
         [enc setBuffer:bChQsaIdxQK offset:0 atIndex:0];
         [enc setBuffer:shards[idxKN.shardIdx] offset:0 atIndex:1];
         [enc setBuffer:tailRing offset:0 atIndex:2];
         [enc setBuffer:compKQ offset:0 atIndex:3];
         [enc setBuffer:compKS offset:0 atIndex:4];
         [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+        if (curChunkUseMrope) [enc setBuffer:bChMropeGrpStart offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
 
@@ -5048,7 +5542,7 @@ public:
             [cb encodeWaitForEvent:aneAttn.mtlEv value:aneWaitVal];
             enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             [enc setTexture:texE2M1Lut atIndex:0];
-            [enc setComputePipelineState:pQsaPrepQFromAneB];
+            [enc setComputePipelineState:(curChunkUseMrope ? pQsaPrepQFromAneMropeB : pQsaPrepQFromAneB)];
             [enc setBuffer:aneAttn.bOut[0] offset:0 atIndex:0];
             [enc setBuffer:aneAttn.bOut[1] offset:0 atIndex:1];
             [enc setBuffer:shards[qNorm.shardIdx] offset:0 atIndex:2];
@@ -5058,6 +5552,7 @@ public:
             [enc setBuffer:bChQkv offset:0 atIndex:6]; // GPU computed heads 0..3 [T, 2048]!
             [enc setBuffer:aneAttn.bOut[2] offset:0 atIndex:7];
             [enc setBuffer:aneAttn.bOut[3] offset:0 atIndex:8];
+            if (curChunkUseMrope) [enc setBuffer:bChMropePos offset:0 atIndex:9];
             [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
         }
@@ -5508,9 +6003,21 @@ public:
     // Zero-Waste Exact Chunked MTP Prefill Extend:
     // Populates MTP KV cache (bMtpKCache/bMtpVCache) and Q8_0 QSA Indexer (bMtpQsaTail/bMtpQsaCompK) for T tokens at mtpPos!
     // Skips unused qProj, QSA attend, oProj, mlpHC, and all 257 MoE experts -> 17x faster (~1.8 ms/512t, O(1) at 1M!), 100% bit-exact!
-    void runMtpPrefillChunk(const uint32_t *nextToks, uint32_t T, uint32_t mtpPos) {
+    void runMtpPrefillChunk(const uint32_t *nextToks, uint32_t T, uint32_t mtpPos,
+                            id<MTLBuffer> visBuf = nil, uint32_t nVis = 0,
+                            const std::vector<int32_t> *promptVisSlots = nullptr) {
         if (T == 0) return;
         memcpy(bChTokIds.contents, nextToks, T * sizeof(uint32_t));
+        bool mtpHasVis = false;
+        if (visBuf != nil && nVis > 0 && promptVisSlots != nullptr && !promptVisSlots->empty()) {
+            int32_t *dstV = (int32_t *)bChVisIdx.contents;
+            for (uint32_t ti = 0; ti < T; ++ti) {
+                size_t nextGp = (size_t)mtpPos + 1u + ti;
+                int32_t vs = (nextGp < promptVisSlots->size()) ? (*promptVisSlots)[nextGp] : -1;
+                dstV[ti] = vs;
+                if (vs >= 0) mtpHasVis = true;
+            }
+        }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         [enc setTexture:texE2M1Lut atIndex:0];
@@ -5523,6 +6030,10 @@ public:
         [enc setBytes:&ep length:sizeof(ep) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
+        if (mtpHasVis) {
+            encodeScatterVisChunk(enc, visBuf, nVis, T, bChMtpEmb, 1u);
+            memBarrier(enc);
+        }
 
         encodeGroupNormChunk(enc, bChMtpEmb, mtp.preNormEmb, bChMtpEmb,     bChMtpEmbF16,    1, HIDDEN,    T, false, true);
         encodeGroupNormChunk(enc, bChHyper,  mtp.preNormHid, bChMtpHidNorm, bChHyperNormF16, 1, HC_HIDDEN, T, false, true);
@@ -5546,8 +6057,8 @@ public:
         encodeGemmBf16Chunk(enc, mtp.idxQK, T, 640, HIDDEN, bChMixed, bChQsaIdxQK, bChShMid, 0u);
         memBarrier(enc);
 
-        QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
-        [enc setComputePipelineState:pQsaPrepKvOnlyB];
+        QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, curRopeDelta, 0u };
+        [enc setComputePipelineState:(curChunkUseMrope ? pQsaPrepKvOnlyMropeB : pQsaPrepKvOnlyB)];
         [enc setBuffer:bChQsaK offset:0 atIndex:0];
         [enc setBuffer:bChQsaV offset:0 atIndex:1];
         [enc setBuffer:shards[mtp.kNorm.shardIdx] offset:0 atIndex:2];
@@ -5556,16 +6067,18 @@ public:
         [enc setBuffer:bMtpVCacheQ offset:0 atIndex:5];
         [enc setBuffer:bMtpVCacheS offset:0 atIndex:6];
         [enc setBytes:&qp length:sizeof(qp) atIndex:7];
+        if (curChunkUseMrope) [enc setBuffer:bChMropePos offset:0 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(2, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        QsaIdxChunkParams ip = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, mtpPos, maxGroups, RMS_EPS, ROPE_THETA, T, 0u, 0u, 0u };
-        [enc setComputePipelineState:pQsaIdxKTailChunk];
+        QsaIdxChunkParams ip = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, mtpPos, maxGroups, RMS_EPS, ROPE_THETA, T, 0u, 0u, 0u, curRopeDelta, 0u };
+        [enc setComputePipelineState:(curChunkUseMrope ? pQsaIdxKTailMropeChunk : pQsaIdxKTailChunk)];
         [enc setBuffer:bChQsaIdxQK offset:0 atIndex:0];
         [enc setBuffer:shards[mtp.idxKN.shardIdx] offset:0 atIndex:1];
         [enc setBuffer:bMtpQsaTail offset:0 atIndex:2];
         [enc setBuffer:bMtpQsaCompKQ offset:0 atIndex:3];
         [enc setBuffer:bMtpQsaCompKS offset:0 atIndex:4];
         [enc setBytes:&ip length:sizeof(ip) atIndex:5];
+        if (curChunkUseMrope) [enc setBuffer:bChMropeGrpStart offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -5607,10 +6120,13 @@ public:
             }
 
             memcpy(bChTokIds.contents, promptIds + i, T * sizeof(uint32_t));
+            bool chHasVis = false, chUseMrope = false;
+            prepareChunkMropeAndVis(curPromptPosTHW, curPromptVisSlot, pos, T, chHasVis, chUseMrope);
+            curChunkUseMrope = chUseMrope;
             uint32_t inSlot  = activeStateSlot;
             uint32_t outSlot = (inSlot + 1u) % STATE_SLOTS;
 
-            // CB0: Embed + Layer 0 (overlaps Chunk 0 SSD+AMX wait!)
+            // CB0: Embed (+ Vision Scatter) + Layer 0 (overlaps Chunk 0 SSD+AMX wait!)
             id<MTLCommandBuffer> cb0 = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             [enc0 setTexture:texE2M1Lut atIndex:0];
@@ -5622,6 +6138,10 @@ public:
             [enc0 setBytes:&ep length:sizeof(ep) atIndex:3];
             [enc0 dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc0);
+            if (chHasVis) {
+                encodeScatterVisChunk(enc0, curVisEmbBuf, curVisTokCount, T, bChHyper, 4u);
+                memBarrier(enc0);
+            }
             std::vector<AneAttnJob> aneJobs;
             encodeLayerChunk(enc0, 0, pos, T, curSlot, inSlot, outSlot, cb0, &aneJobs);
             [enc0 endEncoding];
@@ -5686,8 +6206,9 @@ public:
             // Populate MTP KV cache & QSA indexer in chunked mode if --mtp!
             if (useMtp) {
                 uint32_t extB = isLast ? (T - 1u) : T;
-                if (extB > 0) runMtpPrefillChunk(promptIds + i + 1, extB, pos);
+                if (extB > 0) runMtpPrefillChunk(promptIds + i + 1, extB, pos, curVisEmbBuf, curVisTokCount, &curPromptVisSlot);
             }
+            curChunkUseMrope = false;
 
             pos += T;
             if (onChunkDone) {
@@ -6321,7 +6842,7 @@ public:
             }
             memBarrier(enc);
 
-            QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+            QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, basePos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, curRopeDelta, 0u };
             [enc setComputePipelineState:pQsaPrepQuantB];
             [enc setBuffer:bMsQkv offset:0 atIndex:0]; [enc setBuffer:bMsQsaK offset:0 atIndex:1]; [enc setBuffer:bMsQsaV offset:0 atIndex:2];
             [enc setBuffer:shards[lw.qsaQNorm.shardIdx] offset:0 atIndex:3];
@@ -7647,7 +8168,6 @@ public:
         bool active = false;        // currently prefilling or decoding
         bool isPrefilling = false;  // true while prefillOffset < pendingPrompt.size()
         bool hasWarmState = false;  // has valid cached KV + DeltaNet state at pos
-        bool hasSnap = false;       // has valid pre-decode snapshot at snapPos
         bool mtpSynced = false;     // true when bMtpKCache is valid through pos-1
         uint64_t lastUsedTick = 0;
         std::string reqId;
@@ -7655,14 +8175,13 @@ public:
 
         // Token & generation tracking
         std::vector<uint32_t> tokens;        // exact tokens committed in KV+DeltaNet [0..pos-1]
-        std::vector<uint32_t> snapTokens;    // exact tokens at snapPos
         std::vector<uint32_t> pendingPrompt; // delta tokens left to prefill
         size_t prefillOffset = 0;
+        size_t genPromptBoundary = 0;        // exact token index right before trailing <|im_start|>assistant... (Escape-proof preGenSnap!)
         bool needMtpBridge = false;          // true if appending onto warm pos > 0 before first delta tok
         bool hasMtpBridgeToken = false;      // true if mid-prefill cancel left MTP KV[pos-1] already populated with mtpBridgeTok
         uint32_t mtpBridgeTok = 0;
         uint32_t pos = 0;
-        uint32_t snapPos = 0;
         uint32_t activeStateSlot = 0;
         uint32_t nextTok = 0;
         int maxGen = 2048;
@@ -7672,17 +8191,21 @@ public:
         bool cachedCredited = false;
         uint32_t mtpK = 2;
         float temp = 0.0f;
+        float topP = 0.95f;
         int topK = 20;
+        std::mt19937 rng{1337u};
         bool hitEos = false;
         bool cancelled = false;
         // MTP-K2..K6 & Adaptive K rolling state
         uint32_t mtpPos = 0;
-        uint32_t snapMtpPos = 0;
         uint32_t prevAcceptedToks[8] = {0};
         uint32_t prevNumAccept = 0;
         uint32_t prevRefreshPos = 0;
         uint32_t dynMtpK = 2;
         double   mtpAcceptEma = 0.85;
+        frank::PromptSuffixDrafter suffixDrafter;
+        frank::AdaptiveKController adaptiveK;
+        frank::AdaptiveKController::Route lastRoute = frank::AdaptiveKController::Route::Model;
         uint64_t reqDrafted = 0, reqAccepted = 0, reqCycles = 0, reqMtpGenToks = 0;
         std::chrono::high_resolution_clock::time_point pfStart, dcStart;
         double reqPfMs = 0.0, reqPfTps = 0.0, lastSlotTps = 0.0;
@@ -7706,18 +8229,40 @@ public:
         int64_t ngramHist0 = EOS_ID, ngramHist1 = EOS_ID;
         int ngramSegPos = 0;
 
-        // Lightweight Pre-Decode Snapshot (~63 MiB/slot -> 0.15ms GPU blit rewind!)
-        id<MTLBuffer> snapPleConv = nil;
-        id<MTLBuffer> snapDnConv[30] = {nil};
-        id<MTLBuffer> snapDnRec[30]  = {nil};
-        id<MTLBuffer> snapQsaTail[10] = {nil};
-        id<MTLBuffer> snapMtpQsaTail = nil;
-        id<MTLBuffer> snapHyper0 = nil;
-        int64_t snapNgH0 = EOS_ID, snapNgH1 = EOS_ID;
-        int snapNgSeg = 0;
+        // 2-Snapshot Ring (~63 MiB each -> 0.15ms GPU blit rewind!):
+        //   snaps[0] = preGenSnap    (right before trailing <|im_start|>assistant... -> Escape-proof!)
+        //   snaps[1] = preDecodeSnap (end of prompt prefill -> standard retry/rewrite rewind)
+        struct SlotSnapshot {
+            bool hasSnap = false;
+            uint32_t pos = 0;
+            uint32_t mtpPos = 0;
+            bool hasMtpBridgeToken = false;
+            uint32_t mtpBridgeTok = 0;
+            std::vector<uint32_t> tokens;
+            id<MTLBuffer> pleConv = nil;
+            id<MTLBuffer> dnConv[30] = {nil};
+            id<MTLBuffer> dnRec[30]  = {nil};
+            id<MTLBuffer> qsaTail[10] = {nil};
+            id<MTLBuffer> mtpQsaTail = nil;
+            id<MTLBuffer> hyper0 = nil;
+            int64_t ngH0 = EOS_ID, ngH1 = EOS_ID;
+            int ngSeg = 0;
+            int32_t mropeDelta = 0;
+            std::vector<VisImgSpan> imgSpans;
+        };
+        SlotSnapshot snaps[2];
+
+        // Section 24: Per-slot Multimodal Vision + 3D M-RoPE + Prefix Cache state
+        int32_t mropeDelta = 0;
+        std::vector<VisImgSpan> imgSpans;
+        id<MTLBuffer> visEmbBuf = nil;
+        uint32_t nVisToks = 0;
+        std::vector<int32_t> promptVisSlot;
+        std::vector<Int4Pos> promptPosTHW;
     };
 
     std::vector<SessionSlot> daemonSlots;
+    frank::AdaptiveKController reflexCalib;
     int boundSlotIdx = 0;
 
     // Layer-sliced T=1024 interleaved prefill + double-buffered SSD+2xAMX state!
@@ -7727,6 +8272,8 @@ public:
         uint32_t nextLayer = 0;
         uint32_t T = 0;
         bool isLast = false;
+        bool stopForSnap = false;
+        bool useMrope = false;
         uint32_t inSlot = 0;
         uint32_t outSlot = 0;
         uint32_t pleSlot = 0;
@@ -7784,14 +8331,17 @@ public:
             sl.slotIdx = (int)s;
             sl.bSavedHyper0     = mkPriv(HC_HIDDEN * 4);
             sl.bPrevAcceptHyper = mkPriv(HC_HIDDEN * 4);
-            sl.snapHyper0       = mkPriv(HC_HIDDEN * 4);
-            sl.snapPleConv  = mkPriv(9 * HC_HIDDEN * 4);
-            for (int i = 0; i < 30; i++) {
-                sl.snapDnConv[i] = mkPriv(3 * 8192 * 4);
-                sl.snapDnRec[i]  = mkPriv(32 * 128 * 128 * 4);
+            for (int k = 0; k < 2; k++) {
+                auto &sp = sl.snaps[k];
+                sp.hyper0  = mkPriv(HC_HIDDEN * 4);
+                sp.pleConv = mkPriv(9 * HC_HIDDEN * 4);
+                for (int i = 0; i < 30; i++) {
+                    sp.dnConv[i] = mkPriv(3 * 8192 * 4);
+                    sp.dnRec[i]  = mkPriv(32 * 128 * 128 * 4);
+                }
+                for (int i = 0; i < 10; i++) sp.qsaTail[i] = mkPriv(4 * 128 * 4);
+                if (useMtp) sp.mtpQsaTail = mkPriv(4 * 128 * 4);
             }
-            for (int i = 0; i < 10; i++) sl.snapQsaTail[i] = mkPriv(4 * 128 * 4);
-            if (useMtp) sl.snapMtpQsaTail = mkPriv(4 * 128 * 4);
 
             if (s == 0) {
                 sl.bPleConvHist = bPleConvHist;
@@ -7888,6 +8438,7 @@ public:
         ngramHist0      = sl.ngramHist0;
         ngramHist1      = sl.ngramHist1;
         ngramSegPos     = sl.ngramSegPos;
+        curRopeDelta    = sl.mropeDelta;
         boundSlotIdx = idx;
     }
 
@@ -7902,6 +8453,7 @@ public:
             cur.ngramHist0      = ngramHist0;
             cur.ngramHist1      = ngramHist1;
             cur.ngramSegPos     = ngramSegPos;
+            cur.mropeDelta      = curRopeDelta;
         }
     }
 
@@ -7916,78 +8468,224 @@ public:
         [cb waitUntilCompleted];
     }
 
-    // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` as pre-decode rewind snapshot!
-    void saveSlotSnapshot(int idx) {
+    // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` into snaps[snapIdx]!
+    // snapIdx=0: preGenSnap (right before trailing <|im_start|>assistant...), snapIdx=1: preDecodeSnap (end of prefill)
+    void saveSlotSnapshot(int idx, int snapIdx = 1) {
         bindSlot(idx);
         workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
+        auto &sp = sl.snaps[snapIdx & 1];
         uint32_t s = sl.activeStateSlot;
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:sl.bPleConvHist sourceOffset:(size_t)s * 9 * HC_HIDDEN * 4
-                  toBuffer:sl.snapPleConv destinationOffset:0 size:9 * HC_HIDDEN * 4];
+                  toBuffer:sp.pleConv destinationOffset:0 size:9 * HC_HIDDEN * 4];
         for (int i = 0; i < 30; i++) {
             [bl copyFromBuffer:sl.bDnConvStates[i] sourceOffset:(size_t)s * 3 * 8192 * 4
-                      toBuffer:sl.snapDnConv[i] destinationOffset:0 size:3 * 8192 * 4];
+                      toBuffer:sp.dnConv[i] destinationOffset:0 size:3 * 8192 * 4];
             [bl copyFromBuffer:sl.bDnRecStates[i] sourceOffset:(size_t)s * 32 * 128 * 128 * 4
-                      toBuffer:sl.snapDnRec[i] destinationOffset:0 size:32 * 128 * 128 * 4];
+                      toBuffer:sp.dnRec[i] destinationOffset:0 size:32 * 128 * 128 * 4];
         }
         for (int i = 0; i < 10; i++) {
             [bl copyFromBuffer:sl.bQsaTail[i] sourceOffset:(size_t)s * 4 * 128 * 4
-                      toBuffer:sl.snapQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
+                      toBuffer:sp.qsaTail[i] destinationOffset:0 size:4 * 128 * 4];
         }
-        if (useMtp && sl.snapMtpQsaTail) {
-            [bl copyFromBuffer:sl.bMtpQsaTail sourceOffset:0 toBuffer:sl.snapMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
+        if (useMtp && sp.mtpQsaTail) {
+            [bl copyFromBuffer:sl.bMtpQsaTail sourceOffset:0 toBuffer:sp.mtpQsaTail destinationOffset:0 size:4 * 128 * 4];
         }
-        [bl copyFromBuffer:sl.bSavedHyper0 sourceOffset:0 toBuffer:sl.snapHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
+        [bl copyFromBuffer:sl.bSavedHyper0 sourceOffset:0 toBuffer:sp.hyper0 destinationOffset:0 size:HC_HIDDEN * 4];
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
-        sl.snapPos    = sl.pos;
-        sl.snapMtpPos = sl.mtpPos;
-        sl.snapTokens = sl.tokens;
-        sl.snapNgH0   = sl.ngramHist0;
-        sl.snapNgH1   = sl.ngramHist1;
-        sl.snapNgSeg  = sl.ngramSegPos;
-        sl.hasSnap    = true;
+        sp.pos               = sl.pos;
+        sp.mtpPos            = sl.mtpPos;
+        sp.hasMtpBridgeToken = sl.hasMtpBridgeToken;
+        sp.mtpBridgeTok      = sl.mtpBridgeTok;
+        sp.tokens            = sl.tokens;
+        sp.ngH0              = sl.ngramHist0;
+        sp.ngH1              = sl.ngramHist1;
+        sp.ngSeg             = sl.ngramSegPos;
+        if (!sl.promptPosTHW.empty() && sl.pos > 0 && (size_t)(sl.pos - 1u) < sl.promptPosTHW.size()) {
+            sp.mropeDelta = sl.promptPosTHW[sl.pos - 1u].t - (int32_t)(sl.pos - 1u);
+        } else {
+            sp.mropeDelta = sl.mropeDelta;
+        }
+        sp.imgSpans.clear();
+        for (const auto &is : sl.imgSpans) {
+            if (is.lastTok < sl.pos) sp.imgSpans.push_back(is);
+        }
+        sp.hasSnap           = true;
     }
 
-    // 0.15ms GPU blit: bit-exact restore of pre-decode snapshot (QSA KV/CompK [0..snapPos-1] already intact!)
-    void restoreSlotSnapshot(int idx) {
+    // 0.15ms GPU blit: bit-exact restore of snaps[snapIdx] (QSA KV/CompK [0..sp.pos-1] already intact!)
+    void restoreSlotSnapshot(int idx, int snapIdx = 1) {
         bindSlot(idx);
         auto &sl = daemonSlots[idx];
+        const auto &sp = sl.snaps[snapIdx & 1];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:sl.snapPleConv sourceOffset:0 toBuffer:sl.bPleConvHist destinationOffset:0 size:9 * HC_HIDDEN * 4];
+        [bl copyFromBuffer:sp.pleConv sourceOffset:0 toBuffer:sl.bPleConvHist destinationOffset:0 size:9 * HC_HIDDEN * 4];
         for (int i = 0; i < 30; i++) {
-            [bl copyFromBuffer:sl.snapDnConv[i] sourceOffset:0 toBuffer:sl.bDnConvStates[i] destinationOffset:0 size:3 * 8192 * 4];
-            [bl copyFromBuffer:sl.snapDnRec[i]  sourceOffset:0 toBuffer:sl.bDnRecStates[i]  destinationOffset:0 size:32 * 128 * 128 * 4];
+            [bl copyFromBuffer:sp.dnConv[i] sourceOffset:0 toBuffer:sl.bDnConvStates[i] destinationOffset:0 size:3 * 8192 * 4];
+            [bl copyFromBuffer:sp.dnRec[i]  sourceOffset:0 toBuffer:sl.bDnRecStates[i]  destinationOffset:0 size:32 * 128 * 128 * 4];
         }
         for (int i = 0; i < 10; i++) {
-            [bl copyFromBuffer:sl.snapQsaTail[i] sourceOffset:0 toBuffer:sl.bQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
+            [bl copyFromBuffer:sp.qsaTail[i] sourceOffset:0 toBuffer:sl.bQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
         }
-        if (useMtp && sl.snapMtpQsaTail) {
-            [bl copyFromBuffer:sl.snapMtpQsaTail sourceOffset:0 toBuffer:sl.bMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
+        if (useMtp && sp.mtpQsaTail) {
+            [bl copyFromBuffer:sp.mtpQsaTail sourceOffset:0 toBuffer:sl.bMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
         }
-        [bl copyFromBuffer:sl.snapHyper0 sourceOffset:0 toBuffer:sl.bSavedHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
+        [bl copyFromBuffer:sp.hyper0 sourceOffset:0 toBuffer:sl.bSavedHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
-        sl.activeStateSlot = 0; activeStateSlot = 0;
-        sl.dnBaseSlot = 0; dnBaseSlot = 0;
-        sl.dnReplayKeep = 0; dnReplayKeep = 0;
-        sl.pos             = sl.snapPos;
-        sl.mtpPos          = sl.snapMtpPos;
-        sl.tokens          = sl.snapTokens;
-        sl.ngramHist0      = sl.snapNgH0;  ngramHist0  = sl.snapNgH0;
-        sl.ngramHist1      = sl.snapNgH1;  ngramHist1  = sl.snapNgH1;
-        sl.ngramSegPos     = sl.snapNgSeg; ngramSegPos = sl.snapNgSeg;
-        sl.prevNumAccept   = 0;
-        sl.hasMtpBridgeToken = false;
-        sl.mtpSynced       = true;
+        sl.activeStateSlot   = 0; activeStateSlot = 0;
+        sl.dnBaseSlot        = 0; dnBaseSlot = 0;
+        sl.dnReplayKeep      = 0; dnReplayKeep = 0;
+        sl.pos               = sp.pos;
+        sl.mtpPos            = sp.mtpPos;
+        sl.tokens            = sp.tokens;
+        sl.ngramHist0        = sp.ngH0;  ngramHist0  = sp.ngH0;
+        sl.ngramHist1        = sp.ngH1;  ngramHist1  = sp.ngH1;
+        sl.ngramSegPos       = sp.ngSeg; ngramSegPos = sp.ngSeg;
+        sl.mropeDelta        = sp.mropeDelta; curRopeDelta = sp.mropeDelta;
+        sl.imgSpans          = sp.imgSpans;
+        sl.prevNumAccept     = 0;
+        sl.hasMtpBridgeToken = sp.hasMtpBridgeToken;
+        sl.mtpBridgeTok      = sp.mtpBridgeTok;
+        sl.mtpSynced         = true;
+    }
+
+    struct SampledProb {
+        uint32_t tok;
+        float    prob;
+    };
+
+    // Build exact truncated target distribution (temperature + top_k + top_p) from FP32 logits[VOCAB_SIZE].
+    static uint32_t buildTargetDist(const float *lg, float temp, float topP, int topK,
+                                    SampledProb *outItems, uint32_t maxCap = 256u) {
+        uint32_t K = (topK > 0) ? (uint32_t)std::min<int>(topK, (int)maxCap) : maxCap;
+        if (K < 1u) K = 1u;
+        float vals[256];
+        uint32_t ids[256];
+        uint32_t cnt = 0u;
+        float minTop = -1e30f;
+        uint32_t minIdx = 0u;
+        for (uint32_t i = 0; i < VOCAB_SIZE; ++i) {
+            float v = lg[i];
+            if (cnt < K) {
+                vals[cnt] = v;
+                ids[cnt]  = i;
+                cnt++;
+                if (cnt == K) {
+                    minTop = vals[0]; minIdx = 0u;
+                    for (uint32_t j = 1u; j < K; ++j) {
+                        if (vals[j] < minTop) { minTop = vals[j]; minIdx = j; }
+                    }
+                }
+            } else if (v > minTop) {
+                vals[minIdx] = v;
+                ids[minIdx]  = i;
+                minTop = vals[0]; minIdx = 0u;
+                for (uint32_t j = 1u; j < K; ++j) {
+                    if (vals[j] < minTop) { minTop = vals[j]; minIdx = j; }
+                }
+            }
+        }
+        for (uint32_t i = 1u; i < cnt; ++i) {
+            float kv = vals[i]; uint32_t ki = ids[i];
+            uint32_t j = i;
+            while (j > 0u && vals[j - 1u] < kv) {
+                vals[j] = vals[j - 1u]; ids[j] = ids[j - 1u];
+                --j;
+            }
+            vals[j] = kv; ids[j] = ki;
+        }
+        float invT = 1.0f / std::max(temp, 1e-4f);
+        float maxV = vals[0];
+        double sumW = 0.0;
+        double ws[256];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            double w = std::exp((double)(vals[i] - maxV) * (double)invT);
+            ws[i] = w;
+            sumW += w;
+        }
+        if (sumW <= 0.0 || !std::isfinite(sumW)) {
+            outItems[0] = { ids[0], 1.0f };
+            return 1u;
+        }
+        float pCut = std::clamp(topP, 1e-4f, 1.0f);
+        double cum = 0.0, keepSum = 0.0;
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            double p = ws[i] / sumW;
+            keep++;
+            keepSum += ws[i];
+            cum += p;
+            if (pCut < 0.9999f && cum >= (double)pCut) break;
+        }
+        for (uint32_t i = 0u; i < keep; ++i) {
+            outItems[i] = { ids[i], (float)(ws[i] / keepSum) };
+        }
+        return keep;
+    }
+
+    static uint32_t sampleFromLogits(const float *lg, float temp, float topP, int topK,
+                                     std::mt19937 &rng, uint32_t greedyFallback) {
+        if (temp <= 1e-4f) return greedyFallback;
+        SampledProb items[256];
+        uint32_t n = buildTargetDist(lg, temp, topP, topK, items);
+        if (n <= 1u) return items[0].tok;
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        float r = uni(rng), cum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            cum += items[i].prob;
+            if (r <= cum) return items[i].tok;
+        }
+        return items[0].tok;
+    }
+
+    // Exact Leviathan rejection verification for a deterministic point-mass draft token (q(draftTok)=1)
+    // against target distribution p(temp, topP, topK): unbiased & 100% distribution-exact!
+    static bool verifyPointDraftToken(const float *lg, uint32_t draftTok, float temp, float topP, int topK,
+                                      std::mt19937 &rng, uint32_t greedyTok, uint32_t &outCorrTok) {
+        if (temp <= 1e-4f) {
+            if (draftTok == greedyTok) return true;
+            outCorrTok = greedyTok;
+            return false;
+        }
+        SampledProb items[256];
+        uint32_t n = buildTargetDist(lg, temp, topP, topK, items);
+        float pDraft = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok == draftTok) { pDraft = items[i].prob; break; }
+        }
+        if (pDraft >= 1.0f - 1e-6f) return true;
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        if (pDraft > 0.0f && uni(rng) < pDraft) return true;
+
+        float remSum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok != draftTok) remSum += items[i].prob;
+        }
+        if (remSum <= 1e-7f) {
+            outCorrTok = items[0].tok;
+            return false;
+        }
+        float r = uni(rng) * remSum, cum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok == draftTok) continue;
+            cum += items[i].prob;
+            if (r <= cum) { outCorrTok = items[i].tok; return false; }
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok != draftTok) { outCorrTok = items[i].tok; return false; }
+        }
+        outCorrTok = items[0].tok;
+        return false;
     }
 
     // Prefill ONE chunk OR one 10-layer slice of a T=1024 chunk on slot `idx`!
@@ -8050,43 +8748,53 @@ public:
             }
         };
 
-        auto finalizeCompletedChunk = [&](const uint32_t *chunkPtr, uint32_t T, bool isLast, uint32_t outSlot,
-                                          int64_t ngH0, int64_t ngH1, int ngSeg) {
+        auto finalizeCompletedChunk = [&](const uint32_t *chunkPtr, uint32_t T, bool isLast, bool stopForSnap,
+                                          uint32_t outSlot, int64_t ngH0, int64_t ngH1, int ngSeg) {
             activeStateSlot = outSlot;
             ngramHist0 = ngH0; ngramHist1 = ngH1; ngramSegPos = ngSeg;
             if (useMtp) {
-                uint32_t extB = isLast ? (T - 1u) : T;
-                if (extB > 0) runMtpPrefillChunk(chunkPtr + 1, extB, sl.pos);
-                if (!isLast) {
+                uint32_t extB = (isLast || stopForSnap) ? (T - 1u) : T;
+                if (extB > 0) runMtpPrefillChunk(chunkPtr + 1, extB, sl.pos, sl.visEmbBuf, sl.nVisToks, &sl.promptVisSlot);
+                if (!isLast && !stopForSnap) {
                     sl.hasMtpBridgeToken = true;
                     sl.mtpBridgeTok = chunkPtr[T];
                     sl.mtpPos = sl.pos + T;
                 } else {
                     sl.hasMtpBridgeToken = false;
                     sl.mtpPos = (sl.pos + T > 0) ? (sl.pos + T - 1u) : 0u;
+                    if (stopForSnap) sl.needMtpBridge = sl.mtpSynced;
                 }
             }
+            curChunkUseMrope = false;
             if (isLast) {
-                sl.nextTok = *(uint32_t *)bOutToken.contents;
+                sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, *(uint32_t *)bOutToken.contents);
                 copyHyperSlot(bHyperState, 0, sl.bSavedHyper0, 0);
+                // Release temporary vision embeddings once prompt prefill finishes!
+                sl.visEmbBuf = nil;
+                sl.nVisToks = 0;
+                sl.promptVisSlot.clear();
             }
             sl.tokens.insert(sl.tokens.end(), chunkPtr, chunkPtr + T);
             sl.pos += T;
             sl.prefillOffset += T;
             curChunk.slotIdx = -1;
             curChunk.nextLayer = 0;
+            curChunk.useMrope = false;
+            curChunk.stopForSnap = false;
         };
 
         // Case 1: Continue an in-flight layer-sliced chunk (L = 10..19, 20..29, 30..39)!
         if (curChunk.slotIdx == idx && curChunk.nextLayer > 0u) {
             uint32_t T       = curChunk.T;
             bool isLast      = curChunk.isLast;
+            bool stopForSnap = curChunk.stopForSnap;
             uint32_t inSlot  = curChunk.inSlot;
             uint32_t outSlot = curChunk.outSlot;
             uint32_t pleSlot = curChunk.pleSlot;
             uint32_t startL  = curChunk.nextLayer;
             uint32_t endL    = std::min<uint32_t>(NUM_LAYERS, startL + std::max(1u, maxLayers));
             const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
+            curChunkUseMrope = curChunk.useMrope;
 
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -8109,10 +8817,11 @@ public:
             if (outChunkT) *outChunkT = T;
             if (endL < NUM_LAYERS) {
                 curChunk.nextLayer = endL;
+                curChunkUseMrope = false;
                 outToksDone = 0;
                 if (outChunkFinished) *outChunkFinished = false;
             } else {
-                finalizeCompletedChunk(chunkPtr, T, isLast, outSlot,
+                finalizeCompletedChunk(chunkPtr, T, isLast, stopForSnap, outSlot,
                                        curChunk.postCurNgH0, curChunk.postCurNgH1, curChunk.postCurNgSeg);
                 outToksDone = T;
                 if (outChunkFinished) *outChunkFinished = true;
@@ -8126,19 +8835,33 @@ public:
         // Bridge MTP for warm prefix continuation (pair h(pos-1) with first new delta token!)
         if (sl.needMtpBridge && useMtp && sl.pos > 0) {
             copyHyperSlot(sl.bSavedHyper0, 0, bHyperState, 0);
-            uint32_t bridgeTok = sl.pendingPrompt[0];
+            uint32_t bridgeTok = sl.pendingPrompt[sl.prefillOffset];
+            int32_t savedDelta = curRopeDelta;
+            if (!sl.promptPosTHW.empty() && (size_t)(sl.pos - 1u) < sl.promptPosTHW.size()) {
+                curRopeDelta = sl.promptPosTHW[sl.pos - 1u].t - (int32_t)(sl.pos - 1u);
+            }
             runMtpPrefillExtend(&bridgeTok, 1, sl.pos - 1u);
+            curRopeDelta = savedDelta;
             sl.needMtpBridge = false;
             sl.hasMtpBridgeToken = false;
         }
 
         uint32_t T = (uint32_t)std::min<size_t>(maxChunkT, rem);
+        if (sl.genPromptBoundary > (size_t)sl.pos && (size_t)sl.pos + T > sl.genPromptBoundary) {
+            T = (uint32_t)(sl.genPromptBoundary - (size_t)sl.pos);
+        }
         bool isLast = (sl.prefillOffset + T == totalDelta);
+        bool stopForSnap = !isLast && (sl.genPromptBoundary > 0) && ((size_t)sl.pos + T == sl.genPromptBoundary);
         const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
         if (outChunkT) *outChunkT = T;
 
-        if (T >= 128u) {
-            // Full 44-Model ANE Fleet (incl. DynRouted @ T=1024) + Double-Buffered 2x AMX + NVMe SSD!
+        bool chHasVis = false, chUseMrope = false;
+        if (!sl.promptPosTHW.empty()) {
+            prepareChunkMropeAndVis(sl.promptPosTHW, sl.promptVisSlot, sl.pos, T, chHasVis, chUseMrope);
+        }
+
+        if (T >= 128u || chHasVis || chUseMrope) {
+            // Full 44-Model ANE Fleet (incl. DynRouted @ T=1024) + Double-Buffered 2x AMX + NVMe SSD + Multimodal Vision/M-RoPE!
             uint32_t inSlot  = activeStateSlot;
             uint32_t outSlot = (inSlot + 1u) % STATE_SLOTS;
             int64_t preNgH0 = ngramHist0, preNgH1 = ngramHist1;
@@ -8172,6 +8895,7 @@ public:
             }
 
             memcpy(bChTokIds.contents, chunkPtr, T * sizeof(uint32_t));
+            curChunkUseMrope = chUseMrope;
             uint32_t endL = std::min<uint32_t>(NUM_LAYERS, std::max(2u, maxLayers));
 
             id<MTLCommandBuffer> cb0 = [queue commandBuffer];
@@ -8185,6 +8909,10 @@ public:
             [enc0 setBytes:&ep length:sizeof(ep) atIndex:3];
             [enc0 dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc0);
+            if (chHasVis) {
+                encodeScatterVisChunk(enc0, sl.visEmbBuf, sl.nVisToks, T, bChHyper, 4u);
+                memBarrier(enc0);
+            }
             std::vector<AneAttnJob> aneJobs;
             encodeLayerChunk(enc0, 0, sl.pos, T, pleSlot, inSlot, outSlot, cb0, &aneJobs);
             [enc0 endEncoding];
@@ -8211,6 +8939,10 @@ public:
                 if (!isLast) {
                     size_t nxtOff = sl.prefillOffset + T;
                     uint32_t nxtT = (uint32_t)std::min<size_t>(maxChunkT, totalDelta - nxtOff);
+                    size_t nxtPos = (size_t)sl.pos + T;
+                    if (sl.genPromptBoundary > nxtPos && nxtPos + nxtT > sl.genPromptBoundary) {
+                        nxtT = (uint32_t)(sl.genPromptBoundary - nxtPos);
+                    }
                     if (nxtT >= 128u) {
                         uint32_t nxtBuf = pleSlot ^ 1u;
                         ngramHist0 = postCurH0; ngramHist1 = postCurH1; ngramSegPos = postCurSeg;
@@ -8238,6 +8970,9 @@ public:
                 curChunk.nextLayer   = endL;
                 curChunk.T           = T;
                 curChunk.isLast      = isLast;
+                curChunk.stopForSnap = stopForSnap;
+                curChunk.useMrope    = chUseMrope;
+                curChunkUseMrope     = false;
                 curChunk.inSlot      = inSlot;
                 curChunk.outSlot     = outSlot;
                 curChunk.pleSlot     = pleSlot;
@@ -8250,7 +8985,7 @@ public:
                 outToksDone = 0;
                 if (outChunkFinished) *outChunkFinished = false;
             } else {
-                finalizeCompletedChunk(chunkPtr, T, isLast, outSlot, postCurH0, postCurH1, postCurSeg);
+                finalizeCompletedChunk(chunkPtr, T, isLast, stopForSnap, outSlot, postCurH0, postCurH1, postCurSeg);
                 outToksDone = T;
                 if (outChunkFinished) *outChunkFinished = true;
             }
@@ -8261,25 +8996,36 @@ public:
             for (uint32_t j = 0; j < T; j += 4u) {
                 uint32_t B = std::min<uint32_t>(4u, T - j);
                 bool bLast = isLast && (j + B == T);
+                bool bStop = (isLast || stopForSnap) && (j + B == T);
                 uint32_t argOut[4] = {0}, outS[4] = {0};
                 double gMs = 0.0;
                 forwardBatch(chunkPtr + j, B, sl.pos, false, bLast, argOut, outS, nullptr, &gMs);
                 gSum += gMs;
                 if (useMtp) {
-                    uint32_t extB = bLast ? (B - 1u) : B;
+                    uint32_t extB = bStop ? (B - 1u) : B;
                     if (extB > 0) runMtpPrefillExtend(chunkPtr + j + 1, extB, sl.pos);
                 }
+                lastB = B;
                 if (bLast) {
-                    sl.nextTok = argOut[B - 1u];
-                    lastB = B;
+                    const float *lgLast = (const float *)bLogits.contents + (size_t)(B - 1u) * VOCAB_SIZE;
+                    sl.nextTok = sampleFromLogits(lgLast, sl.temp, sl.topP, sl.topK, sl.rng, argOut[B - 1u]);
                 }
                 sl.tokens.insert(sl.tokens.end(), chunkPtr + j, chunkPtr + j + B);
                 sl.pos += B;
             }
-            if (isLast) {
+            if (isLast || stopForSnap) {
                 copyHyperSlot(bHyperState, lastB - 1u, sl.bSavedHyper0, 0);
-                if (lastB > 1u) copyHyperSlot(bHyperState, lastB - 1u, bHyperState, 0);
+                if (isLast && lastB > 1u) copyHyperSlot(bHyperState, lastB - 1u, bHyperState, 0);
                 sl.hasMtpBridgeToken = false;
+                if (useMtp) {
+                    sl.mtpPos = (sl.pos > 0) ? (sl.pos - 1u) : 0u;
+                    if (stopForSnap) sl.needMtpBridge = sl.mtpSynced;
+                }
+            }
+            if (isLast) {
+                sl.visEmbBuf = nil;
+                sl.nVisToks = 0;
+                sl.promptVisSlot.clear();
             }
             sl.prefillOffset += T;
             outGpuMs = gSum;
@@ -8472,7 +9218,7 @@ public:
                     bool sp = ((sl.pos + 1u) >> 2u) > 512u;
                     if (sp) anySparse = true;
 
-                    QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, sl.pos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+                    QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, sl.pos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, sl.mropeDelta, 0u };
                     [enc setComputePipelineState:pQsaPrepQuantB];
                     [enc setBuffer:bQkv     offset:(size_t)si * 8192 * 4 atIndex:0];
                     [enc setBuffer:bQsaK    offset:(size_t)si * 512 * 4  atIndex:1];
@@ -8488,7 +9234,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(18, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     QsaIdxUpdateBParams ip = { lw.qsaIdxQN.byteOff, lw.qsaIdxKN.byteOff, sl.pos, maxGroups, RMS_EPS, ROPE_THETA,
-                                               1u, sl.activeStateSlot, 1u, sp ? 1u : 0u, { sl.activeStateSlot, 0, 0, 0 } };
+                                               1u, sl.activeStateSlot, 1u, sp ? 1u : 0u, { sl.activeStateSlot, 0, 0, 0 }, sl.mropeDelta, 0u };
                     [enc setComputePipelineState:pQsaIdxUpdateQ8B];
                     [enc setBuffer:bQsaIdxQK offset:(size_t)si * 640 * 4 atIndex:0];
                     [enc setBuffer:shards[lw.qsaIdxQN.shardIdx] offset:0 atIndex:1];
@@ -8733,7 +9479,7 @@ public:
 
             for (uint32_t mi = 0; mi < mCnt; mi++) {
                 auto &sl = daemonSlots[mtpIdxs[mi]];
-                QsaPrepQuantParams qpM = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, sl.pos - 1u, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+                QsaPrepQuantParams qpM = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, sl.pos - 1u, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, sl.mropeDelta, 0u };
                 [enc1 setComputePipelineState:pQsaPrepKvOnlyB];
                 [enc1 setBuffer:bQsaK offset:(size_t)mi * 512 * 4 atIndex:0];
                 [enc1 setBuffer:bQsaV offset:(size_t)mi * 512 * 4 atIndex:1];
@@ -8743,7 +9489,7 @@ public:
                 [enc1 setBytes:&qpM length:sizeof(qpM) atIndex:7];
                 [enc1 dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                QsaIdxUpdateBParams ipM = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, sl.pos - 1u, maxGroups, RMS_EPS, ROPE_THETA, 1u, 0u, 0u, 0u, {0,0,0,0} };
+                QsaIdxUpdateBParams ipM = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, sl.pos - 1u, maxGroups, RMS_EPS, ROPE_THETA, 1u, 0u, 0u, 0u, {0,0,0,0}, sl.mropeDelta, 0u };
                 [enc1 setComputePipelineState:pQsaIdxUpdateQ8B];
                 [enc1 setBuffer:bQsaIdxQK offset:(size_t)mi * 640 * 4 atIndex:0];
                 [enc1 setBuffer:shards[mtp.idxQN.shardIdx] offset:0 atIndex:1];
@@ -8779,7 +9525,8 @@ public:
             sl.pos++;
             sl.mtpPos = sl.pos - 1u;
             sl.prevNumAccept = 0;
-            outNewToks[si] = res[si];
+            const float *lg = (const float *)bLogits.contents + (size_t)si * VOCAB_SIZE;
+            outNewToks[si] = sampleFromLogits(lg, sl.temp, sl.topP, sl.topK, sl.rng, res[si]);
         }
     }
 
@@ -8876,7 +9623,7 @@ public:
             for (uint32_t ri = 0; ri < nRef; ri++) {
                 auto &sl = daemonSlots[refSlotIdx[ri]];
                 uint32_t bi = 2u + ri;
-                QsaPrepQuantParams qpR = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, refPos[ri], maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+                QsaPrepQuantParams qpR = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, refPos[ri], maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, sl.mropeDelta, 0u };
                 [enc setComputePipelineState:pQsaPrepKvOnlyB];
                 [enc setBuffer:bQsaK offset:(size_t)bi * 512 * 4 atIndex:0];
                 [enc setBuffer:bQsaV offset:(size_t)bi * 512 * 4 atIndex:1];
@@ -8886,7 +9633,7 @@ public:
                 [enc setBytes:&qpR length:sizeof(qpR) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                QsaIdxUpdateBParams ipR = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, refPos[ri], maxGroups, RMS_EPS, ROPE_THETA, 1u, 0u, 0u, 0u, {0,0,0,0} };
+                QsaIdxUpdateBParams ipR = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, refPos[ri], maxGroups, RMS_EPS, ROPE_THETA, 1u, 0u, 0u, 0u, {0,0,0,0}, sl.mropeDelta, 0u };
                 [enc setComputePipelineState:pQsaIdxUpdateQ8B];
                 [enc setBuffer:bQsaIdxQK offset:(size_t)bi * 640 * 4 atIndex:0];
                 [enc setBuffer:shards[mtp.idxQN.shardIdx] offset:0 atIndex:1];
@@ -8908,7 +9655,7 @@ public:
             bool sp = ((sl.mtpPos + 1u) >> 2u) > 512u;
             if (sp) anySparse = true;
 
-            QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, sl.mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+            QsaPrepQuantParams qp = { mtp.qNorm.byteOff, mtp.kNorm.byteOff, sl.mtpPos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, sl.mropeDelta, 0u };
             [enc setComputePipelineState:pQsaPrepQuantB];
             [enc setBuffer:bQkv     offset:(size_t)si * 8192 * 4 atIndex:0];
             [enc setBuffer:bQsaK    offset:(size_t)si * 512 * 4  atIndex:1];
@@ -8922,7 +9669,7 @@ public:
             [enc dispatchThreadgroups:MTLSizeMake(18, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             QsaIdxUpdateBParams ip = { mtp.idxQN.byteOff, mtp.idxKN.byteOff, sl.mtpPos, maxGroups, RMS_EPS, ROPE_THETA,
-                                       1u, 0u, 0u, sp ? 1u : 0u, { 0, 0, 0, 0 } };
+                                       1u, 0u, 0u, sp ? 1u : 0u, { 0, 0, 0, 0 }, sl.mropeDelta, 0u };
             [enc setComputePipelineState:pQsaIdxUpdateQ8B];
             [enc setBuffer:bQsaIdxQK offset:(size_t)si * 640 * 4 atIndex:0];
             [enc setBuffer:shards[mtp.idxQN.shardIdx] offset:0 atIndex:1];
@@ -9284,7 +10031,7 @@ public:
                     bool sp = ((sl.pos + 2u) >> 2u) > 512u;
                     if (sp) anySparse = true;
 
-                    QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, sl.pos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u };
+                    QsaPrepQuantParams qp = { lw.qsaQNorm.byteOff, lw.qsaKNorm.byteOff, sl.pos, maxSeq, RMS_EPS, ROPE_THETA, kvQuant, 0u, sl.mropeDelta, 0u };
                     [enc setComputePipelineState:pQsaPrepQuantB];
                     [enc setBuffer:bQkv     offset:(size_t)tOff * 8192 * 4 atIndex:0];
                     [enc setBuffer:bQsaK    offset:(size_t)tOff * 512 * 4  atIndex:1];
@@ -9298,7 +10045,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(18, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     QsaIdxUpdateBParams ip = { lw.qsaIdxQN.byteOff, lw.qsaIdxKN.byteOff, sl.pos, maxGroups, RMS_EPS, ROPE_THETA,
-                                               2u, sl.activeStateSlot, 1u, sp ? 1u : 0u, { outSlots2[si][0], outSlots2[si][1], 0, 0 } };
+                                               2u, sl.activeStateSlot, 1u, sp ? 1u : 0u, { outSlots2[si][0], outSlots2[si][1], 0, 0 }, sl.mropeDelta, 0u };
                     [enc setComputePipelineState:pQsaIdxUpdateQ8B];
                     [enc setBuffer:bQsaIdxQK offset:(size_t)tOff * 640 * 4 atIndex:0];
                     [enc setBuffer:shards[lw.qsaIdxQN.shardIdx] offset:0 atIndex:1];
@@ -9807,10 +10554,12 @@ public:
             std::string id;
             int maxTokens;
             float temp;
+            float topP = 0.95f;
             int topK;
             uint32_t mtpK;
             std::string clientTag;
             std::string tokFile;
+            std::string imgFile;
         };
         std::mutex qMtx;
         std::condition_variable qCv;
@@ -9954,9 +10703,12 @@ public:
                 const auto &sl = daemonSlots[i];
                 std::string stStr;
                 if (!sl.active) stStr = sl.hasWarmState ? "WARM" : "EMPTY";
+                else if (sl.isPrefilling && std::strcmp(phase, "VISION") == 0 && sl.prefillOffset == 0) stStr = "VISION";
                 else if (sl.isPrefilling) stStr = "PREFILL";
                 else if (decCnt == 2 && useMtp && sl.mtpSynced) stStr = "FUSED-K1";
                 else if (decCnt >= 2) stStr = "FUSED";
+                else if (sl.lastRoute == frank::AdaptiveKController::Route::Copy) stStr = "COPY-K" + std::to_string(sl.dynMtpK);
+                else if (sl.lastRoute == frank::AdaptiveKController::Route::Mono) stStr = "MONO";
                 else stStr = "MTP-K" + std::to_string(sl.dynMtpK);
                 if (i > 0) js << ",";
                 js << "{\"id\":" << i
@@ -9988,6 +10740,15 @@ public:
             int decSteps = std::max(1, sl.generated - 1);
             double reqDecTps = (dcMs > 0.01 && sl.generated > 1) ? (decSteps * 1000.0 / dcMs) : 0.0;
             if (sl.generated > 1) lastDecodeTps = reqDecTps;
+            if (sl.adaptiveK.copySteps > 0 || sl.adaptiveK.monoSteps > 0) {
+                std::cerr << "[Qwen4 Reflex] req=" << sl.reqId
+                          << " copy=" << sl.adaptiveK.copySteps << " (" << sl.adaptiveK.copyAccepted << "/" << sl.adaptiveK.copyDrafted << ")"
+                          << " mtp=" << sl.adaptiveK.modelSteps
+                          << " mono=" << sl.adaptiveK.monoSteps
+                          << " costMs=[0:" << std::fixed << std::setprecision(1) << reflexCalib.costMs[0]
+                          << " m3:" << reflexCalib.costMs[3] << " c3:" << reflexCalib.copyCostMs[3]
+                          << " c6:" << reflexCalib.copyCostMs[6] << "]\n";
+            }
             {
                 std::lock_guard<std::mutex> olk(outMtx);
                 std::cout << "DONE " << sl.reqId << " " << reason << " " << sl.totalPromptToks << " "
@@ -10001,6 +10762,10 @@ public:
             sl.lastUsedTick = ++tickSeq;
             sl.pendingPrompt.clear();
             sl.prefillOffset = 0;
+            sl.visEmbBuf = nil;
+            sl.nVisToks = 0;
+            sl.promptVisSlot.clear();
+            sl.promptPosTHW.clear();
             sl.reqId.clear();
         };
 
@@ -10050,8 +10815,15 @@ public:
                     qCv.notify_all();
                 } else if (cmd == "REQ") {
                     DaemonReq r;
-                    ss >> r.id >> r.maxTokens >> r.temp >> r.topK >> r.mtpK >> r.clientTag;
-                    std::getline(ss >> std::ws, r.tokFile);
+                    ss >> r.id >> r.maxTokens >> r.temp >> r.topK >> r.mtpK >> r.clientTag >> r.tokFile;
+                    std::string extraTok;
+                    while (ss >> extraTok) {
+                        if (extraTok.rfind("top_p=", 0) == 0) {
+                            try { r.topP = std::clamp(std::stof(extraTok.substr(6)), 0.01f, 1.0f); } catch (...) {}
+                        } else if (r.imgFile.empty()) {
+                            r.imgFile = extraTok;
+                        }
+                    }
                     // Backwards-compat if caller omitted clientTag
                     if (r.tokFile.empty() && !r.clientTag.empty()) {
                         r.tokFile = r.clientTag;
@@ -10129,9 +10901,63 @@ public:
                 }
                 if (promptIds.size() + 32 >= maxSeq) promptIds.resize(maxSeq - 32);
 
-                // Find best idle slot by longest exact reusable prefix (Exact Continuation > Snapshot Rewind > Empty > LRU!)
+                // Parse optional multimodal .q4v image spans (~0.5ms hash -> enables 99%+ multimodal KV cache hits!)
+                std::vector<VisImgSpan> reqImgSpans;
+                bool hasReqImgs = false;
+                if (!req.imgFile.empty()) {
+                    hasReqImgs = parseQ4VSpans(req.imgFile, promptIds, reqImgSpans) && !reqImgSpans.empty();
+                    if (!hasReqImgs) {
+                        std::cerr << "[Qwen4 Vision] Warning: failed to parse " << req.imgFile << "\n";
+                    }
+                }
+                auto imgSpansMatchPrefix = [&](const std::vector<VisImgSpan> &cachedSpans, size_t prefixLen) -> bool {
+                    std::vector<const VisImgSpan *> reqIn, catIn;
+                    for (const auto &sp : reqImgSpans) {
+                        if (sp.firstTok < prefixLen) {
+                            if (sp.lastTok >= prefixLen) return false; // never split an image span mid-way
+                            reqIn.push_back(&sp);
+                        }
+                    }
+                    for (const auto &sp : cachedSpans) {
+                        if (sp.firstTok < prefixLen) {
+                            if (sp.lastTok >= prefixLen) return false;
+                            catIn.push_back(&sp);
+                        }
+                    }
+                    if (reqIn.size() != catIn.size()) return false;
+                    for (size_t k = 0; k < reqIn.size(); ++k) {
+                        if (reqIn[k]->hash != catIn[k]->hash ||
+                            reqIn[k]->firstTok != catIn[k]->firstTok ||
+                            reqIn[k]->lastTok != catIn[k]->lastTok ||
+                            reqIn[k]->gt != catIn[k]->gt ||
+                            reqIn[k]->gh != catIn[k]->gh ||
+                            reqIn[k]->gw != catIn[k]->gw) return false;
+                    }
+                    return true;
+                };
+
+                // Compute genPromptBoundary: exact index right before trailing <|im_start|>assistant...
+                // Capturing snaps[0] (preGenSnap) here makes KV cache Escape-proof even if the client drops an aborted assistant turn!
+                size_t reqGenBoundary = 0;
+                if (promptIds.size() >= 20) {
+                    size_t scanLo = std::max<size_t>(16, (promptIds.size() > 16) ? (promptIds.size() - 16) : 16);
+                    for (size_t idx = promptIds.size() - 1; idx >= scanLo; --idx) {
+                        if (promptIds[idx] == IM_START_ID) {
+                            bool afterEnd = (idx >= 1 && promptIds[idx - 1] == IM_END_ID) ||
+                                            (idx >= 2 && promptIds[idx - 2] == IM_END_ID);
+                            if (afterEnd) {
+                                reqGenBoundary = idx;
+                                break;
+                            }
+                        }
+                        if (idx == 0) break;
+                    }
+                }
+
+                // Find best idle slot by longest exact reusable prefix (Exact Continuation > preDecodeSnap > preGenSnap > Empty > LRU!)
                 int bestSlot = -1;
                 int bestMode = 0; // 0 = cold, 1 = snap rewind, 2 = exact continuation
+                int bestSnapIdx = 1;
                 size_t bestReuse = 0;
                 for (int s = 0; s < (int)daemonSlots.size(); s++) {
                     const auto &sl = daemonSlots[s];
@@ -10139,14 +10965,17 @@ public:
                     size_t maxR = promptIds.size() - 1; // always keep >= 1 token to produce nextTok!
                     if (sl.hasWarmState && sl.pos > 0 && sl.pos <= maxR) {
                         size_t lFull = lcpLen(promptIds, sl.tokens, sl.pos);
-                        if (lFull == sl.pos && lFull >= 16 && lFull > bestReuse) {
+                        if (lFull == sl.pos && lFull >= 16 && lFull > bestReuse && imgSpansMatchPrefix(sl.imgSpans, lFull)) {
                             bestSlot = s; bestMode = 2; bestReuse = lFull;
                         }
                     }
-                    if (sl.hasSnap && sl.snapPos > 0 && sl.snapPos <= maxR) {
-                        size_t lSnap = lcpLen(promptIds, sl.snapTokens, sl.snapPos);
-                        if (lSnap == sl.snapPos && lSnap >= 16 && lSnap > bestReuse) {
-                            bestSlot = s; bestMode = 1; bestReuse = lSnap;
+                    for (int k = 1; k >= 0; k--) {
+                        const auto &sp = sl.snaps[k];
+                        if (sp.hasSnap && sp.pos > 0 && sp.pos <= maxR) {
+                            size_t lSnap = lcpLen(promptIds, sp.tokens, sp.pos);
+                            if (lSnap == sp.pos && lSnap >= 16 && lSnap > bestReuse && imgSpansMatchPrefix(sp.imgSpans, lSnap)) {
+                                bestSlot = s; bestMode = 1; bestSnapIdx = k; bestReuse = lSnap;
+                            }
                         }
                     }
                 }
@@ -10177,12 +11006,29 @@ public:
                 sl.clientTag = req.clientTag;
                 sl.maxGen = req.maxTokens;
                 sl.temp = req.temp;
+                sl.topP = req.topP;
                 sl.topK = req.topK;
+                {
+                    std::random_device rd;
+                    sl.rng.seed(rd() ^ (uint32_t)((tickSeq + 1ULL) * 2654435761ULL));
+                }
                 sl.mtpK = std::max(1u, std::min(6u, std::max(req.mtpK, defaultMtpK)));
                 sl.dynMtpK = std::min<uint32_t>(sl.mtpK, 3u);
                 sl.mtpAcceptEma = 0.85;
+                // Sync shared box-level silicon calibration into this slot's AdaptiveK controller
+                sl.adaptiveK.costMs      = reflexCalib.costMs;
+                sl.adaptiveK.copyCostMs  = reflexCalib.copyCostMs;
+                sl.adaptiveK.pricedRound = reflexCalib.pricedRound;
+                sl.adaptiveK.rounds      = reflexCalib.rounds;
+                sl.adaptiveK.accHits     = reflexCalib.accHits;
+                sl.adaptiveK.accTrials   = reflexCalib.accTrials;
+                sl.adaptiveK.copySteps = 0; sl.adaptiveK.copyDrafted = 0; sl.adaptiveK.copyAccepted = 0;
+                sl.adaptiveK.monoSteps = 0; sl.adaptiveK.modelSteps  = 0;
+                sl.adaptiveK.beginRequest(0.75f, 0.78f);
+                sl.lastRoute = (useMtp ? frank::AdaptiveKController::Route::Model : frank::AdaptiveKController::Route::Mono);
                 sl.generated = 0;
                 sl.totalPromptToks = (int)promptIds.size();
+                sl.genPromptBoundary = reqGenBoundary;
                 sl.reqDrafted = 0; sl.reqAccepted = 0; sl.reqCycles = 0; sl.reqMtpGenToks = 0;
                 sl.prevNumAccept = 0;
                 sl.reqPfMs = 0.0; sl.reqPfTps = 0.0;
@@ -10211,14 +11057,28 @@ public:
                         sl.needMtpBridge = sl.mtpSynced;
                     }
                 } else if (bestMode == 1) {
-                    // PRE-DECODE SNAPSHOT REWIND HIT! (0.15 ms GPU blit!)
+                    // SNAPSHOT REWIND HIT (snaps[1]=preDecodeSnap or snaps[0]=preGenSnap -> 0.15 ms GPU blit!)
                     abortActivePrefillChunkForSlot(bestSlot);
-                    restoreSlotSnapshot(bestSlot);
+                    restoreSlotSnapshot(bestSlot, bestSnapIdx);
                     sl.cachedPrefixToks = (int)bestReuse;
                     cumCachedToks += bestReuse;
                     sl.pendingPrompt.assign(promptIds.begin() + bestReuse, promptIds.end());
                     sl.prefillOffset = 0;
-                    sl.needMtpBridge = true;
+                    if (sl.hasMtpBridgeToken) {
+                        if (!sl.pendingPrompt.empty() && sl.pendingPrompt[0] == sl.mtpBridgeTok) {
+                            sl.needMtpBridge = false;
+                        } else {
+                            sl.mtpSynced = false;
+                            sl.needMtpBridge = false;
+                        }
+                        sl.hasMtpBridgeToken = false;
+                    } else {
+                        sl.needMtpBridge = sl.mtpSynced;
+                    }
+                    std::cerr << "[Qwen4 Cache] Slot " << bestSlot << " rewound via "
+                              << (bestSnapIdx == 0 ? "preGenSnap(Escape-proof)" : "preDecodeSnap")
+                              << " -> reused " << bestReuse << "/" << sl.totalPromptToks << " tokens ("
+                              << std::fixed << std::setprecision(1) << (100.0 * bestReuse / std::max(1, sl.totalPromptToks)) << "%)\n";
                 } else {
                     // Cold start on this slot
                     abortActivePrefillChunkForSlot(bestSlot);
@@ -10228,18 +11088,89 @@ public:
                     sl.pos = 0;
                     sl.mtpPos = 0;
                     sl.activeStateSlot = 0; activeStateSlot = 0;
-        sl.dnBaseSlot = 0; dnBaseSlot = 0;
-        sl.dnReplayKeep = 0; dnReplayKeep = 0;
+                    sl.dnBaseSlot = 0; dnBaseSlot = 0;
+                    sl.dnReplayKeep = 0; dnReplayKeep = 0;
                     sl.ngramHist0 = EOS_ID; sl.ngramHist1 = EOS_ID; sl.ngramSegPos = 0;
                     ngramHist0 = EOS_ID; ngramHist1 = EOS_ID; ngramSegPos = 0;
                     sl.hasWarmState = false;
-                    sl.hasSnap = false;
+                    sl.snaps[0].hasSnap = false; sl.snaps[0].imgSpans.clear();
+                    sl.snaps[1].hasSnap = false; sl.snaps[1].imgSpans.clear();
                     sl.hasMtpBridgeToken = false;
                     sl.mtpSynced = true;
                     sl.cachedPrefixToks = 0;
+                    sl.mropeDelta = 0; curRopeDelta = 0;
+                    sl.imgSpans.clear();
                     sl.pendingPrompt = std::move(promptIds);
                     sl.prefillOffset = 0;
                     sl.needMtpBridge = false;
+                }
+
+                // Wire multimodal 3D M-RoPE + 27L ViT encoding (with RAM LRU cache, live VISION HUD telem & per-image CANCEL!)
+                sl.visEmbBuf = nil;
+                sl.nVisToks = 0;
+                sl.promptVisSlot.clear();
+                sl.promptPosTHW.clear();
+                if (hasReqImgs) {
+                    // Reconstruct full promptIds (since cold path moved promptIds into sl.pendingPrompt!)
+                    std::vector<uint32_t> fullIds;
+                    if (bestMode == 0) {
+                        fullIds = sl.pendingPrompt;
+                    } else {
+                        fullIds.reserve(sl.tokens.size() + sl.pendingPrompt.size());
+                        fullIds.insert(fullIds.end(), sl.tokens.begin(), sl.tokens.end());
+                        fullIds.insert(fullIds.end(), sl.pendingPrompt.begin(), sl.pendingPrompt.end());
+                    }
+                    std::vector<Int4Pos> reqPosTHW;
+                    int32_t reqMropeDelta = 0;
+                    computePromptMrope(fullIds, reqImgSpans, reqPosTHW, reqMropeDelta);
+
+                    size_t skipFirstImgs = 0;
+                    for (const auto &sp : reqImgSpans) {
+                        if (sp.lastTok < (size_t)sl.cachedPrefixToks) skipFirstImgs++;
+                        else break;
+                    }
+                    bool visCancelled = false;
+                    if (skipFirstImgs < reqImgSpans.size()) {
+                        emitTelem("VISION", 5.0, 5.0, 320.0, 0.0, 0.0, false);
+                        double vMs = 0.0;
+                        auto onImgDone = [&](size_t doneImgs, size_t totalImgs, double imgMs) {
+                            (void)doneImgs; (void)totalImgs;
+                            emitTelem("VISION", std::max(imgMs, 1.0), imgMs, 320.0, 0.0, 0.0, false);
+                        };
+                        auto checkVisCancel = [&]() -> bool {
+                            if (quitFlag.load(std::memory_order_relaxed)) return true;
+                            std::lock_guard<std::mutex> lk(qMtx);
+                            for (const auto &cid : cancelIds) {
+                                if (cid == "*" || cid == req.id) return true;
+                            }
+                            return false;
+                        };
+                        if (encodeVisionQ4V(req.imgFile, skipFirstImgs, sl.visEmbBuf, sl.nVisToks, &vMs,
+                                            onImgDone, checkVisCancel, &visCancelled)) {
+                            sl.promptVisSlot.assign(fullIds.size(), -1);
+                            int32_t curVisIdx = 0;
+                            for (size_t ii = skipFirstImgs; ii < reqImgSpans.size(); ++ii) {
+                                for (size_t tp = reqImgSpans[ii].firstTok; tp <= reqImgSpans[ii].lastTok && tp < fullIds.size(); ++tp) {
+                                    if (fullIds[tp] == IMAGE_PAD_ID) sl.promptVisSlot[tp] = curVisIdx++;
+                                }
+                            }
+                        } else if (visCancelled) {
+                            {
+                                std::lock_guard<std::mutex> lk(qMtx);
+                                cancelIds.erase(std::remove(cancelIds.begin(), cancelIds.end(), req.id), cancelIds.end());
+                            }
+                            sl.cancelled = true;
+                            finishSlot(bestSlot, "cancelled");
+                            continue;
+                        }
+                    }
+                    sl.promptPosTHW = std::move(reqPosTHW);
+                    sl.mropeDelta = reqMropeDelta;
+                    sl.imgSpans = reqImgSpans;
+                    if (boundSlotIdx == bestSlot) curRopeDelta = sl.mropeDelta;
+                } else if (bestMode == 0) {
+                    sl.mropeDelta = 0;
+                    if (boundSlotIdx == bestSlot) curRopeDelta = 0;
                 }
             }
         };
@@ -10271,7 +11202,7 @@ public:
                 if (!daemonSlots[s].active) continue;
                 if (daemonSlots[s].isPrefilling) {
                     size_t rem = daemonSlots[s].pendingPrompt.size() - daemonSlots[s].prefillOffset;
-                    if (rem < 128u && rem < bestTinyRem) {
+                    if (rem < 128u && daemonSlots[s].visEmbBuf == nil && daemonSlots[s].promptPosTHW.empty() && rem < bestTinyRem) {
                         bestTinyRem = rem;
                         tinyDeltaSlot = s;
                     }
@@ -10349,6 +11280,11 @@ public:
                 double tmuGops = (chWallMs > 0.1) ? (((fullChunkT >= 128u ? 4.0 : 90.0) * lFrac) / (chWallMs * 1e-3)) : 0.0;
                 emitTelem(nDec > 0 ? "FUSED" : "PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
 
+                if (chunkFinished && sl.genPromptBoundary > 0 && (size_t)sl.pos == sl.genPromptBoundary && sl.prefillOffset < sl.pendingPrompt.size()) {
+                    // Landed cleanly right before trailing <|im_start|>assistant... -> capture Escape-proof preGenSnap (0.15ms)!
+                    saveSlotSnapshot(activePrefillSlot, 0);
+                }
+
                 if (chunkFinished && sl.prefillOffset >= sl.pendingPrompt.size()) {
                     // Prefill COMPLETE for this slot!
                     sl.isPrefilling = false;
@@ -10356,7 +11292,7 @@ public:
                     sl.reqPfTps = (sl.reqPfMs > 0.05) ? ((double)sl.pendingPrompt.size() * 1000.0 / sl.reqPfMs) : aggRawTps;
                     sl.pendingPrompt.clear();
                     sl.prefillOffset = 0;
-                    saveSlotSnapshot(activePrefillSlot);
+                    saveSlotSnapshot(activePrefillSlot, 1);
 
                     // Run live M3 RT-Core BVH probe once per prefill
                     if (useRtQsa && sl.pos >= 16u && nDec == 0) {
@@ -10404,8 +11340,30 @@ public:
                     if (quitFlag.load(std::memory_order_relaxed)) break;
                     if (burst > 0 && hasPendingReq()) break;
 
-                    if (useMtp && sl.mtpSynced) {
-                        uint32_t K = std::min<uint32_t>(sl.dynMtpK, (uint32_t)std::max(1, maxG - sl.generated));
+                    // 1. Zero-cost (<0.3 us) O(1) Prompt-Suffix Copy-Drafter + Measured-Cost AdaptiveK Arbiter
+                    uint32_t maxRemDrafts = (maxG > sl.generated + 1) ? (uint32_t)(maxG - sl.generated - 1) : 0u;
+                    uint32_t maxCopyK = std::min<uint32_t>(6u, maxRemDrafts);
+                    uint32_t copyDraft[8] = {0};
+                    uint32_t copyGram = 0u;
+                    uint32_t copyLen = (maxCopyK >= 2u)
+                        ? sl.suffixDrafter.propose(sl.tokens, sl.nextTok, maxCopyK, copyDraft, &copyGram,
+                                                   sl.adaptiveK.copyAlpha() >= 0.45f)
+                        : 0u;
+
+                    frank::AdaptiveKController::Input akIn;
+                    akIn.maxModelK     = (useMtp && sl.mtpSynced) ? std::min<uint32_t>(6u, sl.mtpK) : 0u;
+                    akIn.baseModelK    = std::min<uint32_t>(3u, akIn.maxModelK);
+                    akIn.fixedModelK   = false;
+                    akIn.maxCopyK      = maxCopyK;
+                    akIn.copyLen       = copyLen;
+                    akIn.copyMatchGram = copyGram;
+                    akIn.maxDrafts     = maxRemDrafts;
+                    auto akChoice = sl.adaptiveK.decide(akIn);
+                    sl.lastRoute = akChoice.route;
+
+                    if (akChoice.route == frank::AdaptiveKController::Route::Model && akChoice.k >= 1u && useMtp && sl.mtpSynced) {
+                        uint32_t K = akChoice.k;
+                        sl.dynMtpK = K;
                         lastMtpK = K;
                         uint32_t draftToks[8] = {0};
                         double mtpMs = 0.0, verMs = 0.0;
@@ -10426,17 +11384,29 @@ public:
                             curHidBuf = bMsHyper;
                         }
 
+                        const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
+                        uint32_t bonusTok = targetOut[0];
+                        bool rejected = false;
                         {
                             std::lock_guard<std::mutex> olk(outMtx);
-                            while (numAccept < K && draftToks[numAccept] == targetOut[numAccept]) {
-                                uint32_t tok = draftToks[numAccept];
-                                sl.prevAcceptedToks[numAccept] = tok;
-                                numAccept++;
-                                if (sl.generated < maxG) {
-                                    sl.generated++; totalToksGen++;
-                                    if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
-                                    std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                            while (numAccept < K) {
+                                uint32_t corrTok = targetOut[numAccept];
+                                if (verifyPointDraftToken(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                          draftToks[numAccept], sl.temp, sl.topP, sl.topK,
+                                                          sl.rng, targetOut[numAccept], corrTok)) {
+                                    uint32_t tok = draftToks[numAccept];
+                                    sl.prevAcceptedToks[numAccept] = tok;
+                                    numAccept++;
+                                    if (sl.generated < maxG) {
+                                        sl.generated++; totalToksGen++;
+                                        if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
+                                        std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                                    }
+                                } else {
+                                    bonusTok = corrTok;
+                                    rejected = true;
+                                    break;
                                 }
                             }
                         }
@@ -10449,7 +11419,11 @@ public:
 
                         uint32_t emittedThisCycle = numAccept;
                         if (!sl.hitEos && sl.generated < maxG) {
-                            sl.nextTok = targetOut[numAccept];
+                            if (!rejected) {
+                                bonusTok = sampleFromLogits(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                            sl.temp, sl.topP, sl.topK, sl.rng, targetOut[numAccept]);
+                            }
+                            sl.nextTok = bonusTok;
                             recordDraftTokens(&sl.nextTok, 1u);
                             sl.generated++; totalToksGen++; emittedThisCycle++;
                             if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
@@ -10467,31 +11441,135 @@ public:
                         cumMtpDrafted += K; cumMtpAccepted += numAccept;
                         winWallMs += cyMs; winGpuMs += (mtpMs + verMs); winToks += emittedThisCycle; winCycs++;
 
-                        // Adaptive K controller: EWMA acceptance rate selects optimal K in {1, 2, 3}
-                        // (drops to K=1 on very high-entropy prose where draft 2+ misses, stays K=3 on code/JSON!)
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, K, numAccept, (float)cyMs });
                         double stepRate = (double)numAccept / (double)std::max(1u, K);
                         sl.mtpAcceptEma = 0.80 * sl.mtpAcceptEma + 0.20 * stepRate;
-                        uint32_t maxK = std::max(1u, std::min(3u, sl.mtpK));
-                        if (sl.mtpAcceptEma >= 0.65 && maxK >= 3u) sl.dynMtpK = 3u;
-                        else if (sl.mtpAcceptEma >= 0.35 && maxK >= 2u) sl.dynMtpK = 2u;
-                        else sl.dynMtpK = 1u;
 
                         sl.prevRefreshPos = sl.mtpPos + 1u;
                         sl.prevNumAccept  = numAccept;
                         curHidIdx         = numAccept;
                         sl.pos    += (numAccept + 1u);
                         sl.mtpPos += (numAccept + 1u);
-                    } else {
-                        // Direct B=1 fallback (if MTP disabled)
-                        double gMs = 0.0;
+                    } else if (akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 1u) {
+                        // ZERO-COST PROMPT-SUFFIX COPY SPECULATION (skips MTP draft pass completely, verifies K=2..6!)
+                        uint32_t K = std::min<uint32_t>(akChoice.k, copyLen);
+                        sl.dynMtpK = K;
+                        lastMtpK = K;
+                        double mtpSyncMs = 0.0, verMs = 0.0;
                         auto cy0 = std::chrono::high_resolution_clock::now();
+
+                        // Keep bMtpKCache 100% contiguous (KV-only ~0.15ms) so seamless .copy <-> .model switching stays bit-exact!
+                        if (useMtp && sl.mtpSynced) {
+                            auto s0 = std::chrono::high_resolution_clock::now();
+                            if (sl.prevNumAccept > 0) {
+                                runMtpPrefillExtend(sl.prevAcceptedToks, sl.prevNumAccept, sl.prevRefreshPos, curHidBuf);
+                                sl.prevNumAccept = 0;
+                            }
+                            copyHyperSlot(curHidBuf, curHidIdx, sl.bSavedHyper0, 0);
+                            runMtpPrefillExtend(&sl.nextTok, 1u, sl.mtpPos, sl.bSavedHyper0);
+                            mtpSyncMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s0).count();
+                        }
+
+                        uint32_t B = K + 1u;
+                        uint32_t verIn[8] = { sl.nextTok, copyDraft[0], copyDraft[1], copyDraft[2], copyDraft[3], copyDraft[4], copyDraft[5], 0 };
+                        uint32_t targetOut[8] = {0}, outSlots[8] = {0};
+                        NgramSnapshot ngSnaps[8];
+                        if (B <= 4u) {
+                            forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                            curHidBuf = bHyperState;
+                        } else {
+                            forwardBatchSpec8(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                            curHidBuf = bMsHyper;
+                        }
+
+                        const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
+                        uint32_t numAccept = 0;
+                        uint32_t bonusTok = targetOut[0];
+                        bool rejected = false;
+                        {
+                            std::lock_guard<std::mutex> olk(outMtx);
+                            while (numAccept < K) {
+                                uint32_t corrTok = targetOut[numAccept];
+                                if (verifyPointDraftToken(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                          copyDraft[numAccept], sl.temp, sl.topP, sl.topK,
+                                                          sl.rng, targetOut[numAccept], corrTok)) {
+                                    uint32_t tok = copyDraft[numAccept];
+                                    sl.prevAcceptedToks[numAccept] = tok;
+                                    numAccept++;
+                                    if (sl.generated < maxG) {
+                                        sl.generated++; totalToksGen++;
+                                        if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
+                                        std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                                    }
+                                } else {
+                                    bonusTok = corrTok;
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        sl.tokens.push_back(sl.nextTok);
+                        for (uint32_t a = 0; a < numAccept; a++) sl.tokens.push_back(copyDraft[a]);
+
+                        commitSpeculativeState(outSlots, B, numAccept);
+                        if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
+                        if (numAccept > 0u) recordDraftTokens(copyDraft, numAccept);
+
+                        uint32_t emittedThisCycle = numAccept;
+                        if (!sl.hitEos && sl.generated < maxG) {
+                            if (!rejected) {
+                                bonusTok = sampleFromLogits(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                            sl.temp, sl.topP, sl.topK, sl.rng, targetOut[numAccept]);
+                            }
+                            sl.nextTok = bonusTok;
+                            recordDraftTokens(&sl.nextTok, 1u);
+                            sl.generated++; totalToksGen++; emittedThisCycle++;
+                            if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
+                                sl.hitEos = true;
+                            } else {
+                                std::lock_guard<std::mutex> olk(outMtx);
+                                std::cout << "TOK " << sl.reqId << " " << sl.nextTok << " T\n";
+                            }
+                        }
+                        { std::lock_guard<std::mutex> olk(outMtx); std::cout << std::flush; }
+
+                        double cyMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - cy0).count();
+                        sl.reqDrafted += K; sl.reqAccepted += numAccept; sl.reqCycles++; sl.reqMtpGenToks += emittedThisCycle;
+                        cumMtpDrafted += K; cumMtpAccepted += numAccept;
+                        winWallMs += cyMs; winGpuMs += (mtpSyncMs + verMs); winToks += emittedThisCycle; winCycs++;
+
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, K, numAccept, (float)cyMs });
+
+                        if (useMtp && sl.mtpSynced) {
+                            sl.prevRefreshPos = sl.mtpPos + 1u;
+                            sl.prevNumAccept  = numAccept;
+                            sl.mtpPos        += (numAccept + 1u);
+                        }
+                        curHidIdx = numAccept;
+                        sl.pos   += (numAccept + 1u);
+                    } else {
+                        // Direct B=1 Mono decode (K=0 parked by AdaptiveK, or MTP disabled)
+                        double gMs = 0.0, mtpSyncMs = 0.0;
+                        auto cy0 = std::chrono::high_resolution_clock::now();
+                        if (useMtp && sl.mtpSynced) {
+                            auto s0 = std::chrono::high_resolution_clock::now();
+                            if (sl.prevNumAccept > 0) {
+                                runMtpPrefillExtend(sl.prevAcceptedToks, sl.prevNumAccept, sl.prevRefreshPos, curHidBuf);
+                                sl.prevNumAccept = 0;
+                            }
+                            copyHyperSlot(curHidBuf, curHidIdx, sl.bSavedHyper0, 0);
+                            runMtpPrefillExtend(&sl.nextTok, 1u, sl.mtpPos, sl.bSavedHyper0);
+                            mtpSyncMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s0).count();
+                        }
                         uint32_t outT[4] = {0}, outS[4] = {0};
                         uint32_t fed = sl.nextTok;
                         forwardBatch(&fed, 1, sl.pos, false, true, outT, outS, nullptr, &gMs);
                         curHidBuf = bHyperState;
                         sl.tokens.push_back(fed);
                         sl.pos++;
-                        sl.nextTok = outT[0];
+                        if (useMtp && sl.mtpSynced) sl.mtpPos++;
+                        sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, outT[0]);
+                        recordDraftTokens(&sl.nextTok, 1u);
                         sl.generated++; totalToksGen++;
                         if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
                             sl.hitEos = true;
@@ -10500,8 +11578,17 @@ public:
                             std::cout << "TOK " << sl.reqId << " " << sl.nextTok << " T\n" << std::flush;
                         }
                         double cyMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - cy0).count();
-                        winWallMs += cyMs; winGpuMs += gMs; winToks++; winCycs++; curHidIdx = 0;
+                        winWallMs += cyMs; winGpuMs += (mtpSyncMs + gMs); winToks++; winCycs++; curHidIdx = 0;
+                        sl.reqCycles++; sl.reqMtpGenToks++;
+                        sl.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)cyMs });
                     }
+                    // Sync measured silicon costs back to shared engine calibration
+                    reflexCalib.costMs      = sl.adaptiveK.costMs;
+                    reflexCalib.copyCostMs  = sl.adaptiveK.copyCostMs;
+                    reflexCalib.pricedRound = sl.adaptiveK.pricedRound;
+                    reflexCalib.rounds      = sl.adaptiveK.rounds;
+                    reflexCalib.accHits     = sl.adaptiveK.accHits;
+                    reflexCalib.accTrials   = sl.adaptiveK.accTrials;
                     // Emit live HUD telemetry every 4 cycles without breaking out / draining Metal CBs!
                     if (winCycs >= 4u && burst + 1 < maxBurst && !sl.hitEos && sl.generated < maxG) {
                         if ((sl.reqCycles % 16ULL) < winCycs) runSoftFpgaSignHash(sl.pos);
@@ -10568,12 +11655,16 @@ public:
                             int sIdx = pair[si];
                             auto &sl = daemonSlots[sIdx];
                             int maxG = std::min<int>(sl.maxGen, (int)(maxSeq - sl.pos - 8));
+                            const float *lg0 = (const float *)bLogits.contents + (size_t)(si * 2 + 0) * VOCAB_SIZE;
+                            const float *lg1 = (const float *)bLogits.contents + (size_t)(si * 2 + 1) * VOCAB_SIZE;
                             uint32_t t0Tok = target4[si * 2 + 0];
-                            uint32_t t1Tok = target4[si * 2 + 1];
+                            bool accepted = verifyPointDraftToken(lg0, drafts[si], sl.temp, sl.topP, sl.topK,
+                                                                  sl.rng, target4[si * 2 + 0], t0Tok);
                             sl.reqDrafted += 1; sl.reqCycles += 1;
                             cumMtpDrafted += 1; winDr += 1;
 
-                            if (t0Tok == drafts[si]) {
+                            if (accepted) {
+                                uint32_t t1Tok = sampleFromLogits(lg1, sl.temp, sl.topP, sl.topK, sl.rng, target4[si * 2 + 1]);
                                 // ACCEPTED! Emit draft + target bonus (2 tokens in 1 step!)
                                 sl.reqAccepted += 1; cumMtpAccepted += 1; winAcc += 1;
                                 uint32_t emitted = 0;
@@ -10776,6 +11867,7 @@ int main(int argc, char **argv) {
         bool useDeferredDnFlag     = true;
         bool daemonFlag = false;
         std::string saveCtxPath, loadCtxPath;
+        std::string imgBinPath, dumpVisOutPath;
         uint32_t mtpK = 3;
         bool mtpKGiven = false;
         bool frankensteinFlag = false;
@@ -10806,6 +11898,8 @@ int main(int argc, char **argv) {
             else if (a == "--bench-grid") { benchGridFlag = true; useRtIndexer = true; }
             else if (a == "--save-ctx" && i + 1 < argc) saveCtxPath = argv[++i];
             else if (a == "--load-ctx" && i + 1 < argc) loadCtxPath = argv[++i];
+            else if (a == "--img-bin" && i + 1 < argc) imgBinPath = argv[++i];
+            else if (a == "--dump-vis-out" && i + 1 < argc) dumpVisOutPath = argv[++i];
             else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
             else if (a == "--daemon") { daemonFlag = true; }
@@ -10859,7 +11953,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (promptIds.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
+        if (promptIds.empty() && imgBinPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
             std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein]\n";
             return 1;
         }
@@ -10909,6 +12003,33 @@ int main(int argc, char **argv) {
         if (bench1M)       { eng.bench1MDecode(saveCtxPath, (uint32_t)std::max(16, maxNew), mtpK); return 0; }
         if (benchGridFlag) { eng.benchGrid(); return 0; }
 
+        // Optional standalone / CLI multimodal .q4v encoding + optional raw embedding dump for PyTorch parity check!
+        if (!imgBinPath.empty()) {
+            double vMs = 0.0;
+            if (!eng.encodeVisionQ4V(imgBinPath, 0, eng.curVisEmbBuf, eng.curVisTokCount, &vMs)) {
+                std::cerr << "Failed to encode vision binary: " << imgBinPath << "\n";
+                return 1;
+            }
+            if (!dumpVisOutPath.empty()) {
+                std::ofstream df(dumpVisOutPath, std::ios::binary);
+                df.write((const char *)eng.curVisEmbBuf.contents, (std::streamsize)((size_t)eng.curVisTokCount * Qwen4MetalEngine::HIDDEN * sizeof(float)));
+                std::cerr << "[Qwen4 Vision] Dumped [" << eng.curVisTokCount << ", 2048] FP32 embeddings to " << dumpVisOutPath << "\n";
+                if (promptIds.empty()) return 0;
+            }
+            std::vector<VisImgSpan> spans;
+            if (Qwen4MetalEngine::parseQ4VSpans(imgBinPath, promptIds, spans) && !spans.empty()) {
+                Qwen4MetalEngine::computePromptMrope(promptIds, spans, eng.curPromptPosTHW, eng.curRopeDelta);
+                eng.curPromptVisSlot.assign(promptIds.size(), -1);
+                int32_t curIdx = 0;
+                for (const auto &sp : spans) {
+                    for (size_t tp = sp.firstTok; tp <= sp.lastTok && tp < promptIds.size(); ++tp) {
+                        if (promptIds[tp] == Qwen4MetalEngine::IMAGE_PAD_ID) eng.curPromptVisSlot[tp] = curIdx++;
+                    }
+                }
+                std::cerr << "[Qwen4 Vision] M-RoPE prepared: " << spans.size() << " image(s), ropeDelta=" << eng.curRopeDelta << "\n";
+            }
+        }
+
         std::mt19937 rng(42);
         uint32_t pos = 0;
         uint32_t nextTok = 0;
@@ -10927,7 +12048,7 @@ int main(int argc, char **argv) {
             if (!loadCtxPath.empty() && eng.useMtp && pos > 0) {
                 eng.runMtpPrefillExtend(&promptIds[0], 1, pos - 1u);
             }
-            if (!noChunkPrefill && nPrompt >= 16) {
+            if ((!noChunkPrefill && nPrompt >= 16) || !imgBinPath.empty()) {
                 nextTok = eng.prefillPromptChunked(promptIds.data(), nPrompt, pos, temp, topK, rng, nPrompt >= 8192);
                 lastChunkB = 1;
             } else {

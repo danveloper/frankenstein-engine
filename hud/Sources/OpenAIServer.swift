@@ -24,6 +24,14 @@ final class OpenAIServer: @unchecked Sendable {
     private static let MUSE_START: UInt32    = 200022
     private static let MUSE_MSG: UInt32      = 200023
 
+    // Nemotron-Labs Cascade-3-30B-A3B control token IDs
+    private static let NEM_EOS: UInt32         = 2
+    private static let NEM_IM_END: UInt32      = 11
+    private static let NEM_THINK_OPEN: UInt32  = 12
+    private static let NEM_THINK_CLOSE: UInt32 = 13
+    private static let NEM_TOOL_OPEN: UInt32   = 14
+    private static let NEM_TOOL_CLOSE: UInt32  = 15
+
     init(port: UInt16 = 8420, bridge: EngineBridge) {
         self.port = port
         self.bridge = bridge
@@ -217,8 +225,10 @@ final class OpenAIServer: @unchecked Sendable {
         private let isSSE: Bool
         private let lock = NSLock()
         private var closed = false
+        private var disconnectNotified = false
         private var lastWrite = Date()
         private var timer: DispatchSourceTimer?
+        private var disconnectHandler: (@Sendable () -> Void)?
 
         init(fd: Int32, isSSE: Bool) {
             self.fd = fd
@@ -233,9 +243,12 @@ final class OpenAIServer: @unchecked Sendable {
 
         @discardableResult
         func write(_ data: Data) -> Bool {
+            var notify: (@Sendable () -> Void)? = nil
             lock.lock()
-            defer { lock.unlock() }
-            if closed { return false }
+            if closed {
+                lock.unlock()
+                return false
+            }
             let ok = data.withUnsafeBytes { ptr -> Bool in
                 guard let base = ptr.baseAddress else { return true }
                 var sent = 0
@@ -250,26 +263,36 @@ final class OpenAIServer: @unchecked Sendable {
                 lastWrite = Date()
             } else {
                 closed = true
+                if !disconnectNotified {
+                    disconnectNotified = true
+                    notify = disconnectHandler
+                }
             }
+            lock.unlock()
+            notify?()
             return ok
         }
 
         func startWatchdog(onDisconnect: @escaping @Sendable () -> Void) {
             let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            t.schedule(deadline: .now() + 3.0, repeating: 3.0)
+            // Poll TCP FIN every 250ms so Escape/Ctrl+C cancels in-flight prefill/ViT/decode immediately!
+            t.schedule(deadline: .now() + 0.25, repeating: 0.25)
             t.setEventHandler { [weak self] in
                 guard let self = self else { return }
-                var disconnected = false
+                var notify: (@Sendable () -> Void)? = nil
                 self.lock.lock()
                 if !self.closed {
-                    // 1. Non-blocking peek detects graceful TCP FIN (Ctrl+C / abort) immediately!
+                    // 1. Non-blocking peek detects graceful TCP FIN (Escape / Ctrl+C / abort) immediately!
                     var peekByte: UInt8 = 0
                     let r = Darwin.recv(self.fd, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
                     if r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                         self.closed = true
-                        disconnected = true
+                        if !self.disconnectNotified {
+                            self.disconnectNotified = true
+                            notify = self.disconnectHandler
+                        }
                     } else if self.isSSE && Date().timeIntervalSince(self.lastWrite) >= 2.8 {
-                        // 2. Valid SSE comment keeps Node/undici/OpenAI SDK streams alive during 90K-256K cold resumes!
+                        // 2. Valid SSE comment keeps Node/undici/OpenAI SDK streams alive during long cold resumes!
                         let ping = Data(": keepalive\n\n".utf8)
                         let ok = ping.withUnsafeBytes { ptr -> Bool in
                             guard let base = ptr.baseAddress else { return true }
@@ -285,16 +308,18 @@ final class OpenAIServer: @unchecked Sendable {
                             self.lastWrite = Date()
                         } else {
                             self.closed = true
-                            disconnected = true
+                            if !self.disconnectNotified {
+                                self.disconnectNotified = true
+                                notify = self.disconnectHandler
+                            }
                         }
                     }
                 }
                 self.lock.unlock()
-                if disconnected {
-                    onDisconnect()
-                }
+                notify?()
             }
             lock.lock()
+            disconnectHandler = onDisconnect
             timer = t
             lock.unlock()
             t.resume()
@@ -304,6 +329,7 @@ final class OpenAIServer: @unchecked Sendable {
             lock.lock()
             let t = timer
             timer = nil
+            disconnectHandler = nil
             lock.unlock()
             t?.cancel()
         }
@@ -874,12 +900,12 @@ final class OpenAIServer: @unchecked Sendable {
                 "status": ready ? "ok" : "booting",
                 "ready": ready,
                 "model": activeM.rawValue,
-                "supported_models": ["qwen4-35b-a3b-frankenstein", "muse-glimmer-1.5-frankenstein", "muse-wonder-1.5-frankenstein"],
+                "supported_models": ["qwen4-35b-a3b-frankenstein", "muse-glimmer-1.5-frankenstein", "muse-wonder-1.5-frankenstein", "nemotron-cascade-3-frankenstein"],
                 "ane_models": aneM,
                 "hw_chip": HardwareInfo.current.chip,
                 "hw_profile": profile,
-                "fabrics": HardwareInfo.current.fabrics(muse: activeM == .muse15, profile: profile,
-                                                        amx: activeM == .muse15 ? amx : true,
+                "fabrics": HardwareInfo.current.fabrics(model: activeM, profile: profile,
+                                                        amx: amx,
                                                         tensorOps: activeM == .muse15 ? tops : false)
             ])
 
@@ -899,6 +925,8 @@ final class OpenAIServer: @unchecked Sendable {
                     ["id": "qwen4-35b-a3b-frankenstein", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
                     ["id": "muse-glimmer-1.5-frankenstein", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
                     ["id": "muse-wonder-1.5-frankenstein", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
+                    ["id": "nemotron-cascade-3-frankenstein", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
+                    ["id": "nvidia/Nemotron-Labs-Cascade-3-30B-A3B", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
                     ["id": "meta-models/Muse-Glimmer-1.5-30B-INT4", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"],
                     ["id": "RedHatAI/Qwen4-35B-A3B-MXFP4xFP8", "object": "model", "created": now, "owned_by": "frankenstein-m3-max"]
                 ]
@@ -1016,13 +1044,19 @@ final class OpenAIServer: @unchecked Sendable {
         let stream = responses?.stream ?? (bodyObj["stream"] as? Bool) ?? false
         let emitDeltas = stream || responses != nil
         let maxTokens = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int) ?? 2048
-        // Muse Glimmer 1.5 official generation_config uses do_sample=true (temp 1.0, top_p 0.95, top_k 64);
-        // default to 0.8 when client omits temperature so coding tool calls stay sharp without greedy loops!
-        let temp = (bodyObj["temperature"] as? Double) ?? (resolvedModel == .muse15 ? 0.8 : 0.0)
-        let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .muse15 ? 64 : 20)
+        // Model-specific defaults when client omits sampling params:
+        //   - Qwen4-35B-A3B: official generation_config.json is temp 1.0, top_p 0.95, top_k 20
+        //   - Nemotron Cascade-3: official eval config is temp 1.0, top_p 0.95, top_k 64
+        //   - Muse Glimmer 1.5: 0.8 (keeps coding tool calls sharp without greedy loops)
+        let defaultTemp: Double = (resolvedModel == .muse15) ? 0.8 : 1.0
+        let temp = (bodyObj["temperature"] as? Double) ?? defaultTemp
+        let topP = (bodyObj["top_p"] as? Double) ?? 0.95
+        let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .qwen4 ? 20 : 64)
+        let chatTemplateKwargs = bodyObj["chat_template_kwargs"] as? [String: Any]
         let reasoningEffort = (bodyObj["reasoning_effort"] as? String)
             ?? ((bodyObj["reasoning"] as? [String: Any])?["effort"] as? String)
-        let enableThinking = (bodyObj["chat_template_kwargs"] as? [String: Any])?["enable_thinking"] as? Bool
+            ?? (chatTemplateKwargs?["reasoning_effort"] as? String)
+        let enableThinking = (chatTemplateKwargs?["enable_thinking"] as? Bool)
             ?? (bodyObj["enable_thinking"] as? Bool)
         let includeUsage = ((bodyObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? true
 
@@ -1030,7 +1064,8 @@ final class OpenAIServer: @unchecked Sendable {
         let reqId = prefix + UUID().uuidString.prefix(12).lowercased()
         let created = Int(Date().timeIntervalSince1970)
         let tmpTokFile = NSTemporaryDirectory() + "frankenstein_\(reqId).bin"
-        let tmpImgFile = NSTemporaryDirectory() + "frankenstein_\(reqId).musv"
+        let imgExt = (resolvedModel == .qwen4) ? "q4v" : "musv"
+        let tmpImgFile = NSTemporaryDirectory() + "frankenstein_\(reqId).\(imgExt)"
         defer {
             try? FileManager.default.removeItem(atPath: tmpTokFile)
             try? FileManager.default.removeItem(atPath: tmpImgFile)
@@ -1043,7 +1078,7 @@ final class OpenAIServer: @unchecked Sendable {
             enableThinking: enableThinking,
             reasoningEffort: reasoningEffort,
             outFile: tmpTokFile,
-            outImgFile: resolvedModel == .muse15 ? tmpImgFile : nil
+            outImgFile: (resolvedModel == .muse15 || resolvedModel == .qwen4) ? tmpImgFile : nil
         ) else {
             sendJSONObj(fd, status: "500 Internal Server Error", obj: ["error": ["message": "Tokenization failed", "type": "server_error"]])
             return
@@ -1079,8 +1114,16 @@ final class OpenAIServer: @unchecked Sendable {
         }
         defer { writer.stopWatchdog() }
 
-        // Qwen4 state
-        var inThink = (enableThinking == true) || (reasoningEffort != nil && reasoningEffort != "off")
+        // Qwen4 / Nemotron Cascade-3 XML <think> + <tool_call> state
+        // Prefer the tokenizer bridge's authoritative starts_in_think flag so stream routing
+        // always matches whether the prompt ended with `<think>` vs `<think></think>`.
+        let effLower = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effortIsOff = (effLower == "off" || effLower == "none" || effLower == "disabled" || effLower == "false" || effLower == "0")
+        var inThink = encRes.startsInThink ?? (
+            (resolvedModel == .nemotron3)
+                ? ((enableThinking != false) && !effortIsOff)
+                : ((enableThinking == true) || (enableThinking != false && effLower != nil && !effortIsOff))
+        )
         var inToolCall = false
         var textDec = StreamingUTF8Decoder()
         var thinkDec = StreamingUTF8Decoder()
@@ -1110,8 +1153,9 @@ final class OpenAIServer: @unchecked Sendable {
             imgFile: encRes.imgFile,
             maxTokens: maxTokens,
             temp: temp,
+            topP: topP,
             topK: topK,
-            mtpK: resolvedModel == .muse15 ? 15 : 3,
+            mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
             clientLabel: clientLabel,
             promptPreview: preview
         ) { [weak self] tid, src in
@@ -1236,14 +1280,21 @@ final class OpenAIServer: @unchecked Sendable {
                 return
             }
 
-            // ==================== QWEN4 STREAMING ROUTER ====================
-            if tid == Self.TOK_EOS || tid == Self.TOK_IM_END { return }
+            // ==================== QWEN4 & NEMOTRON CASCADE-3 XML STREAMING ROUTER ====================
+            let eosTok       = (resolvedModel == .nemotron3) ? Self.NEM_EOS         : Self.TOK_EOS
+            let imEndTok     = (resolvedModel == .nemotron3) ? Self.NEM_IM_END      : Self.TOK_IM_END
+            let thinkOpenTok = (resolvedModel == .nemotron3) ? Self.NEM_THINK_OPEN  : Self.TOK_THINK_OPEN
+            let thinkCloseTk = (resolvedModel == .nemotron3) ? Self.NEM_THINK_CLOSE : Self.TOK_THINK_CLOSE
+            let toolOpenTok  = (resolvedModel == .nemotron3) ? Self.NEM_TOOL_OPEN   : Self.TOK_TOOL_OPEN
+            let toolCloseTok = (resolvedModel == .nemotron3) ? Self.NEM_TOOL_CLOSE  : Self.TOK_TOOL_CLOSE
 
-            if tid == Self.TOK_THINK_OPEN {
+            if tid == eosTok || tid == imEndTok { return }
+
+            if tid == thinkOpenTok {
                 inThink = true
                 return
             }
-            if tid == Self.TOK_THINK_CLOSE {
+            if tid == thinkCloseTk {
                 // Flush any remaining think bytes
                 let delta = thinkDec.flush()
                 if !delta.isEmpty {
@@ -1257,14 +1308,14 @@ final class OpenAIServer: @unchecked Sendable {
                 inThink = false
                 return
             }
-            if tid == Self.TOK_TOOL_OPEN {
+            if tid == toolOpenTok {
                 inToolCall = true
                 toolDec = StreamingUTF8Decoder()
                 toolParser = StreamingQwenToolParser(tools: tools, toolIndex: toolCallIndex)
                 self.bridge.state.enqueueToken(text: "⚡TOOL", source: .toolCall)
                 return
             }
-            if tid == Self.TOK_TOOL_CLOSE {
+            if tid == toolCloseTok {
                 inToolCall = false
                 let remTool = toolDec.flush()
                 if !remTool.isEmpty, var tp = toolParser {
@@ -1288,7 +1339,7 @@ final class OpenAIServer: @unchecked Sendable {
                                 self.bridge.sendCancel(reqId: reqId)
                             }
                         }
-                    } else if let parsed = self.bridge.parseToolCall(model: .qwen4, xml: fin.rawXml, tools: tools) {
+                    } else if let parsed = self.bridge.parseToolCall(model: resolvedModel, xml: fin.rawXml, tools: tools) {
                         // Fallback for non-standard XML tool call
                         let callId = "call_\(UUID().uuidString.prefix(12).lowercased())"
                         let idx = toolCallIndex
@@ -1314,7 +1365,7 @@ final class OpenAIServer: @unchecked Sendable {
                 return
             }
 
-            let tokBytes = self.bridge.tokenBytes(for: tid, model: .qwen4)
+            let tokBytes = self.bridge.tokenBytes(for: tid, model: resolvedModel)
             if inToolCall {
                 let piece = toolDec.push(tokBytes)
                 if !piece.isEmpty, var tp = toolParser {
@@ -1474,9 +1525,10 @@ final class OpenAIServer: @unchecked Sendable {
         let prompt = (bodyObj["prompt"] as? String) ?? ""
         let stream = (bodyObj["stream"] as? Bool) ?? false
         let maxTokens = (bodyObj["max_tokens"] as? Int) ?? 256
-        // Muse Glimmer 1.5 official generation_config uses do_sample=true (temp 1.0, top_p 0.95, top_k 64);
-        // default to 0.8 when client omits temperature so coding tool calls stay sharp without greedy loops!
-        let temp = (bodyObj["temperature"] as? Double) ?? (resolvedModel == .muse15 ? 0.8 : 0.0)
+        let defaultTemp: Double = (resolvedModel == .muse15) ? 0.8 : 1.0
+        let temp = (bodyObj["temperature"] as? Double) ?? defaultTemp
+        let topP = (bodyObj["top_p"] as? Double) ?? 0.95
+        let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .qwen4 ? 20 : 64)
 
         let reqId = "cmpl-\(UUID().uuidString.prefix(12).lowercased())"
         let created = Int(Date().timeIntervalSince1970)
@@ -1507,14 +1559,17 @@ final class OpenAIServer: @unchecked Sendable {
             tokFile: tmpTokFile,
             maxTokens: maxTokens,
             temp: temp,
-            topK: 20,
-            mtpK: resolvedModel == .muse15 ? 15 : 3,
+            topP: topP,
+            topK: topK,
+            mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
             clientLabel: detectClient(req.headers, bodyObj: bodyObj),
             promptPreview: String(prompt.replacingOccurrences(of: "\n", with: " ").prefix(120))
         ) { [weak self] tid, src in
             guard let self = self, !writer.isClosed else { return }
             if resolvedModel == .muse15 {
                 if tid == Self.MUSE_EOS || tid == Self.MUSE_EOT { return }
+            } else if resolvedModel == .nemotron3 {
+                if tid == Self.NEM_EOS || tid == Self.NEM_IM_END { return }
             } else {
                 if tid == Self.TOK_EOS || tid == Self.TOK_IM_END { return }
             }
