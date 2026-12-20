@@ -98,7 +98,7 @@ struct HardwareInfo: Sendable {
             f += ["Soft-FPGA-bitop10", rt, "NVMe-DiskKV", "profile:\(profile)"]
             return f
         case .qwen4:
-            var f = [gpu, "16c-ANE-44-Fleet", "HW-TMU-LUT"]
+            var f = [gpu, "27L-ViT-Vision", "16c-ANE-44-Fleet", "HW-TMU-LUT"]
             if amx { f.append("\(amxUnits)x-CPU-AMX") }
             f += [rt, "Soft-FPGA-bitop10", "NVMe-SSD-40.96GB-PLE", "profile:\(profile)"]
             return f

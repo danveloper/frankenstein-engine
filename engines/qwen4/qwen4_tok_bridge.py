@@ -3,12 +3,19 @@
 Persistent Qwen4 Official Tokenizer + ChatML + XML Tool-Call Bridge for FrankensteinHUD.
 Runs warm on stdin/stdout JSON-lines (<0.3 ms latency) using weights/encoding_qwen4.py + tiktoken.
 """
+import base64
+import io
 import json
+import math
 import os
 import re
 import struct
 import sys
+import urllib.request
 from pathlib import Path
+
+import numpy as np
+from PIL import Image
 
 def _default_weights_dir() -> Path:
     if env := os.environ.get("QWEN4_WEIGHTS"):
@@ -24,6 +31,113 @@ sys.path.insert(0, str(WEIGHTS_DIR))
 import tiktoken
 from tiktoken.load import load_tiktoken_bpe
 import encoding_qwen4 as eq
+
+# Official Qwen4-VL vision config constants (matching config.json & processor_config.json)
+IMAGE_PAD_ID = 248056
+PATCH_SIZE = 16
+MERGE_SIZE = 2
+TEMPORAL_PATCH = 2
+MIN_IMAGE_PIXELS = 65536
+MAX_IMAGE_PIXELS = int(os.environ.get("QWEN4_MAX_IMAGE_PIXELS", str(2048 * 2048)))
+Q4V_MAGIC = 0x51345631  # "Q4V1"
+
+
+def smart_resize(
+    height: int,
+    width: int,
+    factor: int = PATCH_SIZE * MERGE_SIZE,
+    min_pixels: int = MIN_IMAGE_PIXELS,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+):
+    """Exact Qwen2VLImageProcessor.smart_resize."""
+    if min(height, width) <= 0:
+        raise ValueError(f"invalid image dimensions {height}x{width}")
+    if max(height, width) / min(height, width) > 200:
+        raise ValueError(f"aspect ratio > 200 not supported ({width}x{height})")
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return h_bar, w_bar
+
+
+def load_pil_image(src: str) -> Image.Image:
+    if src.startswith("data:"):
+        _, b64 = src.split(",", 1)
+        raw = base64.b64decode(b64)
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if src.startswith("file://"):
+        return Image.open(src[7:]).convert("RGB")
+    if src.startswith("http://") or src.startswith("https://"):
+        req = urllib.request.Request(src, headers={"User-Agent": "FrankensteinHUD/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return Image.open(io.BytesIO(r.read())).convert("RGB")
+    return Image.open(src).convert("RGB")
+
+
+def preprocess_image_to_patches(img: Image.Image):
+    """Exact Qwen2VLImageProcessor for Qwen4-VL:
+    smart_resize (factor=32, BICUBIC), rescale /255, normalize (x-0.5)/0.5,
+    temporal repeat pt=2, 2x2 merge-block patch order -> [gh*gw, 1536] fp16.
+    """
+    w, h = img.size
+    rh, rw = smart_resize(h, w, factor=PATCH_SIZE * MERGE_SIZE)
+    if (rw, rh) != (w, h):
+        img = img.resize((rw, rh), Image.Resampling.BICUBIC)
+    arr = np.asarray(img, dtype=np.float32) * (1.0 / 255.0)
+    arr = (arr - 0.5) / 0.5
+    # [H, W, 3] -> [3, H, W] -> temporal repeat [2, 3, H, W]
+    arr = np.transpose(arr, (2, 0, 1))
+    arr = np.stack([arr, arr], axis=0)
+    gh = rh // PATCH_SIZE
+    gw = rw // PATCH_SIZE
+    # [gt=1, pt=2, C=3, gh//2, 2, 16, gw//2, 2, 16] -> [gt, gh//2, gw//2, 2, 2, C, pt, 16, 16]
+    arr = arr.reshape(1, TEMPORAL_PATCH, 3, gh // MERGE_SIZE, MERGE_SIZE, PATCH_SIZE, gw // MERGE_SIZE, MERGE_SIZE, PATCH_SIZE)
+    arr = np.transpose(arr, (0, 3, 6, 4, 7, 2, 1, 5, 8))
+    patch_dim = 3 * TEMPORAL_PATCH * PATCH_SIZE * PATCH_SIZE  # 1536
+    patches = np.ascontiguousarray(arr.reshape(gh * gw, patch_dim), dtype=np.float16)
+    n_llm_toks = (gh // MERGE_SIZE) * (gw // MERGE_SIZE)
+    return patches, (1, gh, gw, patch_dim), n_llm_toks
+
+
+def write_q4v_file(path: str, image_entries):
+    """Writes Q4V1 binary: u32 magic, u32 nImg, per image: u32 gt,gh,gw,patchDim + fp16 patches."""
+    with open(path, "wb") as f:
+        f.write(struct.pack("<II", Q4V_MAGIC, len(image_entries)))
+        for patches, (gt, gh, gw, pdim) in image_entries:
+            f.write(struct.pack("<IIII", gt, gh, gw, pdim))
+            f.write(patches.tobytes())
+
+
+def _extract_image_src(part: dict):
+    ptype = part.get("type")
+    if ptype == "image_url":
+        iu = part.get("image_url")
+        if isinstance(iu, dict):
+            return iu.get("url")
+        if isinstance(iu, str):
+            return iu
+    if ptype == "image":
+        for k in ("image", "url", "path"):
+            if isinstance(part.get(k), str) and part[k]:
+                return part[k]
+        if isinstance(part.get("base64"), str) and part["base64"]:
+            b64 = part["base64"]
+            return b64 if b64.startswith("data:") else f"data:image/png;base64,{b64}"
+        src = part.get("source")
+        if isinstance(src, dict) and src.get("type") == "base64" and isinstance(src.get("data"), str):
+            mt = src.get("media_type") or "image/png"
+            return f"data:{mt};base64,{src['data']}"
+        if isinstance(part.get("data"), str):
+            mt = part.get("mimeType") or part.get("media_type") or "image/png"
+            return f"data:{mt};base64,{part['data']}"
+    return None
 
 
 def load_tokenizer(wdir: Path):
@@ -142,21 +256,29 @@ def normalize_messages(messages):
         if role == "developer":
             role = "system"
         nm["role"] = role
-        # Normalize content
+        # Normalize content while preserving multimodal image parts
         content = nm.get("content")
         if content is None:
             nm["content"] = ""
         elif isinstance(content, list):
             parts = []
+            has_img = False
             for p in content:
                 if isinstance(p, str):
-                    parts.append(p)
+                    parts.append({"type": "text", "text": p})
                 elif isinstance(p, dict):
-                    if p.get("type") == "text":
-                        parts.append(p.get("text", ""))
+                    src = _extract_image_src(p)
+                    if src:
+                        has_img = True
+                        parts.append({"type": "image", "image": src})
+                    elif p.get("type") == "text":
+                        parts.append({"type": "text", "text": p.get("text", "")})
                     elif "text" in p:
-                        parts.append(str(p["text"]))
-            nm["content"] = "\n".join(parts)
+                        parts.append({"type": "text", "text": str(p["text"])})
+            if has_img:
+                nm["content"] = parts
+            else:
+                nm["content"] = "\n".join(p.get("text", "") for p in parts)
         # Normalize assistant tool_calls
         if role == "assistant" and isinstance(nm.get("tool_calls"), list):
             fixed_tcs = []
@@ -174,6 +296,31 @@ def normalize_messages(messages):
                 fixed_tcs.append({"type": "function", "function": fn, "id": tc.get("id", "")})
             nm["tool_calls"] = fixed_tcs
         out.append(nm)
+    return out
+
+
+def harvest_image_sources(messages):
+    srcs = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and p.get("type") == "image" and isinstance(p.get("image"), str):
+                    srcs.append(p["image"])
+    return srcs
+
+
+def expand_image_pads(ids, per_image_counts):
+    if not per_image_counts:
+        return ids
+    out = []
+    img_idx = 0
+    for tid in ids:
+        if tid == IMAGE_PAD_ID and img_idx < len(per_image_counts):
+            out.extend([IMAGE_PAD_ID] * per_image_counts[img_idx])
+            img_idx += 1
+        else:
+            out.append(tid)
     return out
 
 
@@ -202,9 +349,19 @@ def main():
                     reasoning_effort = "low" if reasoning_effort == "minimal" else "high"
                 if reasoning_effort not in (None, "off", "low", "high", "xhigh"):
                     reasoning_effort = "low"
+                # Reorder consecutive tool results before harvesting images so image order matches emitted pads 1:1
+                ordered_msgs = chat_enc._reorder_tool_results(msgs) if hasattr(chat_enc, "_reorder_tool_results") else msgs
+                img_srcs = harvest_image_sources(ordered_msgs)
+                image_entries = []
+                per_image_counts = []
+                for src in img_srcs:
+                    pil_img = load_pil_image(src)
+                    patches, grid, n_llm = preprocess_image_to_patches(pil_img)
+                    image_entries.append((patches, grid))
+                    per_image_counts.append(n_llm)
                 try:
                     ids = chat_enc.render_tokens(
-                        msgs,
+                        ordered_msgs,
                         tools,
                         add_generation_prompt=True,
                         enable_thinking=enable_thinking,
@@ -214,14 +371,36 @@ def main():
                 except Exception:
                     # Fallback safe ChatML render if exotic message shape
                     parts = []
-                    for m in msgs:
-                        parts.append(f"<|im_start|>{m['role']}\n{m.get('content','')}<|im_end|>\n")
+                    for m in ordered_msgs:
+                        c = m.get("content", "")
+                        if isinstance(c, list):
+                            segs = []
+                            for p in c:
+                                if isinstance(p, dict) and p.get("type") == "image":
+                                    segs.append("<|vision_start|><|image_pad|><|vision_end|>")
+                                elif isinstance(p, dict):
+                                    segs.append(str(p.get("text", "")))
+                                else:
+                                    segs.append(str(p))
+                            c = "".join(segs)
+                        parts.append(f"<|im_start|>{m['role']}\n{c}<|im_end|>\n")
                     parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
                     ids = tk.encode("".join(parts), allowed_special="all")
+                if per_image_counts:
+                    ids = expand_image_pads(ids, per_image_counts)
                 out_file = req["out_file"]
                 with open(out_file, "wb") as bf:
                     bf.write(struct.pack(f"<{len(ids)}I", *ids))
-                resp = {"ok": True, "n_tokens": len(ids)}
+                img_file = ""
+                if image_entries and req.get("out_img_file"):
+                    img_file = req["out_img_file"]
+                    write_q4v_file(img_file, image_entries)
+                resp = {
+                    "ok": True,
+                    "n_tokens": len(ids),
+                    "img_file": img_file,
+                    "n_vis_tokens": sum(per_image_counts),
+                }
             elif op == "encode_raw":
                 ids = tk.encode(req.get("prompt", ""), allowed_special="all")
                 out_file = req["out_file"]

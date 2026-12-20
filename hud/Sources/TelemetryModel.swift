@@ -17,7 +17,7 @@ enum FrankensteinModel: String, Sendable, CaseIterable {
 
     var hudBanner: String {
         switch self {
-        case .qwen4:     return "QWEN4-35B-A3B • 44-ANE FLEET"
+        case .qwen4:     return "QWEN4-35B-A3B • 27L ViT • 44-ANE FLEET"
         case .muse15:    return "MUSE GLIMMER 1.5 • 52L+ViT+DFLASH2"
         case .nemotron3: return "NEMOTRON CASCADE-3 30B-A3B • 23M+23E+6A • 46-ANE"
         }

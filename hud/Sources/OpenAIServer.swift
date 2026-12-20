@@ -1019,7 +1019,8 @@ final class OpenAIServer: @unchecked Sendable {
         let reqId = "chatcmpl-\(UUID().uuidString.prefix(12).lowercased())"
         let created = Int(Date().timeIntervalSince1970)
         let tmpTokFile = NSTemporaryDirectory() + "frankenstein_\(reqId).bin"
-        let tmpImgFile = NSTemporaryDirectory() + "frankenstein_\(reqId).musv"
+        let imgExt = (resolvedModel == .qwen4) ? "q4v" : "musv"
+        let tmpImgFile = NSTemporaryDirectory() + "frankenstein_\(reqId).\(imgExt)"
         defer {
             try? FileManager.default.removeItem(atPath: tmpTokFile)
             try? FileManager.default.removeItem(atPath: tmpImgFile)
@@ -1032,7 +1033,7 @@ final class OpenAIServer: @unchecked Sendable {
             enableThinking: enableThinking,
             reasoningEffort: reasoningEffort,
             outFile: tmpTokFile,
-            outImgFile: resolvedModel == .muse15 ? tmpImgFile : nil
+            outImgFile: (resolvedModel == .muse15 || resolvedModel == .qwen4) ? tmpImgFile : nil
         ) else {
             sendJSONObj(fd, status: "500 Internal Server Error", obj: ["error": ["message": "Tokenization failed", "type": "server_error"]])
             return

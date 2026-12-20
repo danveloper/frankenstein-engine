@@ -79,10 +79,11 @@
         },
         {
           "id": "qwen4-35b-a3b-frankenstein",
-          "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + ANE + SSD PLE + MTP)",
+          "name": "Qwen4-35B-A3B Frankenstein (6-Fabric + 27L Vision + ANE + SSD PLE + MTP)",
           "reasoning": true,
           "input": [
-            "text"
+            "text",
+            "image"
           ],
           "cost": {
             "input": 0,
