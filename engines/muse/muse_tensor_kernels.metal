@@ -324,3 +324,317 @@ kernel void k_muse_fq4_gemm_b16_tops(device const uchar*  shardPack  [[buffer(0)
         }
     }
 }
+
+// ============================================================================
+// Split-K variant of k_muse_fq4_gemm_b16_tops for decode-shaped (B <= 16) GEMMs.
+// At B = 16 the per-row work is small, so the stock kernel is limited by how many threadgroups it
+// can keep streaming weights: rows/64 threadgroups is only 64-104 for q/gate/o/down, and 4 for
+// K/V. Splitting K over grid.y multiplies the threadgroup count; a second dispatch
+// (k_muse_fq4_b16_splitk_reduce) sums the FP32 partials in a fixed order, so results are
+// deterministic. KT = K-elements per stage (32 or 64; 64 halves the barriers per weight byte).
+// M5 Pro, B = 16, 1 GB weight pool (DRAM, not SLC), ms per GEMM, stock tops -> this kernel:
+//   down 6656 x K19968: 0.675 -> 0.424 (split 4)   q/gate 4096 x K6656: 0.110 -> 0.097 (split 4)
+//   gate/up 19968 x K6656: 0.440 -> 0.415 (KT 64)  o 6656 x K4096: 0.096 -> 0.087 (KT 64)
+//   k/v 256 x K6656: 0.038 (stock spk4) -> 0.016 (split 8)
+// Preconditions: rowCount % 64 == 0, kChunk % KT == 0, (kLimit or K) % KT == 0, B <= 16.
+// grid.y == 1: applies postOp and writes Y directly. grid.y > 1: writes partials
+// Ypart[split][16][rowCount] (FP32) for the reduce kernel.
+// Grid: (rowCount/64, nSplit) x 128 threads.
+// ============================================================================
+template <int KT>
+kernel void fq4_gemm_b16_tops_sk(device const uchar*  shardPack  [[buffer(0)]],
+                                 device const half*   X          [[buffer(1)]],
+                                 device float*        Yf32       [[buffer(2)]],
+                                 device half*         Yf16       [[buffer(3)]],
+                                 constant Fq4MatParamsT& p       [[buffer(4)]],
+                                 device const uchar*  shardScale [[buffer(5)]],
+                                 device const uchar*  shardOff   [[buffer(6)]],
+                                 device float*        Ypart      [[buffer(7)]],
+                                 constant uint&       kChunk     [[buffer(8)]],
+                                 uint tid   [[thread_index_in_threadgroup]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                 uint2 ntg  [[threadgroups_per_grid]]) {
+    constexpr int WPT = KT / 2;        // weights per thread per stage (2 threads per W row)
+    constexpr int NPK = WPT / 16;      // ushort4 loads per thread per stage
+    constexpr int XPT = KT / 8;        // X halves per thread per stage (8 threads per token row)
+    constexpr int NXV = XPT / 4;
+    threadgroup half sX[16 * KT];
+    threadgroup half sW[64 * KT];
+
+    uint mBase = tgid.x * 64u;
+    uint G = p.K >> 8u;
+    uint kEff = (p.kLimit > 0u) ? p.kLimit : p.K;
+    uint kBeg = tgid.y * kChunk;
+    uint kEnd = min(kEff, kBeg + kChunk);
+    uint nStages = (kEnd > kBeg) ? (kEnd - kBeg) / (uint)KT : 0u;
+
+    uint rX = tid >> 3u, qX = (tid & 7u) * (uint)XPT;
+    bool validT = rX < p.B;
+    device const half* xRow = X + (ulong)(validT ? rX : 0u) * p.K + qX;
+    uint rW = tid >> 1u, qW = (tid & 1u) * (uint)WPT;
+    uint mGlob = p.rowStart + mBase + rW;
+    device const uchar* wRow = shardPack + p.packOff + (ulong)mGlob * (p.K >> 1u) + (qW >> 1u);
+    device const half*  sRow = (device const half*)(shardScale + p.scaleOff) + (ulong)mGlob * G;
+    device const half*  oRow = (device const half*)(shardOff   + p.offOff)   + (ulong)mGlob * G;
+
+    half4 xv[NXV]; ushort4 pk[NPK]; half sc, bias;
+    auto load = [&](uint s) {
+        uint k0 = kBeg + s * (uint)KT;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < NXV; ++i) xv[i] = validT ? ((device const half4*)(xRow + k0))[i] : half4(0.0h);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < NPK; ++i) pk[i] = ((device const ushort4*)(wRow + (k0 >> 1u)))[i];
+        uint g = (k0 + qW) >> 8u; sc = sRow[g]; bias = oRow[g] * sc;
+    };
+
+    using XTile = tensor<threadgroup half, extents<int32_t, KT, 16>, tensor_inline>;
+    using WTile = tensor<threadgroup half, extents<int32_t, KT, 64>, tensor_inline>;
+    XTile tA(sX, extents<int32_t, KT, 16>());
+    WTile tB(sW, extents<int32_t, KT, 64>());
+    constexpr auto desc = matmul2d_descriptor(16, 64, KT, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<XTile, WTile, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+    if (nStages > 0u) load(0u);
+    for (uint s = 0u; s < nStages; ++s) {
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < NXV; ++i) *(threadgroup half4 *)(sX + rX * KT + qX + 4 * i) = xv[i];
+        threadgroup half4 *dw = (threadgroup half4 *)(sW + rW * KT + qW);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < NPK; ++i) {
+            dw[4 * i + 0] = fq4t_unpack4(pk[i].x, sc, bias); dw[4 * i + 1] = fq4t_unpack4(pk[i].y, sc, bias);
+            dw[4 * i + 2] = fq4t_unpack4(pk[i].z, sc, bias); dw[4 * i + 3] = fq4t_unpack4(pk[i].w, sc, bias);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s + 1u < nStages) load(s + 1u);
+        op.run(tA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    bool split = ntg.y > 1u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto idx = cT.get_multidimensional_index(i); // [0] = row of W, [1] = token
+        uint t = (uint)idx[1];
+        if (t >= p.B) continue;
+        uint m = mBase + (uint)idx[0];
+        float y = cT[i];
+        if (split) { Ypart[((ulong)tgid.y * 16u + t) * p.rowCount + m] = y; continue; }
+        ulong o = (ulong)t * p.outStride + p.outColOff + m;
+        if (p.postOp == 3u) {
+            y *= p.logitMult;
+            if (p.softcap > 0.0f) y = p.softcap * tanh(y / p.softcap);
+            Yf32[o] = y;
+        } else if (p.postOp == 2u) {
+            Yf32[o] += y;
+        } else if (p.postOp == 1u) {
+            Yf16[o] = half(y);
+        } else {
+            Yf32[o] = y;
+        }
+    }
+}
+
+#define B16SK_INST(KT) \
+  template [[host_name("k_muse_fq4_gemm_b16_tops_sk" #KT)]] kernel void fq4_gemm_b16_tops_sk<KT>( \
+    device const uchar*, device const half*, device float*, device half*, constant Fq4MatParamsT&, \
+    device const uchar*, device const uchar*, device float*, constant uint&, uint, uint2, uint2);
+B16SK_INST(32)
+B16SK_INST(64)
+
+// Sums the split-K partials of fq4_gemm_b16_tops_sk in split order and applies postOp.
+// Grid: threads (rowCount, B) in threadgroups of 256 x 1.
+kernel void k_muse_fq4_b16_splitk_reduce(device const float* Ypart [[buffer(0)]],
+                                         device float*       Yf32  [[buffer(1)]],
+                                         device half*        Yf16  [[buffer(2)]],
+                                         constant Fq4MatParamsT& p [[buffer(3)]],
+                                         constant uint&      nSplit [[buffer(4)]],
+                                         uint2 gid [[thread_position_in_grid]]) {
+    uint m = gid.x, t = gid.y;
+    if (m >= p.rowCount || t >= p.B) return;
+    float y = 0.0f;
+    for (uint s = 0u; s < nSplit; ++s) y += Ypart[((ulong)s * 16u + t) * p.rowCount + m];
+    ulong o = (ulong)t * p.outStride + p.outColOff + m;
+    if (p.postOp == 3u) {
+        y *= p.logitMult;
+        if (p.softcap > 0.0f) y = p.softcap * tanh(y / p.softcap);
+        Yf32[o] = y;
+    } else if (p.postOp == 2u) {
+        Yf32[o] += y;
+    } else if (p.postOp == 1u) {
+        Yf16[o] = half(y);
+    } else {
+        Yf32[o] = y;
+    }
+}
+
+// ============================================================================
+// GEMV-style B<=16 FQ4 GEMM on the tensor units ("coop"): no threadgroup memory, no barriers.
+//   Y^T[MR x 16] += W[MR x 32] * X^T[32 x 16] per matmul, one SIMD group per MR weight rows.
+// The k_muse_fq4_gemm_b16_tops* kernels stage dequantised weights in threadgroup memory behind
+// barriers and stream 100-160 GB/s at B=16 (the stage loop is the limit: without the matmul it
+// still runs at ~163 GB/s). Here both matmul operands are cooperative tensors filled straight
+// from device memory, so each SIMD group streams its own rows independently, like the B=1 GEMV.
+//
+// In the hardware layout of a 32x32 (or 16x32) left / 32x16 right cooperative tensor, each lane
+// owns 4-element k-runs at k = 4*kq + 16*j (kq = 0..3, lane dependent) for a fixed set of rows
+// (rowBase + 8*s), and the same k set in both operands. The contraction only pairs equal k, so
+// k can be permuted inside a KT tile as long as W and X use the same permutation: the lane's
+// run (r, j) of matmul r maps to source column kq*(KT/4) + 4*(2r + j). Each lane then reads one
+// contiguous KT/8-byte chunk per weight row and step (4 lanes cover a row's KT/2 bytes), and
+// matching 4-half runs of X. The engine checks this kernel against the stock B=16 kernel on
+// real weights at startup and disables it if they disagree (see coopSelfTest).
+//
+// grid.y == 1: applies postOp; grid.y > 1: split-K over grid.y, FP32 partials
+// Ypart[split][16][rowCount], summed by k_muse_fq4_b16_splitk_reduce.
+// Preconditions: rowCount % (MR*SGS) == 0, kChunk % KT == 0, (kLimit or K) % KT == 0, KT <= 256.
+// Grid: (rowCount / (MR*SGS), nSplit) x (32*SGS) threads.
+// ============================================================================
+template <int MR, int KT, int SGS>
+kernel void fq4_gemm_b16_coop(device const uchar*  shardPack  [[buffer(0)]],
+                              device const half*   X          [[buffer(1)]],
+                              device float*        Yf32       [[buffer(2)]],
+                              device half*         Yf16       [[buffer(3)]],
+                              constant Fq4MatParamsT& p       [[buffer(4)]],
+                              device const uchar*  shardScale [[buffer(5)]],
+                              device const uchar*  shardOff   [[buffer(6)]],
+                              device float*        Ypart      [[buffer(7)]],
+                              constant uint&       kChunk     [[buffer(8)]],
+                              uint sg    [[simdgroup_index_in_threadgroup]],
+                              uint2 tgid [[threadgroup_position_in_grid]],
+                              uint2 ntg  [[threadgroups_per_grid]]) {
+    constexpr int NS = MR / 8;             // weight rows per lane
+    constexpr int CB = KT / 8;             // bytes per lane per row per step
+    constexpr int R  = KT / 32;            // K=32 matmuls per step
+    static_assert(MR == 16 || MR == 32, "MR 16 or 32");
+    static_assert(CB == 8 || CB == 16 || CB == 32, "KT 64, 128 or 256");
+    uint mBase = (tgid.x * (uint)SGS + sg) * (uint)MR;
+    uint G = p.K >> 8u;
+    uint kEff = (p.kLimit > 0u) ? p.kLimit : p.K;
+    uint kBeg = tgid.y * kChunk;
+    uint kEnd = min(kEff, kBeg + kChunk);
+    uint nSteps = (kEnd > kBeg) ? (kEnd - kBeg) / (uint)KT : 0u;
+
+    constexpr auto desc = matmul2d_descriptor(MR, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto w  = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto xv = op.template get_right_input_cooperative_tensor<half, half, float>();
+    using LT = tensor<threadgroup half, extents<int32_t, 32, MR>, tensor_inline>;
+    using RT = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
+    auto cT = op.template get_destination_cooperative_tensor<LT, RT, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+    // Per-lane constants of the hardware layout.
+    uint kq      = ((uint)w.get_multidimensional_index((uint16_t)0)[0] & 15u) >> 2u;
+    uint rowBase = (uint)w.get_multidimensional_index((uint16_t)0)[1] & 7u;
+    device const uchar* wrow[NS];
+    device const half*  srow[NS];
+    device const half*  orow[NS];
+    #pragma clang loop unroll(full)
+    for (int s = 0; s < NS; ++s) {
+        uint mG = p.rowStart + mBase + rowBase + 8u * (uint)s;
+        wrow[s] = shardPack + p.packOff + (ulong)mG * (p.K >> 1u) + (kBeg >> 1u) + kq * (uint)CB;
+        srow[s] = (device const half*)(shardScale + p.scaleOff) + (ulong)mG * G;
+        orow[s] = (device const half*)(shardOff + p.offOff) + (ulong)mG * G;
+    }
+    uint xkq   = ((uint)xv.get_multidimensional_index((uint16_t)0)[0] & 15u) >> 2u;
+    uint nBase = (uint)xv.get_multidimensional_index((uint16_t)0)[1] & 7u;
+    device const half* xrow[2];
+    bool xok[2];
+    #pragma clang loop unroll(full)
+    for (int s2 = 0; s2 < 2; ++s2) {
+        uint n = nBase + 8u * (uint)s2;
+        xok[s2] = n < p.B;
+        xrow[s2] = X + (ulong)(xok[s2] ? n : 0u) * p.K + kBeg + xkq * (uint)(KT / 4);
+    }
+
+    using chunk_t = typename metal::conditional<CB == 8, uint2, uint4>::type;
+    constexpr int NC = (CB >= 16) ? CB / 16 : 1;
+    chunk_t pk[NS][NC];
+    auto load = [&](uint st) {
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < NS; ++s)
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < NC; ++c) pk[s][c] = ((device const chunk_t*)(wrow[s] + st * (uint)(KT / 2)))[c];
+    };
+    if (nSteps > 0u) load(0u);
+    for (uint st = 0u; st < nSteps; ++st) {
+        uint k0 = kBeg + st * (uint)KT;
+        uint g = (k0 + kq * (uint)(KT / 4)) >> 8u;
+        half sc[NS], bias[NS];
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < NS; ++s) { sc[s] = srow[s][g]; bias[s] = orow[s][g] * sc[s]; }
+        chunk_t cur[NS][NC];
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < NS; ++s)
+            #pragma clang loop unroll(full)
+            for (int c = 0; c < NC; ++c) cur[s][c] = pk[s][c];
+        if (st + 1u < nSteps) load(st + 1u);   // prefetch the next step's weights
+        #pragma clang loop unroll(full)
+        for (int r = 0; r < R; ++r) {
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < w.get_capacity() / 4; ++e) {
+                auto d = w.get_multidimensional_index((uint16_t)(e * 4));
+                uint s = ((uint)d[1]) >> 3u, j = ((uint)d[0]) >> 4u;
+                uint q = 2u * (uint)r + j;     // 4-nibble group within the lane's chunk
+                ushort u;
+                if constexpr (CB == 8) { uint2 v = cur[s][0]; u = (ushort)((q < 2u ? v.x : v.y) >> (16u * (q & 1u))); }
+                else {
+                    uint4 v = cur[s][q >> 3u]; uint jj = q & 7u;
+                    uint word = jj < 4u ? (jj < 2u ? v.x : v.y) : (jj < 6u ? v.z : v.w);
+                    u = (ushort)(word >> (16u * (jj & 1u)));
+                }
+                half4 h = fq4t_unpack4(u, sc[s], bias[s]);
+                w[e * 4 + 0] = h.x; w[e * 4 + 1] = h.y; w[e * 4 + 2] = h.z; w[e * 4 + 3] = h.w;
+            }
+            #pragma clang loop unroll(full)
+            for (uint16_t e = 0; e < xv.get_capacity() / 4; ++e) {
+                auto d = xv.get_multidimensional_index((uint16_t)(e * 4));
+                uint s2 = ((uint)d[1]) >> 3u, j = ((uint)d[0]) >> 4u;
+                half4 h = xok[s2] ? *(device const half4*)(xrow[s2] + st * (uint)KT + 4u * (2u * (uint)r + j)) : half4(0.0h);
+                xv[e * 4 + 0] = h.x; xv[e * 4 + 1] = h.y; xv[e * 4 + 2] = h.z; xv[e * 4 + 3] = h.w;
+            }
+            op.run(w, xv, cT);
+        }
+    }
+    bool split = ntg.y > 1u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto idx = cT.get_multidimensional_index(i);
+        uint t = (uint)idx[0];
+        if (t >= p.B) continue;
+        uint m = mBase + (uint)idx[1];
+        float y = cT[i];
+        if (split) { Ypart[((ulong)tgid.y * 16u + t) * p.rowCount + m] = y; continue; }
+        ulong o = (ulong)t * p.outStride + p.outColOff + m;
+        if (p.postOp == 3u) {
+            y *= p.logitMult;
+            if (p.softcap > 0.0f) y = p.softcap * tanh(y / p.softcap);
+            Yf32[o] = y;
+        } else if (p.postOp == 2u) {
+            Yf32[o] += y;
+        } else if (p.postOp == 1u) {
+            Yf16[o] = half(y);
+        } else {
+            Yf32[o] = y;
+        }
+    }
+}
+
+#define B16COOP_INST(MR, KT, SGS) \
+  template [[host_name("k_muse_fq4_gemm_b16_coop_" #MR "_" #KT "_" #SGS)]] kernel void fq4_gemm_b16_coop<MR, KT, SGS>( \
+    device const uchar*, device const half*, device float*, device half*, constant Fq4MatParamsT&, \
+    device const uchar*, device const uchar*, device float*, constant uint&, uint, uint2, uint2);
+B16COOP_INST(32, 256, 4)
+B16COOP_INST(16, 256, 4)
+B16COOP_INST(32, 128, 4)
+B16COOP_INST(32, 64, 4)
+B16COOP_INST(16, 256, 2)
+B16COOP_INST(32, 256, 1)
+B16COOP_INST(32, 256, 2)
