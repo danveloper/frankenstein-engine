@@ -7,12 +7,13 @@ MODEL="muse"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--model muse|qwen4|all] [--models-dir PATH]
+Usage: $(basename "$0") [--model muse|qwen4|nemotron|all] [--models-dir PATH]
 
 Downloads quantized model weights from Hugging Face:
-  muse   Muse Glimmer 1.5 30B INT4 + DFlash-2 assistant (~18.5 GB) [default]
-  qwen4  Qwen4-35B-A3B MXFP4xFP8 + MTP + SSD PLE table (~61 GB)
-  all    Both models (~80 GB)
+  muse      Muse Glimmer 1.5 30B INT4 + DFlash-2 assistant (~18.5 GB) [default]
+  nemotron  Nemotron-Labs Cascade-3-30B-A3B oQ4e (~18.9 GB)
+  qwen4     Qwen4-35B-A3B MXFP4xFP8 + MTP + SSD PLE table (~61 GB)
+  all       All three models (~98 GB)
 EOF
 }
 
@@ -81,12 +82,21 @@ download_qwen4() {
                 "$MODELS_DIR/Qwen4-35B-A3B-MXFP4xFP8"
 }
 
+download_nemotron() {
+    check_space 22
+    hf_download "dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-oQ4e" \
+                "$MODELS_DIR/Nemotron-Labs-Cascade-3-30B-A3B-oQ4e"
+    hf_download "chankhavu/Nemotron-Cascade2-30B-A3B-Eagle3-Long-Context" \
+                "$MODELS_DIR/eagle3"
+}
+
 case "$MODEL" in
-    muse)  download_muse ;;
-    qwen4) download_qwen4 ;;
-    all)   download_muse; download_qwen4 ;;
-    none)  echo "Skipping model download." ;;
-    *)     echo "Invalid --model '$MODEL' (expected muse, qwen4, all, or none)" >&2; exit 1 ;;
+    muse)     download_muse ;;
+    qwen4)    download_qwen4 ;;
+    nemotron) download_nemotron ;;
+    all)      download_muse; download_nemotron; download_qwen4 ;;
+    none)     echo "Skipping model download." ;;
+    *)        echo "Invalid --model '$MODEL' (expected muse, qwen4, nemotron, all, or none)" >&2; exit 1 ;;
 esac
 
 printf "\033[1;32m✓ Model download complete (%s)\033[0m\n" "$MODELS_DIR"

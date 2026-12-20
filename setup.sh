@@ -18,7 +18,7 @@ Usage: ./setup.sh [options]
 One-command setup for Frankenstein Engine on Apple Silicon.
 
 Options:
-  --model muse|qwen4|all|none   Which model weights to download (interactive if omitted)
+  --model muse|nemotron|qwen4|all|none  Which model weights to download (interactive if omitted)
   --models-dir PATH             Directory for downloaded weights (default: ./models)
   --skip-build                  Skip compiling engines and HUD
   -h, --help                    Show this help message
@@ -90,17 +90,19 @@ cyan "\n[Step 3/3] Model weights..."
 if [[ -z "$MODEL_ARG" ]]; then
     if [[ -t 0 ]]; then
         echo "Which model weights would you like to download to '$MODELS_DIR'?"
-        echo "  1) Muse Glimmer 1.5 30B INT4 + Vision + DFlash-2  (~18.5 GB) [Recommended]"
-        echo "  2) Qwen4-35B-A3B MXFP4xFP8 + MTP + SSD PLE        (~61 GB)"
-        echo "  3) Both Muse Glimmer 1.5 + Qwen4-35B-A3B          (~80 GB)"
-        echo "  4) Skip for now (supply --models-dir later)"
-        printf "Select [1-4] (default 1): "
+        echo "  1) Nemotron-Labs Cascade-3-30B-A3B oQ4e           (~18.9 GB) [Recommended]"
+        echo "  2) Muse Glimmer 1.5 30B INT4 + Vision + DFlash-2  (~18.5 GB)"
+        echo "  3) Qwen4-35B-A3B MXFP4xFP8 + MTP + SSD PLE        (~61 GB)"
+        echo "  4) All three models                               (~98 GB)"
+        echo "  5) Skip for now (supply --models-dir later)"
+        printf "Select [1-5] (default 1): "
         read -r choice
         case "${choice:-1}" in
-            1) MODEL_ARG="muse" ;;
-            2) MODEL_ARG="qwen4" ;;
-            3) MODEL_ARG="all" ;;
-            4) MODEL_ARG="none" ;;
+            1) MODEL_ARG="nemotron" ;;
+            2) MODEL_ARG="muse" ;;
+            3) MODEL_ARG="qwen4" ;;
+            4) MODEL_ARG="all" ;;
+            5) MODEL_ARG="none" ;;
             *) red "Invalid choice"; exit 1 ;;
         esac
     else

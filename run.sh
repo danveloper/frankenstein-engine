@@ -19,7 +19,7 @@ Launches FrankensteinHUD (always-on-top telemetry HUD + OpenAI API server)
 or runs a native engine binary directly in --headless CLI mode.
 
 Options:
-  --model muse|qwen4     Initial model to load (default: auto-detect installed)
+  --model muse|nemotron|qwen4  Initial model to load (default: auto-detect installed)
   --ctx 128k|256k|1m     Max context length preset (default: 256k)
   --port PORT            OpenAI HTTP server port (default: 8420)
   --models-dir PATH      Directory containing model folders (default: ./models)
@@ -77,8 +77,15 @@ if [[ "$HEADLESS" -eq 1 ]]; then
                 --fast-q4 --frankenstein \
                 "${EXTRA_ARGS[@]}"
             ;;
+        nemotron*|cascade*)
+            exec "$BUILD_DIR/nemotron_engine" \
+                --weights "${NEMOTRON_WEIGHTS:-$MODELS_DIR/Nemotron-Labs-Cascade-3-30B-A3B-oQ4e}" \
+                --metallib "$BUILD_DIR/nemotron_kernels.metallib" \
+                --frankenstein \
+                "${EXTRA_ARGS[@]}"
+            ;;
         *)
-            echo "Invalid --model '$chosen' for --headless (use muse or qwen4)" >&2
+            echo "Invalid --model '$chosen' for --headless (use muse, nemotron, or qwen4)" >&2
             exit 1
             ;;
     esac

@@ -21,7 +21,7 @@ check_metal() {
 }
 
 build_muse() {
-    cyan "[1/3] Compiling Muse Glimmer 1.5 Metal shaders + C++20/ObjC++ engine..."
+    cyan "[1/4] Compiling Muse Glimmer 1.5 Metal shaders + C++20/ObjC++ engine..."
     check_metal
     xcrun -sdk macosx metal -O3 -c "$ROOT/engines/muse/muse_kernels.metal" -o "$BUILD_DIR/muse_kernels.air"
     # Metal 4 tensor-op GEMMs (used on M5+ when the hardware profile enables them).
@@ -46,7 +46,7 @@ build_muse() {
 }
 
 build_qwen4() {
-    cyan "[2/3] Compiling Qwen4-35B-A3B Metal shaders + C++20/ObjC++ engine..."
+    cyan "[2/4] Compiling Qwen4-35B-A3B Metal shaders + C++20/ObjC++ engine..."
     check_metal
     xcrun -sdk macosx metal -O3 -c "$ROOT/engines/qwen4/qwen4_kernels.metal" -o "$BUILD_DIR/qwen4_kernels.air"
     xcrun -sdk macosx metallib "$BUILD_DIR/qwen4_kernels.air" -o "$BUILD_DIR/qwen4_kernels.metallib"
@@ -60,8 +60,23 @@ build_qwen4() {
     green "  ✓ Built $BUILD_DIR/qwen4_engine + qwen4_kernels.metallib"
 }
 
+build_nemotron() {
+    cyan "[3/4] Compiling Nemotron-Labs Cascade-3-30B-A3B Metal shaders + C++20/ObjC++ engine..."
+    check_metal
+    xcrun -sdk macosx metal -O3 -std=metal3.1 -c "$ROOT/engines/nemotron/nemotron_kernels.metal" -o "$BUILD_DIR/nemotron_kernels.air"
+    xcrun -sdk macosx metallib "$BUILD_DIR/nemotron_kernels.air" -o "$BUILD_DIR/nemotron_kernels.metallib"
+    rm -f "$BUILD_DIR/nemotron_kernels.air"
+
+    clang++ -std=c++20 -O3 -DACCELERATE_NEW_LAPACK -fobjc-arc \
+        "$ROOT/engines/nemotron/nemotron_engine.mm" \
+        -o "$BUILD_DIR/nemotron_engine" \
+        -framework Foundation -framework Metal -framework IOSurface -framework Accelerate -framework IOKit
+
+    green "  ✓ Built $BUILD_DIR/nemotron_engine + nemotron_kernels.metallib"
+}
+
 build_hud() {
-    cyan "[3/3] Compiling FrankensteinHUD.app (SwiftUI HUD + OpenAI HTTP server)..."
+    cyan "[4/4] Compiling FrankensteinHUD.app (SwiftUI HUD + OpenAI HTTP server)..."
     local app="$BUILD_DIR/FrankensteinHUD.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -80,13 +95,15 @@ case "$TARGET" in
     all)
         build_muse
         build_qwen4
+        build_nemotron
         build_hud
         ;;
-    muse)  build_muse ;;
-    qwen4) build_qwen4 ;;
-    hud)   build_hud ;;
+    muse)     build_muse ;;
+    qwen4)    build_qwen4 ;;
+    nemotron) build_nemotron ;;
+    hud)      build_hud ;;
     *)
-        red "Usage: $0 [all|muse|qwen4|hud]"
+        red "Usage: $0 [all|muse|qwen4|nemotron|hud]"
         exit 1
         ;;
 esac

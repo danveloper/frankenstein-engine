@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "../common/hw_profile.h"
+#include "../common/prompt_reflex.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1541,6 +1542,10 @@ struct MuseSlot {
     float temp = 0.0f;
     int topK = 64;
     int specK = 15; // DFlash-2 draft count (0 = disabled)
+    frank::PromptSuffixDrafter reflexDrafter;
+    frank::AdaptiveKController adaptiveK;
+    frank::AdaptiveKController::Route lastRoute = frank::AdaptiveKController::Route::Model;
+    uint32_t lastSpecK = 0;
     uint32_t nextTok = 0;
     bool hasNextTok = false;
     double reqStartMs = 0, prefillStartMs = 0, decodeStartMs = 0;
@@ -1747,6 +1752,8 @@ struct MuseEngine {
     // 5 DFlash-2 layers: FP16 ring [maxSlots, 2048, 8, 128]
     id<MTLBuffer> kDfSwa[DF_NL] = {nil};
     id<MTLBuffer> vDfSwa[DF_NL] = {nil};
+    frank::AdaptiveKController reflexCalib;
+    uint32_t lastCopySpecK = 0;
 
     // Dual-Checkpoint Per-Slot Pre-Decode SWA Cache (118 MiB/slot, 0.30ms GPU blit!):
     // Preserves exact prefill-end SWA + DFlash-2 ring before decode overwrites it with reasoning/tool tokens!
@@ -4430,6 +4437,60 @@ struct MuseEngine {
         }
     }
 
+    // Exact greedy / Leviathan rejection verification for variable-K (1..15) zero-cost prompt-suffix copy drafts!
+    void verifyCopyDraftBlock(const float *allLogits, const uint32_t *allArgmax,
+                              const uint32_t *draft, uint32_t K,
+                              float temp, int topK,
+                              uint32_t &outAccepted, uint32_t &outBonusTok, bool &outHitStop) {
+        outAccepted = 0; outBonusTok = 0; outHitStop = false;
+        if (temp <= 1e-4f) {
+            for (uint32_t i = 0; i < K; ++i) {
+                if (allArgmax[i] == draft[i]) {
+                    outAccepted++;
+                    if (isStopToken(draft[i])) { outHitStop = true; break; }
+                } else {
+                    outBonusTok = allArgmax[i];
+                    return;
+                }
+            }
+            if (!outHitStop && outAccepted == K) {
+                outBonusTok = allArgmax[K];
+            }
+            return;
+        }
+        std::uniform_real_distribution<float> uDist(0.0f, 1.0f);
+        std::vector<std::pair<uint32_t, float>> pDist;
+        for (uint32_t i = 0; i < K; ++i) {
+            buildTargetDist(allLogits + (size_t)i * MUSE_V, temp, topK, 0.95f, pDist);
+            float p_d = 0.0f;
+            for (const auto &kv : pDist) {
+                if (kv.first == draft[i]) { p_d = kv.second; break; }
+            }
+            if (uDist(rng) <= p_d) {
+                outAccepted++;
+                if (isStopToken(draft[i])) { outHitStop = true; break; }
+            } else {
+                float resSum = 0.0f;
+                for (const auto &kv : pDist) if (kv.first != draft[i]) resSum += kv.second;
+                if (resSum > 1e-9f) {
+                    float r = uDist(rng) * resSum, acc = 0.0f;
+                    outBonusTok = pDist[0].first;
+                    for (const auto &kv : pDist) {
+                        if (kv.first == draft[i]) continue;
+                        acc += kv.second;
+                        if (r <= acc) { outBonusTok = kv.first; break; }
+                    }
+                } else {
+                    outBonusTok = pDist[0].first;
+                }
+                return;
+            }
+        }
+        if (!outHitStop && outAccepted == K) {
+            outBonusTok = sampleLogits(allLogits + (size_t)K * MUSE_V, temp, topK, allArgmax[K], 0.95f);
+        }
+    }
+
     static bool isStopToken(uint32_t tid) {
         return tid == MUSE_EOS_ID || tid == MUSE_EOT_ID;
     }
@@ -4542,10 +4603,15 @@ struct MuseEngine {
            << "\"slots\":[";
         for (size_t i = 0; i < slots.size(); ++i) {
             const auto &s = slots[i];
-            const char *st = s.active ? (s.prefilling ? "PREFILL" : "DECODE") : (s.pos > 0 ? "WARM" : "EMPTY");
+            std::string stStr;
+            if (!s.active) stStr = (s.pos > 0 ? "WARM" : "EMPTY");
+            else if (s.prefilling) stStr = "PREFILL";
+            else if (s.lastRoute == frank::AdaptiveKController::Route::Copy && s.lastSpecK > 0) stStr = "COPY-K" + std::to_string(s.lastSpecK);
+            else if (s.lastRoute == frank::AdaptiveKController::Route::Mono) stStr = "MONO";
+            else stStr = "DECODE";
             if (i > 0) os << ",";
             os << "{\"id\":" << s.slotId
-               << ",\"state\":\"" << st << "\""
+               << ",\"state\":\"" << stStr << "\""
                << ",\"client\":\"" << s.clientTag << "\""
                << ",\"pos\":" << s.pos
                << ",\"cached\":" << s.cachedPromptToks
@@ -5386,6 +5452,20 @@ struct MuseEngine {
                     s.decodeStartMs = 0.0;
                     s.prefillTps = 0.0;
                     s.decodeTps = 0.0;
+                    s.reflexDrafter.clear();
+                    s.adaptiveK.costMs      = reflexCalib.costMs;
+                    s.adaptiveK.copyCostMs  = reflexCalib.copyCostMs;
+                    s.adaptiveK.pricedRound = reflexCalib.pricedRound;
+                    s.adaptiveK.rounds      = reflexCalib.rounds;
+                    s.adaptiveK.accHits     = reflexCalib.accHits;
+                    s.adaptiveK.accTrials   = reflexCalib.accTrials;
+                    s.adaptiveK.copySteps = 0; s.adaptiveK.copyDrafted = 0; s.adaptiveK.copyAccepted = 0;
+                    s.adaptiveK.monoSteps = 0; s.adaptiveK.modelSteps  = 0;
+                    s.adaptiveK.beginRequest(0.75f, 0.78f);
+                    s.lastRoute = (hasDFlash && s.specK > 0)
+                        ? frank::AdaptiveKController::Route::Model
+                        : frank::AdaptiveKController::Route::Mono;
+                    s.lastSpecK = 0;
                     totalReqCount.fetch_add(1);
                     totalPromptToks.fetch_add(s.promptToks.size());
                     totalCachedToks.fetch_add(lcp);
@@ -5519,98 +5599,210 @@ struct MuseEngine {
                 continue;
             }
 
-            // 4a. Single-Slot Decode with DFlash-2 16-Token Parallel Block Speculation!
-            if (decSlots.size() == 1u && hasDFlash && slots[decSlots[0]].specK > 0) {
+            // 4a. Single-Slot Decode with Neural Reflex Copy-Drafter + Measured-Cost AdaptiveK + DFlash-2!
+            if (decSlots.size() == 1u) {
                 auto &s = slots[decSlots[0]];
                 if (s.pos + DF_BLOCK_SIZE >= maxCtx) { finishSlot(s, "length"); continue; }
 
-                double tStep0 = nowMs();
-                uint32_t draft[DF_BLOCK_SIZE - 1u];
-                uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
-                float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
-                float    draftPickP[DF_BLOCK_SIZE - 1u];
-                dflash2ProposeBlock((uint32_t)s.slotId, s.pos, s.nextTok, s.temp, draft, draftCands, draftProbs, draftPickP);
+                uint32_t maxRemDrafts = (s.maxTokens > s.genCount + 1u) ? (s.maxTokens - s.genCount - 1u) : 0u;
+                uint32_t maxCopyK = std::min<uint32_t>(DF_BLOCK_SIZE - 1u, maxRemDrafts);
+                uint32_t copyDraft[DF_BLOCK_SIZE] = {0};
+                uint32_t copyGram = 0u;
+                uint32_t copyLen = (maxCopyK >= 2u)
+                    ? s.reflexDrafter.propose(s.historyToks, s.nextTok, maxCopyK, copyDraft, &copyGram,
+                                              s.adaptiveK.copyAlpha() >= 0.45f)
+                    : 0u;
 
-                // Target B=16 parallel verify pass (reads 14.36 GB weights ONCE for all 16 tokens!)
-                uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
-                verToks[0] = s.nextTok;
-                verPos[0]  = s.pos;
-                verSlot[0] = (uint32_t)s.slotId;
-                for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
-                    verToks[i + 1u] = draft[i];
-                    verPos[i + 1u]  = s.pos + 1u + i;
-                    verSlot[i + 1u] = (uint32_t)s.slotId;
-                }
-                forwardTargetBatch(verToks, verPos, verSlot, DF_BLOCK_SIZE, true, true, false);
+                bool canDFlash = (hasDFlash && s.specK > 0 && maxRemDrafts >= 1u);
+                frank::AdaptiveKController::Input akIn;
+                akIn.maxModelK     = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
+                akIn.baseModelK    = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
+                akIn.fixedModelK   = true; // DFlash-2 always proposes a fixed 15-token parallel block (B=16)
+                akIn.maxCopyK      = maxCopyK;
+                akIn.copyLen       = copyLen;
+                akIn.copyMatchGram = copyGram;
+                akIn.maxDrafts     = std::max(maxRemDrafts, canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u);
+                auto akChoice = s.adaptiveK.decide(akIn);
+                s.lastRoute = akChoice.route;
 
-                // Exact unbiased speculative verification (greedy OR exact rejection sampling at temp + top_p=0.95!)
-                const float    *allLogits = (const float *)bLogits.contents;
-                const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                uint32_t accepted = 0, bonusTok = 0;
-                bool hitStop = false;
-                verifyDFlashBlock(allLogits, allArgmax, draft, draftCands, draftProbs, draftPickP,
-                                  s.temp, s.topK, accepted, bonusTok, hitStop);
+                if (akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 2u && copyLen >= akChoice.k) {
+                    // ZERO-COST PROMPT-SUFFIX COPY SPECULATION (skips 5L DFlash-2 + LM_HEAD + AMX walk completely!)
+                    uint32_t K = akChoice.k;
+                    uint32_t Bver = K + 1u;
+                    s.lastSpecK = K;
+                    lastCopySpecK = K;
+                    double tStep0 = nowMs();
 
-                // Commit accepted+1 tokens (anchor + accepted drafts) into history & inject into DFlash-2 KV!
-                uint32_t nCommitted = 1u + accepted;
-                for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
-                dflash2InjectContext(verPos, verSlot, nCommitted);
-                s.pos += nCommitted;
-                s.dflashPos = s.pos;
-
-                dfDraftedTot.fetch_add(DF_BLOCK_SIZE - 1u);
-                dfAcceptedTot.fetch_add(accepted);
-
-                // Stream emitted tokens (accepted drafts as 'M', target bonus as 'T')
-                uint32_t emittedNow = 0;
-                bool finished = false;
-                const char *finReason = "stop";
-                for (uint32_t i = 0; i < accepted; ++i) {
-                    uint32_t t = draft[i];
-                    if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
-                    printf("TOK %s %u M\n", s.reqId.c_str(), t);
-                    s.genCount++; emittedNow++;
-                    if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
-                }
-                if (!finished) {
-                    if (isStopToken(bonusTok)) {
-                        finished = true; finReason = "stop";
-                    } else {
-                        printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
-                        s.genCount++; emittedNow++;
-                        s.nextTok = bonusTok;
-                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                    uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
+                    verToks[0] = s.nextTok;
+                    verPos[0]  = s.pos;
+                    verSlot[0] = (uint32_t)s.slotId;
+                    for (uint32_t i = 0; i < K; ++i) {
+                        verToks[i + 1u] = copyDraft[i];
+                        verPos[i + 1u]  = s.pos + 1u + i;
+                        verSlot[i + 1u] = (uint32_t)s.slotId;
                     }
-                }
-                fflush(stdout);
-                totalTokGen.fetch_add(emittedNow);
+                    forwardTargetBatch(verToks, verPos, verSlot, Bver, hasDFlash, true, false);
 
-                double dtStep = std::max((nowMs() - tStep0) / 1000.0, 1e-4);
-                s.decodeTps = (double)std::max(emittedNow, 1u) / dtStep;
-                lastDecodeTps = s.decodeTps;
+                    const float    *allLogits = (const float *)bLogits.contents;
+                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+                    uint32_t accepted = 0, bonusTok = 0;
+                    bool hitStop = false;
+                    verifyCopyDraftBlock(allLogits, allArgmax, copyDraft, K, s.temp, s.topK, accepted, bonusTok, hitStop);
 
-                if (finished) {
-                    finishSlot(s, finReason);
-                    bool anyStillActive = false;
-                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
-                    emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
-                    lastTelemEmit = nowMs();
-                } else if (nowMs() - lastTelemEmit >= 120.0) {
-                    emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
-                    lastTelemEmit = nowMs();
+                    uint32_t nCommitted = 1u + accepted;
+                    for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
+                    if (hasDFlash) dflash2InjectContext(verPos, verSlot, nCommitted);
+                    s.pos += nCommitted;
+                    s.dflashPos = s.pos;
+
+                    dfDraftedTot.fetch_add(K);
+                    dfAcceptedTot.fetch_add(accepted);
+
+                    uint32_t emittedNow = 0;
+                    bool finished = false;
+                    const char *finReason = "stop";
+                    for (uint32_t i = 0; i < accepted; ++i) {
+                        uint32_t t = copyDraft[i];
+                        if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
+                        printf("TOK %s %u M\n", s.reqId.c_str(), t);
+                        s.genCount++; emittedNow++;
+                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
+                    }
+                    if (!finished) {
+                        if (isStopToken(bonusTok)) {
+                            finished = true; finReason = "stop";
+                        } else {
+                            printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
+                            s.genCount++; emittedNow++;
+                            s.nextTok = bonusTok;
+                            if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                        }
+                    }
+                    fflush(stdout);
+                    totalTokGen.fetch_add(emittedNow);
+
+                    double roundMs = std::max(nowMs() - tStep0, 0.1);
+                    s.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, K, accepted, (float)roundMs });
+                    reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
+                    reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
+                    reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
+
+                    s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
+                    lastDecodeTps = s.decodeTps;
+
+                    if (finished) {
+                        finishSlot(s, finReason);
+                        bool anyStillActive = false;
+                        for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                        emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
+                        lastTelemEmit = nowMs();
+                    } else if (nowMs() - lastTelemEmit >= 120.0) {
+                        emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
+                        lastTelemEmit = nowMs();
+                    }
+                    continue;
                 }
-            } else {
-                // 4b. Multi-Slot Batched Dense Decode (OR Raw B=1 without DFlash):
+
+                if (akChoice.route == frank::AdaptiveKController::Route::Model && canDFlash) {
+                    s.lastSpecK = DF_BLOCK_SIZE - 1u;
+                    double tStep0 = nowMs();
+                    uint32_t draft[DF_BLOCK_SIZE - 1u];
+                    uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                    float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                    float    draftPickP[DF_BLOCK_SIZE - 1u];
+                    dflash2ProposeBlock((uint32_t)s.slotId, s.pos, s.nextTok, s.temp, draft, draftCands, draftProbs, draftPickP);
+
+                    // Target B=16 parallel verify pass (reads 14.36 GB weights ONCE for all 16 tokens!)
+                    uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
+                    verToks[0] = s.nextTok;
+                    verPos[0]  = s.pos;
+                    verSlot[0] = (uint32_t)s.slotId;
+                    for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
+                        verToks[i + 1u] = draft[i];
+                        verPos[i + 1u]  = s.pos + 1u + i;
+                        verSlot[i + 1u] = (uint32_t)s.slotId;
+                    }
+                    forwardTargetBatch(verToks, verPos, verSlot, DF_BLOCK_SIZE, true, true, false);
+
+                    // Exact unbiased speculative verification (greedy OR exact rejection sampling at temp + top_p=0.95!)
+                    const float    *allLogits = (const float *)bLogits.contents;
+                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+                    uint32_t accepted = 0, bonusTok = 0;
+                    bool hitStop = false;
+                    verifyDFlashBlock(allLogits, allArgmax, draft, draftCands, draftProbs, draftPickP,
+                                      s.temp, s.topK, accepted, bonusTok, hitStop);
+
+                    // Commit accepted+1 tokens (anchor + accepted drafts) into history & inject into DFlash-2 KV!
+                    uint32_t nCommitted = 1u + accepted;
+                    for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
+                    dflash2InjectContext(verPos, verSlot, nCommitted);
+                    s.pos += nCommitted;
+                    s.dflashPos = s.pos;
+
+                    dfDraftedTot.fetch_add(DF_BLOCK_SIZE - 1u);
+                    dfAcceptedTot.fetch_add(accepted);
+
+                    // Stream emitted tokens (accepted drafts as 'M', target bonus as 'T')
+                    uint32_t emittedNow = 0;
+                    bool finished = false;
+                    const char *finReason = "stop";
+                    for (uint32_t i = 0; i < accepted; ++i) {
+                        uint32_t t = draft[i];
+                        if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
+                        printf("TOK %s %u M\n", s.reqId.c_str(), t);
+                        s.genCount++; emittedNow++;
+                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
+                    }
+                    if (!finished) {
+                        if (isStopToken(bonusTok)) {
+                            finished = true; finReason = "stop";
+                        } else {
+                            printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
+                            s.genCount++; emittedNow++;
+                            s.nextTok = bonusTok;
+                            if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                        }
+                    }
+                    fflush(stdout);
+                    totalTokGen.fetch_add(emittedNow);
+
+                    double roundMs = std::max(nowMs() - tStep0, 0.1);
+                    s.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, DF_BLOCK_SIZE - 1u, accepted, (float)roundMs });
+                    reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
+                    reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
+                    reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
+
+                    s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
+                    lastDecodeTps = s.decodeTps;
+
+                    if (finished) {
+                        finishSlot(s, finReason);
+                        bool anyStillActive = false;
+                        for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                        emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
+                        lastTelemEmit = nowMs();
+                    } else if (nowMs() - lastTelemEmit >= 120.0) {
+                        emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
+                        lastTelemEmit = nowMs();
+                    }
+                    continue;
+                }
+                // Route::Mono falls through cleanly to 4b single-step decode (recording costMs[0]!)
+                s.lastSpecK = 0u;
+            }
+            {
+                // 4b. Multi-Slot Batched Dense Decode (OR Mono B=1 when parked by AdaptiveK / without DFlash):
                 //     100% of the 14.36 GB dense weights shared across ALL active sessions in ONE pass!
                 //     Run a smooth 6-token burst when interleaved with long prefill so decoding sessions don't starve!
-                int burstMax = (pfSlot >= 0) ? 6 : 1;
+                int burstMax = (decSlots.size() == 1u) ? 1 : ((pfSlot >= 0) ? 6 : 1);
                 for (int bi = 0; bi < burstMax; ++bi) {
                     decSlots.clear();
                     for (int i = 0; i < (int)slots.size(); ++i) {
                         if (slots[i].active && !slots[i].prefilling && slots[i].hasNextTok) decSlots.push_back(i);
                     }
                     if (decSlots.empty()) break;
-                    if (bi > 0 && decSlots.size() == 1u && hasDFlash && slots[decSlots[0]].specK > 0) break;
+                    if (bi > 0 && decSlots.size() == 1u) break;
 
                     double tStep0 = nowMs();
                     uint32_t B = (uint32_t)decSlots.size();
@@ -5626,7 +5818,14 @@ struct MuseEngine {
 
                     const float    *allLogits = (const float *)bLogits.contents;
                     const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                    double dtStep = std::max((nowMs() - tStep0) / 1000.0, 1e-4);
+                    double roundMs = std::max(nowMs() - tStep0, 0.1);
+                    double dtStep = roundMs / 1000.0;
+                    if (B == 1u) {
+                        auto &s = slots[decSlots[0]];
+                        s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)roundMs });
+                        reflexCalib.costMs[0]      = s.adaptiveK.costMs[0];
+                        reflexCalib.pricedRound[0] = s.adaptiveK.pricedRound[0];
+                    }
                     uint32_t emittedTot = 0;
 
                     for (uint32_t i = 0; i < B; ++i) {

@@ -81,12 +81,12 @@ final class FastQwen4Decoder: @unchecked Sendable {
     }
 }
 
-/// Lock-free, O(1)-per-token native Swift ByteLevel BPE decoder for Muse Glimmer 1.5 (`tokenizer.json`).
+/// Lock-free, O(1)-per-token native Swift ByteLevel BPE decoder for Muse Glimmer 1.5 & Nemotron Cascade-3 (`tokenizer.json`).
 final class FastMuseDecoder: @unchecked Sendable {
     private let vocab: [[UInt8]]
 
-    init(modelDir: String) {
-        var table = Array<[UInt8]>(repeating: [], count: 202048)
+    init(modelDir: String, vocabSize: Int = 202048) {
+        var table = Array<[UInt8]>(repeating: [], count: vocabSize)
 
         // Standard GPT-2 / HF ByteLevel unicode-scalar -> raw byte inverse map
         var charToByte: [UInt32: UInt8] = [:]
