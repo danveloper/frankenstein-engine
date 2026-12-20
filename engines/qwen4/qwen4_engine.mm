@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1100,6 +1101,23 @@ struct MappedShard {
     id<MTLBuffer> mtlBuf = nil;
 };
 
+// Return 0 for a complete positioned read, including interrupted or partial reads.
+static int preadFull(int fd, void *buf, size_t bytes, off_t off) {
+    auto *dst = static_cast<char *>(buf);
+    while (bytes > 0) {
+        ssize_t n = pread(fd, dst, bytes, off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        if (n == 0) return EIO;
+        bytes -= (size_t)n;
+        off += n;
+        dst += n;
+    }
+    return 0;
+}
+
 static bool parseSafetensorsHeader(const std::string &path,
                                    uint8_t shardIdx,
                                    MappedShard &outShard,
@@ -1112,16 +1130,27 @@ static bool parseSafetensorsHeader(const std::string &path,
         return false;
     }
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || st.st_size < 8) {
+        close(fd);
+        return false;
+    }
     outShard.fd = fd;
     outShard.fileSize = (size_t)st.st_size;
 
     uint64_t hdrLen = 0;
-    if (pread(fd, &hdrLen, 8, 0) != 8) return false;
+    if (preadFull(fd, &hdrLen, 8, 0) || hdrLen > outShard.fileSize - 8u) {
+        close(fd);
+        outShard.fd = -1;
+        return false;
+    }
     outShard.dataBase = 8 + hdrLen;
 
     std::vector<char> hdrJson(hdrLen);
-    if (pread(fd, hdrJson.data(), hdrLen, 8) != (ssize_t)hdrLen) return false;
+    if (preadFull(fd, hdrJson.data(), hdrLen, 8)) {
+        close(fd);
+        outShard.fd = -1;
+        return false;
+    }
 
     NSData *jdata = [NSData dataWithBytesNoCopy:hdrJson.data() length:hdrLen freeWhenDone:NO];
     NSError *err = nil;
@@ -1183,6 +1212,18 @@ static inline float bf16_cpu(uint16_t b) {
     float f;
     memcpy(&f, &u, 4);
     return f;
+}
+
+static void readPleRow(int fd, uint64_t off, float *out) {
+    uint16_t raw[128];
+    int err = preadFull(fd, raw, sizeof(raw), (off_t)off);
+    if (err) {
+        fprintf(stderr, "[Qwen4 PLE] Read failed at byte %llu: %s\n",
+                (unsigned long long)off, strerror(err));
+        // A missing row cannot be repaired by the in-flight GPU forward pass.
+        std::exit(EXIT_FAILURE);
+    }
+    for (int i = 0; i < 128; ++i) out[i] = bf16_cpu(raw[i]);
 }
 
 static inline int64_t floor_mod(int64_t a, int64_t m) {
@@ -1273,6 +1314,7 @@ public:
     std::atomic<uint64_t> totalFpgaGates{0};
     double lastFpgaTBitOps = 0.0, lastFpgaMs = 0.0;
     std::atomic<uint64_t> totalSsdPreads{0}, totalSsdBytesRead{0};
+    bool reusePleChunkRows = true;
     double lastRtRaysSec = 0.0, lastRtBvhMb = 0.0;
     uint32_t lastRtHits = 0;
     double kvAllocGiB = 0.0;
@@ -1631,15 +1673,24 @@ public:
         if (enableNgram && access(ngPath.c_str(), R_OK) == 0) {
             MappedShard sh1;
             std::unordered_map<std::string, TensorRef> ngMap;
-            if (parseSafetensorsHeader(ngPath, 2, sh1, ngMap, dev, false)) {
-                ngramFd = sh1.fd;
-                for (int s = 0; s < 128; s++) {
-                    std::string k = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                    ngramShardOff[s] = ngMap.at(k).byteOff;
-                }
-                useNgramSSD = true;
-                std::cout << "Attached 40.96 GB PLE N-gram table directly on SSD (0 B GPU RAM!)\n" << std::flush;
+            if (!parseSafetensorsHeader(ngPath, 2, sh1, ngMap, dev, false)) {
+                std::cerr << "Failed to read PLE N-gram table header: " << ngPath << "\n";
+                return false;
             }
+            ngramFd = sh1.fd;
+            for (int s = 0; s < 128; s++) {
+                std::string k = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                auto it = ngMap.find(k);
+                if (it == ngMap.end() || it->second.byteOff > sh1.fileSize ||
+                    it->second.byteSize != NGRAM_SHARD_ROWS * 256ULL ||
+                    it->second.byteSize > sh1.fileSize - it->second.byteOff) {
+                    std::cerr << "Invalid or truncated PLE N-gram table shard: " << k << "\n";
+                    return false;
+                }
+                ngramShardOff[s] = it->second.byteOff;
+            }
+            useNgramSSD = true;
+            std::cout << "Attached 40.96 GB PLE N-gram table directly on SSD (0 B GPU RAM!)\n" << std::flush;
         } else {
             std::cout << "NOTE: Running WITHOUT 40.96 GB N-gram table (model-00001 not present or --no-ngram)\n" << std::flush;
         }
@@ -2412,10 +2463,7 @@ public:
             uint64_t foff = it.foff;
             uint32_t doff = it.dstOff;
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + doff;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + doff);
             });
         }
     }
@@ -2462,10 +2510,7 @@ public:
         for (int h = 0; h < 16; h++) {
             uint64_t foff = fileOffs[h];
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + h * 128;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + h * 128);
             });
         }
     }
@@ -4798,22 +4843,31 @@ public:
         float *dstKey = (float *)bChPleKey[slot].contents;
         float *dstVal = (float *)bChPleVal[slot].contents;
         int fd = ngramFd;
-        totalSsdPreads.fetch_add((uint64_t)T * 16ULL, std::memory_order_relaxed);
-        totalSsdBytesRead.fetch_add((uint64_t)T * 16ULL * 256ULL, std::memory_order_relaxed);
+        bool reuseRows = reusePleChunkRows;
         bool doAmx = useAmx && !amxPleKeyW.empty();
         const float *wKey = amxPleKeyW.data();
         const float *wVal = amxPleValW.data();
         dispatch_queue_t parQ = ssdQueue;
         dispatch_group_async(chPleGroup[slot], chPleWorker, ^{
-            // 16 parallel NVMe SSD reader workers (16 * T random 256B preads overlapped behind GPU!)
+            // Each head can copy repeated rows already read into its chunk buffer.
             dispatch_apply(16, parQ, ^(size_t h) {
-                uint16_t raw[128];
+                uint32_t recent[256] = {};
+                uint64_t reads = 0;
                 for (uint32_t b = 0; b < T; b++) {
                     uint64_t foff = (*offs)[(size_t)b * 16 + h];
-                    pread(fd, raw, 256, (off_t)foff);
-                    float *out = dstEmb + (size_t)b * 2048 + h * 128;
-                    for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                    float *base = dstEmb + h * 128;
+                    float *out = base + (size_t)b * 2048;
+                    uint32_t &entry = recent[(foff / 256ULL) & 255u];
+                    if (reuseRows && entry && (*offs)[(size_t)(entry - 1u) * 16 + h] == foff) {
+                        memcpy(out, base + (size_t)(entry - 1u) * 2048, 128 * sizeof(float));
+                    } else {
+                        readPleRow(fd, foff, out);
+                        ++reads;
+                    }
+                    entry = b + 1u;
                 }
+                totalSsdPreads.fetch_add(reads, std::memory_order_relaxed);
+                totalSsdBytesRead.fetch_add(reads * 256ULL, std::memory_order_relaxed);
             });
             // Fabric #3: 2x CPU AMX cblas_sgemm (2.87 TFLOPS FP32!) right after SSD reads complete!
             if (doAmx) {
@@ -7678,6 +7732,10 @@ public:
         // MTP-K2..K6 & Adaptive K rolling state
         uint32_t mtpPos = 0;
         uint32_t snapMtpPos = 0;
+        uint32_t snapNextTok = 0;    // greedy argmax already computed at snapPos
+        bool snapGreedy = false;
+        bool snapMtpSynced = false;
+        std::vector<uint32_t> snapDraftTailIds;
         uint32_t prevAcceptedToks[8] = {0};
         uint32_t prevNumAccept = 0;
         uint32_t prevRefreshPos = 0;
@@ -7947,6 +8005,10 @@ public:
 
         sl.snapPos    = sl.pos;
         sl.snapMtpPos = sl.mtpPos;
+        sl.snapNextTok = sl.nextTok;
+        sl.snapGreedy = sl.temp == 0.0f;
+        sl.snapMtpSynced = sl.mtpSynced;
+        sl.snapDraftTailIds = draftTailIds;
         sl.snapTokens = sl.tokens;
         sl.snapNgH0   = sl.ngramHist0;
         sl.snapNgH1   = sl.ngramHist1;
@@ -7987,7 +8049,13 @@ public:
         sl.ngramSegPos     = sl.snapNgSeg; ngramSegPos = sl.snapNgSeg;
         sl.prevNumAccept   = 0;
         sl.hasMtpBridgeToken = false;
-        sl.mtpSynced       = true;
+        sl.mtpSynced       = sl.snapMtpSynced;
+        draftTailIds       = sl.snapDraftTailIds;
+        draftTailSet       = {draftTailIds.begin(), draftTailIds.end()};
+        syncBoundSlotOut();
+        if (bDraftTailIds && !draftTailIds.empty()) {
+            memcpy(bDraftTailIds.contents, draftTailIds.data(), draftTailIds.size() * sizeof(uint32_t));
+        }
     }
 
     // Prefill ONE chunk OR one 10-layer slice of a T=1024 chunk on slot `idx`!
@@ -8326,10 +8394,7 @@ public:
             uint64_t foff = it.foff;
             uint32_t doff = it.dstOff;
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + doff;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + doff);
             });
         }
     }
@@ -9168,10 +9233,7 @@ public:
             for (const auto &it : items) {
                 uint64_t foff = it.foff; uint32_t doff = it.dstOff;
                 dispatch_group_async(ssdGroup, ssdQueue, ^{
-                    uint16_t raw[128];
-                    pread(fd, raw, 256, (off_t)foff);
-                    float *out = dstFloat + doff;
-                    for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                    readPleRow(fd, foff, dstFloat + doff);
                 });
             }
         }
@@ -9710,15 +9772,19 @@ public:
         }
     }
 
-    // Head-to-head real coding benchmark: MTP K = 1, 2, 3, 4, 5, 6 (proving bit-exact parity + exact M3 Max tok/s!)
+    // Speculative decode: fixed widths and adaptive policies versus direct B=1 greedy decode.
     void benchMtpK(const std::vector<uint32_t> &promptIds, int maxNewToks = 128) {
         if (!useMtp || promptIds.empty()) { std::cerr << "benchMtpK requires --mtp and prompt tokens!\n"; return; }
         std::vector<uint32_t> refOut;
-        std::cerr << "\n=== MTP K=1..6 REAL SILICON BENCHMARK (" << promptIds.size() << " prompt -> " << maxNewToks << " gen tokens) ===\n";
+        std::cerr << "\n=== MTP K=0..6 + ADAPTIVE BENCHMARK (" << promptIds.size() << " prompt -> " << maxNewToks << " gen tokens) ===\n";
         std::cerr << "  K |  B |  Accept% | tok/step | draft ms | ver ms | cyc ms |   tok/s | Parity\n";
         std::cerr << "----+----+----------+----------+----------+--------+--------+---------+-------\n";
 
-        for (uint32_t K = 1; K <= 6; K++) {
+        for (uint32_t mode = 0; mode <= 8; ++mode) {
+            uint32_t K = (mode <= 6) ? mode : 3u;
+            double acceptEma = 0.85;
+            double cycleMs[4] = {}, cycleToks[4] = {};
+            uint32_t samples[4] = {};
             resetState();
             std::mt19937 rng(42);
             uint32_t pos = 0;
@@ -9735,7 +9801,19 @@ public:
 
             auto t0 = std::chrono::high_resolution_clock::now();
             while ((int)gen.size() < maxNewToks && nextTok != 248046u && nextTok != 248044u) {
-                uint32_t curK = std::min<uint32_t>(K, (uint32_t)std::max(1, maxNewToks - (int)gen.size()));
+                if (K == 0u) {
+                    uint32_t targetOut[4], outSlots[4];
+                    double gpuMs = 0.0;
+                    forwardBatch(&nextTok, 1, pos++, false, true, targetOut, outSlots, nullptr, &gpuMs);
+                    nextTok = targetOut[0];
+                    gen.push_back(nextTok);
+                    sumVerMs += gpuMs;
+                    ++totCyc;
+                    continue;
+                }
+                uint32_t curK = std::min<uint32_t>(K, (uint32_t)(maxNewToks - (int)gen.size()));
+                size_t startLen = gen.size();
+                auto cycleStart = std::chrono::high_resolution_clock::now();
                 uint32_t drafts[8] = {0};
                 double drMs = 0, verMs = 0;
                 runMtpRefreshAndDraft(prevAcc, prevNumAcc, prevRefPos, nextTok, curHidIdx, mtpPos, curK, drafts, &drMs, curHidBuf);
@@ -9776,25 +9854,48 @@ public:
                 curHidIdx  = numAccept;
                 pos    += (numAccept + 1u);
                 mtpPos += (numAccept + 1u);
+                if (hitEos) break;
+
+                if (mode == 7) {
+                    acceptEma = 0.8 * acceptEma + 0.2 * (double)numAccept / curK;
+                    K = acceptEma >= 0.65 ? 3u : (acceptEma >= 0.35 ? 2u : 1u);
+                } else if (mode == 8) {
+                    // Sample all widths first, then periodically recheck each width.
+                    double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - cycleStart).count();
+                    ++samples[curK];
+                    cycleMs[curK] = 0.8 * cycleMs[curK] + ms;
+                    cycleToks[curK] = 0.8 * cycleToks[curK] + (double)(gen.size() - startLen);
+                    K = 1;
+                    for (uint32_t k = 2; k <= 3; ++k) {
+                        if (samples[k] < samples[K] && samples[k] < 5) K = k;
+                        else if (samples[k] >= 5 && samples[K] >= 5 &&
+                                 cycleToks[k] / cycleMs[k] > cycleToks[K] / cycleMs[K]) K = k;
+                    }
+                    if (totCyc % 16 == 0) K = 1u + (uint32_t)(totCyc / 16) % 3u;
+                }
             }
             double wallMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-            if (K == 1) refOut = gen;
+            if (mode == 0) refOut = gen;
             bool exact = (gen == refOut);
             int firstDiff = -1;
             if (!exact) {
                 for (size_t di = 0; di < std::min(gen.size(), refOut.size()); di++) {
                     if (gen[di] != refOut[di]) { firstDiff = (int)di; break; }
                 }
+                if (firstDiff == -1) firstDiff = (int)std::min(gen.size(), refOut.size());
             }
             double tps = ((double)(gen.size() - 1) * 1000.0) / std::max(wallMs, 0.1);
-            std::cerr << "  " << K << " |  " << (K + 1) << " | "
+            std::string label = (mode == 7) ? "A" : (mode == 8) ? "T" : std::to_string(mode);
+            std::string batch = (mode >= 7) ? "*" : std::to_string(mode + 1);
+            std::cerr << "  " << label << " |  " << batch << " | "
                       << std::fixed << std::setprecision(1) << std::setw(7) << (100.0 * totAcc / std::max<uint64_t>(1, totDr)) << "% | "
                       << std::setprecision(2) << std::setw(8) << ((double)(gen.size() - 1) / std::max<uint64_t>(1, totCyc)) << " | "
                       << std::setw(8) << (sumDrMs / std::max<uint64_t>(1, totCyc)) << " | "
                       << std::setw(6) << (sumVerMs / std::max<uint64_t>(1, totCyc)) << " | "
                       << std::setw(6) << (wallMs / std::max<uint64_t>(1, totCyc)) << " | "
                       << std::setprecision(1) << std::setw(7) << tps << " | "
-                      << (exact ? "EXACT" : ("DIFF@" + std::to_string(firstDiff) + "(" + std::to_string(firstDiff>=0?gen[firstDiff]:0) + "v" + std::to_string(firstDiff>=0?refOut[firstDiff]:0) + ")")) << "\n";
+                      << (exact ? "EXACT" : ("DIFF@" + std::to_string(firstDiff) + "(" + std::to_string(firstDiff<(int)gen.size()?gen[firstDiff]:0) + "v" + std::to_string(firstDiff<(int)refOut.size()?refOut[firstDiff]:0) + ")")) << "\n";
         }
     }
 
@@ -10143,7 +10244,9 @@ public:
                             bestSlot = s; bestMode = 2; bestReuse = lFull;
                         }
                     }
-                    if (sl.hasSnap && sl.snapPos > 0 && sl.snapPos <= maxR) {
+                    // A full-prompt greedy hit can reuse the saved next token as well as the state.
+                    bool exact = sl.snapPos == promptIds.size() && sl.snapGreedy && req.temp == 0.0f;
+                    if (sl.hasSnap && sl.snapPos > 0 && (sl.snapPos <= maxR || exact)) {
                         size_t lSnap = lcpLen(promptIds, sl.snapTokens, sl.snapPos);
                         if (lSnap == sl.snapPos && lSnap >= 16 && lSnap > bestReuse) {
                             bestSlot = s; bestMode = 1; bestReuse = lSnap;
@@ -10218,7 +10321,8 @@ public:
                     cumCachedToks += bestReuse;
                     sl.pendingPrompt.assign(promptIds.begin() + bestReuse, promptIds.end());
                     sl.prefillOffset = 0;
-                    sl.needMtpBridge = true;
+                    sl.needMtpBridge = sl.mtpSynced && !sl.pendingPrompt.empty();
+                    if (sl.pendingPrompt.empty()) sl.nextTok = sl.snapNextTok;
                 } else {
                     // Cold start on this slot
                     abortActivePrefillChunkForSlot(bestSlot);
@@ -10356,10 +10460,11 @@ public:
                     sl.reqPfTps = (sl.reqPfMs > 0.05) ? ((double)sl.pendingPrompt.size() * 1000.0 / sl.reqPfMs) : aggRawTps;
                     sl.pendingPrompt.clear();
                     sl.prefillOffset = 0;
-                    saveSlotSnapshot(activePrefillSlot);
+                    bool didPrefill = sl.cachedPrefixToks != sl.totalPromptToks;
+                    if (didPrefill) saveSlotSnapshot(activePrefillSlot);
 
-                    // Run live M3 RT-Core BVH probe once per prefill
-                    if (useRtQsa && sl.pos >= 16u && nDec == 0) {
+                    // The opt-in telemetry probe uses a separate BVH from the inference indexer.
+                    if (useRtQsa && didPrefill && sl.pos >= 16u && nDec == 0) {
                         bindSlot(activePrefillSlot);
                         auto rt0 = std::chrono::high_resolution_clock::now();
                         runLiveRtQsaCheck(sl.pos);
@@ -10763,6 +10868,7 @@ int main(int argc, char **argv) {
         bool useAmx = false;
         bool useAne = false;
         bool useRtQsa = false;
+        frank::envBool("QWEN_RT_PROBE", useRtQsa);
         bool useRtIndexer = false;
         bool benchRt = false;
         bool bench1M = false;
@@ -10806,7 +10912,7 @@ int main(int argc, char **argv) {
             else if (a == "--bench-grid") { benchGridFlag = true; useRtIndexer = true; }
             else if (a == "--save-ctx" && i + 1 < argc) saveCtxPath = argv[++i];
             else if (a == "--load-ctx" && i + 1 < argc) loadCtxPath = argv[++i];
-            else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
+            else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
             else if (a == "--daemon") { daemonFlag = true; }
             else if (a == "--test-batch") testBatch = true;
@@ -10896,6 +11002,7 @@ int main(int argc, char **argv) {
         Qwen4MetalEngine eng;
         eng.hwChip = hwc.hw.chip; eng.hwProfileName = hwc.profile.name; eng.hwGpuCores = hwc.hw.gpuCores;
         eng.daemonMode = daemonFlag;
+        frank::envBool("QWEN_PLE_CHUNK_REUSE", eng.reusePleChunkRows);
         eng.useDraftShortlist = useDraftShortlistFlag;
         eng.useDeferredDn     = useDeferredDnFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
