@@ -147,6 +147,24 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 - `GET /health` — Server and active engine readiness status
 - `POST /reset_stats` — Resets HUD telemetry counters and peak speedometers live (also wired to the HUD `↻RST` button)
 
+### Codex CLI
+
+Start the local Qwen4 server with `./run.sh --model qwen4 --ctx 16k`, then open Codex from your working directory.
+
+```bash
+codex -m qwen4-35b-a3b-frankenstein \
+  -c 'model_provider="frankenstein"' \
+  -c 'model_providers.frankenstein.name="Frankenstein"' \
+  -c 'model_providers.frankenstein.base_url="http://127.0.0.1:8420/v1"' \
+  -c 'model_providers.frankenstein.wire_api="responses"' \
+  -c 'model_providers.frankenstein.supports_websockets=false' \
+  -c 'model_providers.frankenstein.requires_openai_auth=false' \
+  -c 'web_search="disabled"' \
+  -c 'model_context_window=16384'
+```
+
+`POST /v1/responses` supports stateless text generation and top-level client-side function and custom tool calls over HTTP, including SSE text and function argument deltas. Clients send the full conversation and tool results on each request with `store: false`. Hosted tools, tool namespaces, stored responses, and WebSocket transport are outside this endpoint's scope.
+
 ### Pi Coding Agent Integration
 Merge [configs/pi-models.example.json](configs/pi-models.example.json) into `~/.pi/agent/models.json`, then switch models inside Pi with:
 ```text

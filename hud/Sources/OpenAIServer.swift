@@ -907,6 +907,9 @@ final class OpenAIServer: @unchecked Sendable {
         case ("POST", "/v1/chat/completions"), ("POST", "/chat/completions"):
             handleChatCompletions(fd, req: req)
 
+        case ("POST", "/v1/responses"), ("POST", "/responses"):
+            handleResponses(fd, req: req)
+
         case ("POST", "/v1/completions"), ("POST", "/completions"):
             handleLegacyCompletions(fd, req: req)
 
@@ -987,11 +990,31 @@ final class OpenAIServer: @unchecked Sendable {
             sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Invalid JSON body", "type": "invalid_request_error"]])
             return
         }
+        handleChatGeneration(fd, headers: req.headers, bodyObj: bodyObj)
+    }
+
+    private func handleResponses(_ fd: Int32, req: HTTPReq) {
+        guard let body = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+            sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Invalid JSON body", "type": "invalid_request_error"]])
+            return
+        }
+        do {
+            let request = try ResponsesRequest(body)
+            handleChatGeneration(fd, headers: req.headers, bodyObj: request.generationBody, responses: request)
+        } catch {
+            let message = (error as? ResponsesRequest.Invalid)?.message ?? "Invalid Responses request"
+            sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": message, "type": "invalid_request_error"]])
+        }
+    }
+
+    private func handleChatGeneration(_ fd: Int32, headers: [String: String], bodyObj: [String: Any],
+                                      responses: ResponsesRequest? = nil) {
         let model = (bodyObj["model"] as? String) ?? bridge.activeModel.rawValue
         let resolvedModel = FrankensteinModel.resolve(model)
         let messages = bodyObj["messages"] ?? []
         let tools = bodyObj["tools"]
-        let stream = (bodyObj["stream"] as? Bool) ?? false
+        let stream = responses?.stream ?? (bodyObj["stream"] as? Bool) ?? false
+        let emitDeltas = stream || responses != nil
         let maxTokens = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int) ?? 2048
         // Muse Glimmer 1.5 official generation_config uses do_sample=true (temp 1.0, top_p 0.95, top_k 64);
         // default to 0.8 when client omits temperature so coding tool calls stay sharp without greedy loops!
@@ -1003,7 +1026,8 @@ final class OpenAIServer: @unchecked Sendable {
             ?? (bodyObj["enable_thinking"] as? Bool)
         let includeUsage = ((bodyObj["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? true
 
-        let reqId = "chatcmpl-\(UUID().uuidString.prefix(12).lowercased())"
+        let prefix = responses == nil ? "chatcmpl-" : "resp_"
+        let reqId = prefix + UUID().uuidString.prefix(12).lowercased()
         let created = Int(Date().timeIntervalSince1970)
         let tmpTokFile = NSTemporaryDirectory() + "frankenstein_\(reqId).bin"
         let tmpImgFile = NSTemporaryDirectory() + "frankenstein_\(reqId).musv"
@@ -1027,6 +1051,15 @@ final class OpenAIServer: @unchecked Sendable {
         let promptTokCount = encRes.nTokens
 
         let writer = StreamGuard(fd: fd, isSSE: stream)
+        let responsesOutput = responses.map {
+            ResponsesOutput(id: reqId, model: model, created: created, request: $0,
+                            send: stream ? writer.write : nil)
+        }
+        @discardableResult
+        func emitDelta(_ delta: [String: Any]) -> Bool {
+            if let responsesOutput { return responsesOutput.receive(delta) }
+            return writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: delta))
+        }
         if stream {
             let hdr = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -1034,7 +1067,12 @@ final class OpenAIServer: @unchecked Sendable {
                 + "Access-Control-Allow-Origin: *\r\n"
                 + "Connection: close\r\n\r\n"
             guard writer.write(Data(hdr.utf8)) else { return }
-            guard writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["role": "assistant", "content": ""])) else { return }
+            if let responsesOutput {
+                responsesOutput.start()
+                guard responsesOutput.connected else { return }
+            } else {
+                guard emitDelta(["role": "assistant", "content": ""]) else { return }
+            }
         }
         writer.startWatchdog { [bridge = self.bridge, reqId] in
             bridge.sendCancel(reqId: reqId)
@@ -1062,7 +1100,7 @@ final class OpenAIServer: @unchecked Sendable {
         var collectedToolCalls: [[String: Any]] = []
         var toolCallIndex = 0
 
-        let clientLabel = detectClient(req.headers, bodyObj: bodyObj)
+        let clientLabel = detectClient(headers, bodyObj: bodyObj)
         let preview = extractPromptPreview(messages)
 
         let res = bridge.runGeneration(
@@ -1116,21 +1154,21 @@ final class OpenAIServer: @unchecked Sendable {
                         let d = thinkDec.flush()
                         if !d.isEmpty {
                             fullReasoning += d
-                            if stream { _ = writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["reasoning_content": d])) }
+                            if emitDeltas { _ = emitDelta(["reasoning_content": d]) }
                         }
                     case .content:
                         let d = textDec.flush()
                         if !d.isEmpty {
                             fullContent += d
-                            if stream { _ = writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["content": d])) }
+                            if emitDeltas { _ = emitDelta(["content": d]) }
                         }
                     case .toolCall:
                         let rem = toolDec.flush()
                         if !rem.isEmpty, var ap = atemParser {
                             let deltas = ap.push(rem)
                             atemParser = ap
-                            if stream && !deltas.isEmpty {
-                                _ = writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": deltas]))
+                            if emitDeltas && !deltas.isEmpty {
+                                _ = emitDelta(["tool_calls": deltas])
                             }
                         }
                         if var ap = atemParser {
@@ -1140,17 +1178,17 @@ final class OpenAIServer: @unchecked Sendable {
                                 toolCallIndex = ap.nextIndex
                                 collectedToolCalls.append(contentsOf: fin.calls)
                                 for n in fin.names { self.bridge.state.enqueueToken(text: "\(n)()", source: .toolCall) }
-                                if stream && !fin.deltas.isEmpty {
-                                    _ = writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": fin.deltas]))
+                                if emitDeltas && !fin.deltas.isEmpty {
+                                    _ = emitDelta(["tool_calls": fin.deltas])
                                 }
                             } else if let parsed = self.bridge.parseToolCall(model: .muse15, xml: fin.rawXml, tools: tools) {
                                 let cid = "call_\(UUID().uuidString.prefix(12).lowercased())"
                                 let idx = toolCallIndex
                                 toolCallIndex += 1
                                 collectedToolCalls.append(["id": cid, "type": "function", "function": ["name": parsed.name, "arguments": parsed.arguments]])
-                                if stream {
+                                if emitDeltas {
                                     let stc: [String: Any] = ["index": idx, "id": cid, "type": "function", "function": ["name": parsed.name, "arguments": parsed.arguments]]
-                                    _ = writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": [stc]]))
+                                    _ = emitDelta(["tool_calls": [stc]])
                                 }
                             }
                         }
@@ -1169,7 +1207,7 @@ final class OpenAIServer: @unchecked Sendable {
                     if !d.isEmpty {
                         fullReasoning += d
                         self.bridge.state.enqueueToken(text: d, source: .thinking)
-                        if stream && !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["reasoning_content": d])) {
+                        if emitDeltas && !emitDelta(["reasoning_content": d]) {
                             self.bridge.sendCancel(reqId: reqId)
                         }
                     }
@@ -1180,7 +1218,7 @@ final class OpenAIServer: @unchecked Sendable {
                         atemParser = ap
                         if !deltas.isEmpty {
                             self.bridge.state.enqueueToken(text: piece, source: .toolCall)
-                            if stream && !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": deltas])) {
+                            if emitDeltas && !emitDelta(["tool_calls": deltas]) {
                                 self.bridge.sendCancel(reqId: reqId)
                             }
                         }
@@ -1190,7 +1228,7 @@ final class OpenAIServer: @unchecked Sendable {
                     if !d.isEmpty {
                         fullContent += d
                         self.bridge.state.enqueueToken(text: d, source: src)
-                        if stream && !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["content": d])) {
+                        if emitDeltas && !emitDelta(["content": d]) {
                             self.bridge.sendCancel(reqId: reqId)
                         }
                     }
@@ -1210,8 +1248,8 @@ final class OpenAIServer: @unchecked Sendable {
                 let delta = thinkDec.flush()
                 if !delta.isEmpty {
                     fullReasoning += delta
-                    if stream {
-                        if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["reasoning_content": delta])) {
+                    if emitDeltas {
+                        if !emitDelta(["reasoning_content": delta]) {
                             self.bridge.sendCancel(reqId: reqId)
                         }
                     }
@@ -1232,8 +1270,8 @@ final class OpenAIServer: @unchecked Sendable {
                 if !remTool.isEmpty, var tp = toolParser {
                     let deltas = tp.push(remTool)
                     toolParser = tp
-                    if stream && !deltas.isEmpty {
-                        if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": deltas])) {
+                    if emitDeltas && !deltas.isEmpty {
+                        if !emitDelta(["tool_calls": deltas]) {
                             self.bridge.sendCancel(reqId: reqId)
                         }
                     }
@@ -1245,8 +1283,8 @@ final class OpenAIServer: @unchecked Sendable {
                         toolCallIndex += 1
                         collectedToolCalls.append(tcObj)
                         self.bridge.state.enqueueToken(text: "\(fin.name)()", source: .toolCall)
-                        if stream && !fin.deltas.isEmpty {
-                            if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": fin.deltas])) {
+                        if emitDeltas && !fin.deltas.isEmpty {
+                            if !emitDelta(["tool_calls": fin.deltas]) {
                                 self.bridge.sendCancel(reqId: reqId)
                             }
                         }
@@ -1262,12 +1300,12 @@ final class OpenAIServer: @unchecked Sendable {
                         ]
                         collectedToolCalls.append(tcObj)
                         self.bridge.state.enqueueToken(text: "\(parsed.name)()", source: .toolCall)
-                        if stream {
+                        if emitDeltas {
                             let streamTc: [String: Any] = [
                                 "index": idx, "id": callId, "type": "function",
                                 "function": ["name": parsed.name, "arguments": parsed.arguments]
                             ]
-                            if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": [streamTc]])) {
+                            if !emitDelta(["tool_calls": [streamTc]]) {
                                 self.bridge.sendCancel(reqId: reqId)
                             }
                         }
@@ -1284,8 +1322,8 @@ final class OpenAIServer: @unchecked Sendable {
                     toolParser = tp
                     if !deltas.isEmpty {
                         self.bridge.state.enqueueToken(text: piece, source: .toolCall)
-                        if stream {
-                            if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": deltas])) {
+                        if emitDeltas {
+                            if !emitDelta(["tool_calls": deltas]) {
                                 self.bridge.sendCancel(reqId: reqId)
                             }
                         }
@@ -1299,8 +1337,8 @@ final class OpenAIServer: @unchecked Sendable {
                 if !delta.isEmpty {
                     fullReasoning += delta
                     self.bridge.state.enqueueToken(text: delta, source: .thinking)
-                    if stream {
-                        if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["reasoning_content": delta])) {
+                    if emitDeltas {
+                        if !emitDelta(["reasoning_content": delta]) {
                             self.bridge.sendCancel(reqId: reqId)
                         }
                     }
@@ -1313,8 +1351,8 @@ final class OpenAIServer: @unchecked Sendable {
             if !delta.isEmpty {
                 fullContent += delta
                 self.bridge.state.enqueueToken(text: delta, source: src)
-                if stream {
-                    if !writer.write(self.makeSSEChunk(id: reqId, created: created, model: model, delta: ["content": delta])) {
+                if emitDeltas {
+                    if !emitDelta(["content": delta]) {
                         self.bridge.sendCancel(reqId: reqId)
                     }
                 }
@@ -1328,16 +1366,16 @@ final class OpenAIServer: @unchecked Sendable {
             let rem = toolDec.flush()
             if !rem.isEmpty {
                 let d0 = ap.push(rem)
-                if stream && !writer.isClosed && !d0.isEmpty {
-                    _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": d0]))
+                if emitDeltas && !writer.isClosed && !d0.isEmpty {
+                    _ = emitDelta(["tool_calls": d0])
                 }
             }
             let fin = ap.finish()
             atemParser = nil
             if !fin.calls.isEmpty {
                 collectedToolCalls.append(contentsOf: fin.calls)
-                if stream && !writer.isClosed && !fin.deltas.isEmpty {
-                    _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": fin.deltas]))
+                if emitDeltas && !writer.isClosed && !fin.deltas.isEmpty {
+                    _ = emitDelta(["tool_calls": fin.deltas])
                 }
             }
         }
@@ -1347,16 +1385,16 @@ final class OpenAIServer: @unchecked Sendable {
             let remTool = toolDec.flush()
             if !remTool.isEmpty {
                 let d0 = tp.push(remTool)
-                if stream && !writer.isClosed && !d0.isEmpty {
-                    _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": d0]))
+                if emitDeltas && !writer.isClosed && !d0.isEmpty {
+                    _ = emitDelta(["tool_calls": d0])
                 }
             }
             let fin = tp.finish()
             toolParser = nil
             if let tcObj = fin.call {
                 collectedToolCalls.append(tcObj)
-                if stream && !writer.isClosed && !fin.deltas.isEmpty {
-                    _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["tool_calls": fin.deltas]))
+                if emitDeltas && !writer.isClosed && !fin.deltas.isEmpty {
+                    _ = emitDelta(["tool_calls": fin.deltas])
                 }
             }
         }
@@ -1365,16 +1403,25 @@ final class OpenAIServer: @unchecked Sendable {
         let remThink = thinkDec.flush()
         if !remThink.isEmpty {
             fullReasoning += remThink
-            if stream && !writer.isClosed {
-                _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["reasoning_content": remThink]))
+            if emitDeltas && !writer.isClosed {
+                _ = emitDelta(["reasoning_content": remThink])
             }
         }
         let remText = textDec.flush()
         if !remText.isEmpty {
             fullContent += remText
-            if stream && !writer.isClosed {
-                _ = writer.write(makeSSEChunk(id: reqId, created: created, model: model, delta: ["content": remText]))
+            if emitDeltas && !writer.isClosed {
+                _ = emitDelta(["content": remText])
             }
+        }
+
+        if let responsesOutput {
+            guard !writer.isClosed else { return }
+            let result = responsesOutput.finish(reason: res.reason, inputTokens: promptTokCount,
+                                                outputTokens: res.completionTokens, cachedTokens: res.cachedTokens,
+                                                completedCalls: collectedToolCalls)
+            if !stream { sendJSONObj(fd, obj: result) }
+            return
         }
 
         let finishReason = !collectedToolCalls.isEmpty ? "tool_calls" : (res.reason == "length" ? "length" : "stop")
