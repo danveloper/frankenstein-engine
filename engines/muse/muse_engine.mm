@@ -1531,7 +1531,8 @@ struct MuseEngine {
     id<MTLComputePipelineState> pSwiGlu = nil, pAttnGate = nil;
     id<MTLComputePipelineState> pQkRopeKv = nil, pAttnSwa = nil, pAttnGlobal = nil, pAttnReduce = nil;
     id<MTLComputePipelineState> pAttnSwaGqa16 = nil, pAttnGlobGqa16 = nil;
-    id<MTLComputePipelineState> pGlobUpdateBBox = nil, pGlobBlockSelect = nil, pAttnGlobSparse = nil;
+    id<MTLComputePipelineState> pAttnSwaGqa16Bq8 = nil, pAttnGlobGqa16Bq8 = nil;
+    id<MTLComputePipelineState> pGlobUpdateBBox = nil, pGlobBlockSelect = nil, pAttnGlobSparse = nil, pAttnGlobSparseBq8 = nil;
     id<MTLComputePipelineState> pTopK1 = nil, pTopK2 = nil, pArgmax = nil;
     id<MTLComputePipelineState> pDfConv = nil, pBf16Gemm = nil, pDfCapture = nil;
     id<MTLComputePipelineState> pVitLn = nil, pVitI4a = nil, pVitI8s = nil;
@@ -1632,8 +1633,8 @@ struct MuseEngine {
     bool useLastLayerTail = true;
 
     static constexpr uint32_t SPARSE_BLK_SZ   = 64;
-    static constexpr uint32_t SPARSE_QGRP_SZ  = 8;
-    static constexpr uint32_t SPARSE_MAX_ACT  = 128; // 8,192 exact Q4 KV tokens
+    static constexpr uint32_t SPARSE_QGRP_SZ  = 64;  // 8 groups/512-tok chunk -> 8x faster Quest select + 100% SLC sharing across BQ=8!
+    static constexpr uint32_t SPARSE_MAX_ACT  = 128; // 8,192 exact Q4 KV tokens (zero extra pruning!)
     static constexpr uint32_t SPARSE_SINKS    = 4;   // 256 sink tokens
     static constexpr uint32_t SPARSE_LOCAL    = 32;  // 2,048 local tokens
     uint32_t maxGlobBlocks = 0;
@@ -1780,11 +1781,14 @@ struct MuseEngine {
         pAttnSwa       = makePSO("k_muse_attn_swa_fp16");
         pAttnGlobal    = makePSO("k_muse_attn_global_fq4");
         pAttnReduce    = makePSO("k_muse_attn_reduce");
-        pAttnSwaGqa16   = makePSO("k_muse_attn_swa_gqa16_tiled");
-        pAttnGlobGqa16  = makePSO("k_muse_attn_global_gqa16_tiled");
-        pGlobUpdateBBox = makePSO("k_muse_global_update_bbox_batch");
-        pGlobBlockSelect = makePSO("k_muse_global_block_select");
-        pAttnGlobSparse = makePSO("k_muse_attn_global_gqa16_sparse");
+        pAttnSwaGqa16      = makePSO("k_muse_attn_swa_gqa16_tiled");
+        pAttnGlobGqa16     = makePSO("k_muse_attn_global_gqa16_tiled");
+        pAttnSwaGqa16Bq8   = makePSO("k_muse_attn_swa_gqa16_bq8");
+        pAttnGlobGqa16Bq8  = makePSO("k_muse_attn_global_gqa16_bq8");
+        pGlobUpdateBBox    = makePSO("k_muse_global_update_bbox_batch");
+        pGlobBlockSelect   = makePSO("k_muse_global_block_select");
+        pAttnGlobSparse    = makePSO("k_muse_attn_global_gqa16_sparse");
+        pAttnGlobSparseBq8 = makePSO("k_muse_attn_global_gqa16_sparse_bq8");
         pTopK1       = makePSO("k_muse_topk16_pass1");
         pTopK2       = makePSO("k_muse_topk16_pass2");
         pArgmax      = makePSO("k_muse_argmax");
@@ -1962,9 +1966,10 @@ struct MuseEngine {
             kvBytes += (globPackBytes + globMetaBytes) * 2ULL + globBBoxBytes;
         }
         bBBoxTasks    = [device newBufferWithLength:520ULL * 16ULL options:MTLResourceStorageModeShared];
-        bSparseScores = [device newBufferWithLength:(size_t)MUSE_HKV * (MAX_B / SPARSE_QGRP_SZ) * maxGlobBlocks * 4ULL options:MTLResourceStorageModePrivate];
-        bSparseIdx    = [device newBufferWithLength:(size_t)MUSE_HKV * (MAX_B / SPARSE_QGRP_SZ) * SPARSE_MAX_ACT * 4ULL options:MTLResourceStorageModePrivate];
-        bSparseCount  = [device newBufferWithLength:(size_t)MUSE_HKV * (MAX_B / SPARSE_QGRP_SZ) * 4ULL options:MTLResourceStorageModePrivate];
+        size_t maxQGrps = std::max<size_t>(1u, (MAX_B + SPARSE_QGRP_SZ - 1u) / SPARSE_QGRP_SZ);
+        bSparseScores = [device newBufferWithLength:(size_t)MUSE_HKV * maxQGrps * maxGlobBlocks * 4ULL options:MTLResourceStorageModePrivate];
+        bSparseIdx    = [device newBufferWithLength:(size_t)MUSE_HKV * maxQGrps * SPARSE_MAX_ACT * 4ULL options:MTLResourceStorageModePrivate];
+        bSparseCount  = [device newBufferWithLength:(size_t)MUSE_HKV * maxQGrps * 4ULL options:MTLResourceStorageModePrivate];
         if (hasDFlash) {
             size_t dfSwaBytes = (size_t)maxSlots * MUSE_SWA_STRIDE * DF_HKV * MUSE_HD * 2ULL;
             for (uint32_t i = 0; i < DF_NL; ++i) {
@@ -2698,6 +2703,7 @@ struct MuseEngine {
             }
         }
         bool useGqa16Tiled  = (B >= 8u && sameSlot && pAttnSwaGqa16 != nil && pAttnGlobGqa16 != nil);
+        bool useGqa16Bq8    = (useGqa16Tiled && B >= 128u && pAttnSwaGqa16Bq8 != nil && pAttnGlobGqa16Bq8 != nil);
         bool doSparseGlob   = (useFrankenstein && useSparseAttn && useGqa16Tiled && maxPos >= (SPARSE_MAX_ACT * SPARSE_BLK_SZ)
                                && pGlobBlockSelect != nil && pAttnGlobSparse != nil);
         uint32_t globSplits = (B <= 16u && maxPos >= 2048u)
@@ -3000,9 +3006,19 @@ struct MuseEngine {
             {
                 uint32_t idx = isGlob ? museGlobalIdx(il) : museSwaIdx(il);
                 uint32_t sp = isGlob ? globSplits : 1u;
-                AttnParams ap{ B, MUSE_HQ, MUSE_HKV, MUSE_SWA_WIN, isGlob ? maxCtx : MUSE_SWA_STRIDE, sp, MUSE_ATTN_SCALE, 0u, 0u };
+                AttnParams ap{ B, MUSE_HQ, MUSE_HKV, MUSE_SWA_WIN, isGlob ? maxCtx : MUSE_SWA_STRIDE, sp, MUSE_ATTN_SCALE, 0u, SPARSE_QGRP_SZ };
                 if (!isGlob) {
-                    if (useGqa16Tiled) {
+                    if (useGqa16Bq8) {
+                        [enc setComputePipelineState:pAttnSwaGqa16Bq8];
+                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
+                        [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
+                        [enc setBuffer:bPosArr offset:0 atIndex:3];
+                        [enc setBuffer:bSlotArr offset:0 atIndex:4];
+                        [enc setBuffer:bAttnOut offset:0 atIndex:5];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    } else if (useGqa16Tiled) {
                         [enc setComputePipelineState:pAttnSwaGqa16];
                         [enc setBuffer:bQ offset:0 atIndex:0];
                         [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
@@ -3041,9 +3057,10 @@ struct MuseEngine {
                         [enc setBuffer:bSparseIdx     offset:0 atIndex:5];
                         [enc setBuffer:bSparseCount   offset:0 atIndex:6];
                         [enc setBytes:&ssp length:sizeof(ssp) atIndex:7];
-                        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, nQGroups, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, nQGroups, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
-                        [enc setComputePipelineState:pAttnGlobSparse];
+                        bool useSpBq8 = (useGqa16Bq8 && pAttnGlobSparseBq8 != nil);
+                        [enc setComputePipelineState:(useSpBq8 ? pAttnGlobSparseBq8 : pAttnGlobSparse)];
                         [enc setBuffer:bQ             offset:0 atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
                         [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
@@ -3057,7 +3074,11 @@ struct MuseEngine {
                         [enc setBuffer:bPartML        offset:0 atIndex:10];
                         [enc setBuffer:bSparseIdx     offset:0 atIndex:11];
                         [enc setBuffer:bSparseCount   offset:0 atIndex:12];
-                        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (useSpBq8) {
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, sp) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        } else {
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
                             [enc setBuffer:bPartO   offset:0 atIndex:0];
@@ -3075,7 +3096,7 @@ struct MuseEngine {
                         rtBvhBlocks = totBlks;
                         rtBvhMb = (double)(MUSE_N_GLOBAL * (size_t)totBlks * 2ULL * 512ULL) / (1024.0 * 1024.0);
                     } else if (useGqa16Tiled) {
-                        [enc setComputePipelineState:pAttnGlobGqa16];
+                        [enc setComputePipelineState:(useGqa16Bq8 ? pAttnGlobGqa16Bq8 : pAttnGlobGqa16)];
                         [enc setBuffer:bQ offset:0 atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
                         [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
@@ -3087,7 +3108,11 @@ struct MuseEngine {
                         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
                         [enc setBuffer:bPartO offset:0 atIndex:9];
                         [enc setBuffer:bPartML offset:0 atIndex:10];
-                        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (useGqa16Bq8) {
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, sp) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                        } else {
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
                             [enc setBuffer:bPartO offset:0 atIndex:0];
