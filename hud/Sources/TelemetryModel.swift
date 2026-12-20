@@ -113,6 +113,12 @@ struct ReadyPacket: Decodable, Sendable {
     let mem_kv_gb: Double
     let ssd_offload_gb: Double
     let fpga_peak_tbitops: Double
+    // Hardware profile chosen by the engine (engines/common/hw_profile.h); absent on older engines.
+    let hw_chip: String?
+    let hw_profile: String?
+    let gpu_cores: Int?
+    let tensor_ops: Bool?
+    let amx: Bool?
 }
 
 @MainActor
@@ -135,6 +141,10 @@ final class FrankensteinState: ObservableObject {
         }
         return "APPLE SILICON"
     }()
+    let hw = HardwareInfo.current
+    @Published var hwProfile: String = "auto"
+    @Published var engineAmx: Bool = true
+    @Published var engineTensorOps: Bool = false
     @Published var bootPct: Double = 0
     @Published var bootStage: String = "INITIALIZING SILICON FABRICS..."
     @Published var phase: String = "BOOT"
@@ -386,6 +396,9 @@ final class FrankensteinState: ObservableObject {
         }
         kvQuant = r.kv_quant
         aneModels = r.ane_models
+        if let p = r.hw_profile, !p.isEmpty { hwProfile = p }
+        engineAmx = r.amx ?? true
+        engineTensorOps = r.tensor_ops ?? false
         memEngineGb = r.mem_engine_gb
         memKvGb = r.mem_kv_gb
         ssdOffloadGb = r.ssd_offload_gb

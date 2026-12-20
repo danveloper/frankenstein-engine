@@ -1,6 +1,7 @@
 // ============================================================================
 // Muse Glimmer 1.5 (30B Dense + 50L ViT-G/14 Vision + 5L DFlash-2)
-// Native Apple M3 Max 6-Fabric "Frankenstein" Engine
+// Native Apple Silicon 6-Fabric "Frankenstein" Engine (originally hand-tuned for the M3 Max;
+// per-chip fabric splits now come from engines/common/hw_profile.h)
 //
 // Fabrics:
 //   1. 40c Metal GPU  : fractional_q4 (gs=256) simdgroup_matrix, QAT Q4 Global KV,
@@ -29,6 +30,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "../common/hw_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -321,9 +324,13 @@ struct AneMuseFleet {
     static constexpr uint32_t PREFILL_S512     = 512;
     static constexpr uint32_t PREFILL_S256     = 256;
     static constexpr uint32_t FFN_SLICE_DIM    = 4096;  // dynamic fallback
-    static constexpr uint32_t STATIC_FFN_TILES = 4;     // 4-tile SRAM-resident MIL (9.1 TF!)
-    static constexpr uint32_t STATIC_FFN_DIM   = 6144;  // static INT8 tail [13824..19967] (4 x 1536)
-    static constexpr uint32_t STATIC_FFN_OFF   = MUSE_I - STATIC_FFN_DIM; // 13824
+    static constexpr uint32_t STATIC_TILE_DIM  = 1536;  // one SRAM-resident INT8 tile (channels)
+    static constexpr uint32_t MAX_STATIC_TILES = 8;
+    // Runtime split (hardware profile): static INT8 tail = ffnTiles x 1536 channels at the END of
+    // the intermediate dim. Stock M3 Max: 4 tiles = 6144 ch [13824..19967] (9.1 TF!)
+    uint32_t ffnTiles = 4;
+    uint32_t staticFfnDim() const { return ffnTiles * STATIC_TILE_DIM; }
+    uint32_t staticFfnOff() const { return MUSE_I - staticFfnDim(); }
     static constexpr uint32_t STATIC_GATE_DIM  = MUSE_HQ * MUSE_HD;       // 4096
     static constexpr uint32_t LM_SLICE_ROWS   = 32768;
     static constexpr uint32_t LM_S            = 16;
@@ -546,12 +553,12 @@ struct AneMuseFleet {
         bool okAny = false;
         // 1. Static INT8 4-Tile SRAM-Resident FFN D=6144 (4 x 1536 ch [13824..19967], S=512 -> 14.2ms / 9.1 TF!)
         @autoreleasepool {
-            const uint32_t H = MUSE_H, T = STATIC_FFN_TILES, Dt = STATIC_FFN_DIM / T, S = PREFILL_S512;
+            const uint32_t H = MUSE_H, T = ffnTiles, Dt = STATIC_TILE_DIM, S = PREFILL_S512;
             std::vector<std::vector<uint8_t>> qg(T), sg(T), qu(T), su(T), qd(T), sd(T);
             std::vector<std::pair<uint32_t, const std::vector<uint8_t>*>> blobChunks;
             blobChunks.reserve(T * 6);
             for (uint32_t t = 0; t < T; ++t) {
-                uint32_t chOff = STATIC_FFN_OFF + t * Dt;
+                uint32_t chOff = staticFfnOff() + t * Dt;
                 quantizeFq4ToInt8(shards, L.mlpGate, chOff, Dt,     0u,    MUSE_H, qg[t], sg[t]);
                 quantizeFq4ToInt8(shards, L.mlpUp,   chOff, Dt,     0u,    MUSE_H, qu[t], su[t]);
                 quantizeFq4ToInt8(shards, L.mlpDown, 0u,    MUSE_H, chOff, Dt,     qd[t], sd[t]);
@@ -592,11 +599,26 @@ struct AneMuseFleet {
                      H, Dt, t, t, H, Dt, o[b+4], H,  t, t, H,  o[b+5], H, Dt, t, t, t, t,
                      Dt, S, t, t, t, Dt, S, t, t, t, Dt, S, t, t, t, Dt, S, t, t, t, t, H, S, t, t, t, t];
             }
-            [mil appendFormat:
-                @"    tensor<fp16, [1, %u, 1, %u]> y01 = add(x = y0, y = y1)[name = string(\"ad0\")];\n"
-                 "    tensor<fp16, [1, %u, 1, %u]> y23 = add(x = y2, y = y3)[name = string(\"ad1\")];\n"
-                 "    tensor<fp16, [1, %u, 1, %u]> y = add(x = y01, y = y23)[name = string(\"ad2\")];\n"
-                 "  } -> (y);\n}\n", H, S, H, S, H, S];
+            // Pairwise tree-sum of the T tile outputs -> y (stock 4 tiles: (y0+y1)+(y2+y3))
+            {
+                std::vector<std::string> cur;
+                for (uint32_t t = 0; t < T; ++t) cur.push_back("y" + std::to_string(t));
+                uint32_t addId = 0;
+                while (cur.size() > 1u) {
+                    std::vector<std::string> nxt;
+                    for (size_t i = 0; i + 1 < cur.size(); i += 2) {
+                        std::string nm = (cur.size() == 2u) ? std::string("y") : ("s" + std::to_string(addId));
+                        [mil appendFormat:@"    tensor<fp16, [1, %u, 1, %u]> %s = add(x = %s, y = %s)[name = string(\"ad%u\")];\n",
+                            H, S, nm.c_str(), cur[i].c_str(), cur[i + 1].c_str(), addId];
+                        addId++;
+                        nxt.push_back(nm);
+                    }
+                    if (cur.size() & 1u) nxt.push_back(cur.back());
+                    cur.swap(nxt);
+                }
+                if (T == 1u) [mil appendFormat:@"    tensor<fp16, [1, %u, 1, %u]> y = identity(x = y0)[name = string(\"id0\")];\n", H, S];
+                [mil appendString:@"  } -> (y);\n}\n"];
+            }
             id mod = nil; NSString *dir = nil;
             if (compileAndLoadCached(mil, wd, blob, mod, dir, true, &warmFfn)) {
                 NSError *err = nil;
@@ -972,12 +994,29 @@ struct AmxLayerJob {
 };
 
 struct AmxPrefillFfn {
-    static constexpr uint32_t AMX_DIM       = 4608;                               // 72 panels (12x6 exact symmetry!)
-    static constexpr uint32_t AMX_DIM_2S    = 6144;                               // 96 panels (12x8 exact symmetry, Big Dawg 2-step!)
-    static constexpr uint32_t AMX_OFF       = AneMuseFleet::STATIC_FFN_OFF - AMX_DIM; // 9216
-    static constexpr uint32_t AMX_OFF_2S    = AneMuseFleet::STATIC_FFN_OFF - AMX_DIM_2S; // 7680
-    static constexpr uint32_t AMX_OPROJ_DIM = 2560;                               // tail rows [4096..6655]
-    static constexpr uint32_t AMX_OPROJ_OFF = MUSE_H - AMX_OPROJ_DIM;             // 4096 (16KB page-aligned!)
+    // Runtime split (hardware profile). Stock M3 Max:
+    //   1-step (B=512): AMX_DIM 4608 (72 panels, 12x6 exact symmetry) at [9216..13824)
+    //   2-step (B=1024 Big Dawg): AMX_DIM_2S 6144 (96 panels, 12x8) at [7680..13824)
+    //   o_proj tail rows [4096..6655] (2560 rows, 16KB page-aligned).
+    // AMX_DIM / AMX_DIM_2S may be 0 (that pipeline then runs GPU + ANE only).
+    uint32_t AMX_DIM       = 4608;
+    uint32_t AMX_DIM_2S    = 6144;
+    uint32_t AMX_OFF       = 9216;
+    uint32_t AMX_OFF_2S    = 7680;
+    uint32_t AMX_OPROJ_DIM = 2560;
+    uint32_t AMX_OPROJ_OFF = MUSE_H - 2560;
+    uint32_t nWorkers      = 12;   // AMX GEMM worker threads (stock: 12 P-cores)
+
+    void configure(uint32_t amxDim, uint32_t amxDim2S, uint32_t staticFfnOff, uint32_t oprojDim, uint32_t workers) {
+        AMX_DIM       = amxDim;
+        AMX_DIM_2S    = amxDim2S;
+        AMX_OFF       = staticFfnOff - amxDim;
+        AMX_OFF_2S    = staticFfnOff - amxDim2S;
+        AMX_OPROJ_DIM = oprojDim;
+        AMX_OPROJ_OFF = MUSE_H - oprojDim;
+        nWorkers      = std::max(1u, workers);
+    }
+    uint32_t maxDim() const { return std::max(std::max(AMX_DIM, AMX_DIM_2S), 64u); }
 
     id<MTLSharedEvent> mtlEv = nil;
     MTLSharedEventListener *listener = nil;
@@ -1152,8 +1191,8 @@ struct AmxPrefillFfn {
 
     // FUSED L2-Blocked AMX_FMA16 Gate + Up + Vectorized vvexpf SwiGLU -> directly into ActP!
     static void amxFusedGateUpSwiGlu(const __fp16 *Xp, const __fp16 *Wgp, const __fp16 *Wup,
-                                     __fp16 *ActP, uint32_t M, uint32_t D, uint32_t K) {
-        const uint32_t nMB = (M + 31u) >> 5u, nNB = D >> 6u, nW = 12u;
+                                     __fp16 *ActP, uint32_t M, uint32_t D, uint32_t K, uint32_t nWorkers) {
+        const uint32_t nMB = (M + 31u) >> 5u, nNB = D >> 6u, nW = std::max(1u, std::min(nWorkers, nNB));
         dispatch_apply(nW, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
             uint32_t bn0 = (uint32_t)((wid * nNB) / nW), bn1 = (uint32_t)(((wid + 1) * nNB) / nW);
             alignas(128) float accG[32][64], accU[32][64], negG[2048], expG[2048];
@@ -1185,8 +1224,8 @@ struct AmxPrefillFfn {
     // L2-Blocked AMX_FMA16 GEMM (12 workers -> C[0..M-1, outColOff..outColOff+N-1] FP32)
     static void amxFma16GemmL2(const __fp16 *Ap, const __fp16 *Bp, float *C,
                                uint32_t M, uint32_t N, uint32_t K,
-                               uint32_t outStride, uint32_t outColOff) {
-        const uint32_t nMB = (M + 31u) >> 5u, nNB = N >> 6u, nW = 12u;
+                               uint32_t outStride, uint32_t outColOff, uint32_t nWorkers) {
+        const uint32_t nMB = (M + 31u) >> 5u, nNB = N >> 6u, nW = std::max(1u, std::min(nWorkers, nNB));
         dispatch_apply(nW, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t wid) {
             uint32_t bn0 = (uint32_t)((wid * nNB) / nW), bn1 = (uint32_t)(((wid + 1) * nNB) / nW);
             alignas(128) float acc[32][64];
@@ -1229,12 +1268,12 @@ struct AmxPrefillFfn {
         listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:eq];
         bAmxY = [dev newBufferWithLength:(size_t)maxB * MUSE_H * 4ULL options:MTLResourceStorageModeShared];
         uint32_t maxB32 = (maxB + 31u) & ~31u;
-        wgp.resize((size_t)AMX_DIM_2S * MUSE_H);
-        wup.resize((size_t)AMX_DIM_2S * MUSE_H);
-        wdp.resize((size_t)MUSE_H * AMX_DIM_2S);
+        wgp.resize((size_t)maxDim() * MUSE_H);
+        wup.resize((size_t)maxDim() * MUSE_H);
+        wdp.resize((size_t)MUSE_H * maxDim());
         wop.resize((size_t)AMX_OPROJ_DIM * (MUSE_HQ * MUSE_HD));
         xp.resize((size_t)maxB32 * MUSE_H);
-        actp.resize((size_t)maxB32 * AMX_DIM_2S);
+        actp.resize((size_t)maxB32 * maxDim());
         opXp.resize((size_t)maxB32 * (MUSE_HQ * MUSE_HD));
         ready = true;
         startWorker();
@@ -1259,8 +1298,8 @@ struct AmxPrefillFfn {
                     for (const auto &j : jobs) {
                         const auto &L = lmLayers[j.layer];
                         const uint32_t B = j.B;
-                        const uint32_t dim = (j.amxDim > 0u && j.amxDim <= AMX_DIM_2S) ? j.amxDim : AMX_DIM;
-                        const uint32_t off = AneMuseFleet::STATIC_FFN_OFF - dim;
+                        const uint32_t dim = (j.amxDim > 0u && j.amxDim <= maxDim()) ? j.amxDim : AMX_DIM;
+                        const uint32_t off = AMX_OFF + AMX_DIM - dim; // = static ANE offset - dim
 
                         // 1. 12-core NEON direct FQ4 -> AMX-packed FP16 (skipped on Micro-B in Big Dawg 2-step!)
                         if (!j.skipDequant) {
@@ -1278,7 +1317,7 @@ struct AmxPrefillFfn {
                             waitMtlEvent(mtlEv, listener, j.oProjWaitV);
                             auto to0 = std::chrono::steady_clock::now();
                             packF16RowMajorToAmx32(oInF16Ptr, opXp.data(), B, MUSE_HQ * MUSE_HD);
-                            amxFma16GemmL2(opXp.data(), wop.data(), projOutPtr, B, AMX_OPROJ_DIM, MUSE_HQ * MUSE_HD, MUSE_H, AMX_OPROJ_OFF);
+                            amxFma16GemmL2(opXp.data(), wop.data(), projOutPtr, B, AMX_OPROJ_DIM, MUSE_HQ * MUSE_HD, MUSE_H, AMX_OPROJ_OFF, nWorkers);
                             mtlEv.signaledValue = j.oProjDoneV;
                             auto dtoUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - to0).count();
@@ -1291,8 +1330,8 @@ struct AmxPrefillFfn {
                         waitMtlEvent(mtlEv, listener, j.gemmWaitV);
                         auto t0 = std::chrono::steady_clock::now();
                         packF16RowMajorToAmx32(xF16Ptr[j.xSlot & 1u], xp.data(), B, MUSE_H);
-                        amxFusedGateUpSwiGlu(xp.data(), wgp.data(), wup.data(), actp.data(), B, dim, MUSE_H);
-                        amxFma16GemmL2(actp.data(), wdp.data(), outY, B, MUSE_H, dim, MUSE_H, 0u);
+                        amxFusedGateUpSwiGlu(xp.data(), wgp.data(), wup.data(), actp.data(), B, dim, MUSE_H, nWorkers);
+                        amxFma16GemmL2(actp.data(), wdp.data(), outY, B, MUSE_H, dim, MUSE_H, 0u, nWorkers);
                         mtlEv.signaledValue = j.doneSigV;
 
                         auto dtUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1537,6 +1576,8 @@ struct MuseEngine {
     id<MTLComputePipelineState> pEmbed = nil, pScatterVis = nil, pRmsNorm = nil, pF32ToF16 = nil;
     id<MTLComputePipelineState> pFq4GemvB1 = nil, pFq4GemmB16 = nil, pFq4GemmB16Fast = nil, pFq4GemmB16Spk4 = nil;
     id<MTLComputePipelineState> pFq4GemmChunk = nil, pFq4GemmChunkFast = nil, pFq4GemmSmallM = nil, pFusedGuChunk = nil;
+    // Metal 4 tensor-op variants (M5+ GPU Neural Accelerators); nil unless the profile enables them.
+    id<MTLComputePipelineState> pFq4GemmChunkTops = nil, pFusedGuTops = nil, pFq4GemmB16Tops = nil;
     id<MTLComputePipelineState> pUnpackAne = nil, pAnePackX = nil, pAneAddY = nil;
     id<MTLComputePipelineState> pAnePackXCh = nil, pMergeAneAmx = nil, pAttnGateAneCh = nil;
     id<MTLComputePipelineState> pAnePackLmX = nil, pAneMergeLm = nil;
@@ -1627,6 +1668,35 @@ struct MuseEngine {
         void shutdown() { leave(); }
     } workInterval;
     id<MTLAccelerationStructure> rtBvh = nil;
+
+    // Hardware profile (chip detection + per-chip fabric tuning)
+    frank::ProfileChoice hw;
+    std::string hwProfileName; // --hw-profile (empty = auto / FRANKENSTEIN_HW_PROFILE)
+
+    void applyHwProfile() {
+        hw = frank::selectProfile(device, hwProfileName);
+        auto &p = hw.profile;
+        // Sanitize: ANE tiles 1..8 (x1536 ch), AMX slice multiple of 64 and leaves >= 2048 ch on the GPU.
+        p.museAneFfnTiles = std::max(1u, std::min(p.museAneFfnTiles, (uint32_t)AneMuseFleet::MAX_STATIC_TILES));
+        ane.ffnTiles = p.museAneFfnTiles;
+        uint32_t maxAmx = ane.staticFfnOff() > 2048u ? ane.staticFfnOff() - 2048u : 0u;
+        p.museAmxFfnDim   = std::min((p.museAmxFfnDim / 64u) * 64u, (maxAmx / 64u) * 64u);
+        p.museAmxFfnDim2S = std::min((p.museAmxFfnDim2S / 64u) * 64u, (maxAmx / 64u) * 64u);
+        p.museAmxOprojDim = std::min((p.museAmxOprojDim / 64u) * 64u, MUSE_H - 1024u);
+        // 1-step AMX needs both its FFN slice and the o_proj split; 2-step uses only its FFN slice.
+        if (p.museAmxFfnDim == 0u || p.museAmxOprojDim == 0u) { p.museAmxFfnDim = 0u; p.museAmxOprojDim = 0u; }
+        if (p.museAmxFfnDim == 0u && p.museAmxFfnDim2S == 0u) useAmx = false;
+        if (!p.museTwoStep) useTwoStep = false;
+        amxFfn.configure(p.museAmxFfnDim, p.museAmxFfnDim2S, ane.staticFfnOff(), p.museAmxOprojDim, p.amxWorkers);
+        frank::logProfile(hw, "Muse");
+        fprintf(stderr, "[Muse HW] prefill split: GPU ffn [0..%u) | AMX ffn [%u..%u) x%u workers | ANE ffn [%u..%u) %u tiles | "
+                        "o_proj GPU [0..%u) AMX [%u..%u) | fabrics engage at B>=%u | tensor-ops=%s\n",
+                amxFfn.AMX_OFF, amxFfn.AMX_OFF, ane.staticFfnOff(), amxFfn.nWorkers, ane.staticFfnOff(), MUSE_I, ane.ffnTiles,
+                amxFfn.AMX_OPROJ_OFF, amxFfn.AMX_OPROJ_OFF, MUSE_H, p.museFabricMinB, p.museTensorOps ? "on" : "off");
+        fprintf(stderr, "[Muse HW] 2-step B=1024 (daemon): %s | GPU ffn [0..%u) | AMX ffn [%u..%u) | ANE ffn [%u..%u)\n",
+                useTwoStep ? "on" : "off", (useAmx && amxFfn.AMX_DIM_2S) ? amxFfn.AMX_OFF_2S : ane.staticFfnOff(),
+                amxFfn.AMX_OFF_2S, ane.staticFfnOff(), ane.staticFfnOff(), MUSE_I);
+    }
     double rtBvhMb = 0.0;
     uint32_t rtBvhBlocks = 0;
 
@@ -1736,9 +1806,9 @@ struct MuseEngine {
         fflush(stdout);
     }
 
-    id<MTLComputePipelineState> makePSO(const char *fn) {
+    id<MTLComputePipelineState> makePSO(const char *fn, bool optional = false) {
         id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithUTF8String:fn]];
-        if (!f) { fprintf(stderr, "[Muse] Missing kernel function: %s\n", fn); return nil; }
+        if (!f) { if (!optional) fprintf(stderr, "[Muse] Missing kernel function: %s\n", fn); return nil; }
         NSError *err = nil;
         id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:f error:&err];
         if (!p || err) { fprintf(stderr, "[Muse] PSO error %s: %s\n", fn, err.localizedDescription.UTF8String); return nil; }
@@ -1768,6 +1838,7 @@ struct MuseEngine {
         if (daemonMode) bootProgress(5, "INIT_METAL_DEVICE_AND_PIPELINES");
         device = MTLCreateSystemDefaultDevice();
         if (!device) { fprintf(stderr, "[Muse] No Metal device\n"); return false; }
+        applyHwProfile();
         queue = [device newCommandQueue];
         NSError *err = nil;
         library = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]] error:&err];
@@ -1785,6 +1856,13 @@ struct MuseEngine {
         pFq4GemmChunkFast = makePSO("k_muse_fq4_gemm_chunk_fast");
         pFq4GemmSmallM  = makePSO("k_muse_fq4_gemm_small_m");
         pFusedGuChunk   = makePSO("k_muse_fq4_gate_up_swiglu_chunk");
+        if (hw.profile.museTensorOps) {
+            pFq4GemmChunkTops = makePSO("k_muse_fq4_gemm_chunk_tops", true);
+            pFusedGuTops      = makePSO("k_muse_fq4_gate_up_swiglu_tops_32", true);
+            pFq4GemmB16Tops   = makePSO("k_muse_fq4_gemm_b16_tops", true);
+            fprintf(stderr, "[Muse HW] Metal 4 tensor-op GEMMs: %s\n",
+                    (pFq4GemmChunkTops && pFusedGuTops && pFq4GemmB16Tops) ? "ENABLED (GPU Neural Accelerators)" : "unavailable in metallib -> simdgroup_matrix");
+        }
         pUnpackAne      = makePSO("k_muse_unpack_fq4_ane");
         pAnePackX       = makePSO("k_muse_ane_pack_x");
         pAneAddY        = makePSO("k_muse_ane_add_y");
@@ -2104,7 +2182,7 @@ struct MuseEngine {
         }
         workInterval.init(4.0);
 
-        // Init Fabric 4b: Undocumented Raw Apple Silicon AMX_FMA16 (D=4608 1-step / D=6144 Big Dawg 2-step!)
+        // Init Fabric 4b: Undocumented Raw Apple Silicon AMX_FMA16 (profile-sized 1-step / Big Dawg 2-step FFN slices + split O_proj)
         if (useFrankenstein && useAmx) {
             amxFfn.init(device, bNormF16, bNormF16B, bAttnGatedF16, bProjOut, shards, lmLayers, MAX_B);
         }
@@ -2159,7 +2237,8 @@ struct MuseEngine {
                 hasVision ? "50L-ViT-G/14" : "OFF",
                 hasDFlash ? "5L-B16+AMX" : "OFF",
                 ane.activeModels.load(),
-                amxFfn.ready ? "2xAMX-FMA16-D6144-2S" : "OFF",
+                amxFfn.ready ? ("AMX-FMA16-D" + std::to_string(amxFfn.AMX_DIM) + "/" + std::to_string(amxFfn.AMX_DIM_2S) + "-2S+O"
+                                + std::to_string(amxFfn.AMX_OPROJ_DIM) + "x" + std::to_string(amxFfn.nWorkers) + "w").c_str() : "OFF",
                 useTwoStep ? "ON(1024-2S+BQ8-Log2)" : "OFF",
                 useDiskCache ? "ON" : "OFF");
         return true;
@@ -2188,7 +2267,20 @@ struct MuseEngine {
             [enc setBuffer:shOff   offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((rowCount + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (B <= 16u) {
-            if (B == 16u && postOp == 0u && (rowCount % 16u == 0u) && pFq4GemmB16Fast) {
+            if (pFq4GemmB16Tops && rowCount >= 4096u && (rowCount % 64u == 0u) && ((((kLimit > 0u) ? kLimit : w.K) % 32u) == 0u)) {
+                // M5 tensor ops (DFlash-2 verify, multi-slot decode). M5 Pro, B=16, K=6656:
+                // 4096 rows 1.32x, 6656 rows 1.62x, 19968 rows 1.35x the simdgroup B16 kernel;
+                // below 4096 rows (K/V proj) too few threadgroups -> stock kernel is faster.
+                [enc setComputePipelineState:pFq4GemmB16Tops];
+                [enc setBuffer:shPack  offset:0 atIndex:0];
+                [enc setBuffer:xF16    offset:0 atIndex:1];
+                [enc setBuffer:yF32    offset:0 atIndex:2];
+                [enc setBuffer:(yF16 ? yF16 : yF32) offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setBuffer:shScale offset:0 atIndex:5];
+                [enc setBuffer:shOff   offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(rowCount / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (B == 16u && postOp == 0u && (rowCount % 16u == 0u) && pFq4GemmB16Fast) {
                 [enc setComputePipelineState:pFq4GemmB16Fast];
                 [enc setBuffer:shPack  offset:0 atIndex:0];
                 [enc setBuffer:xF16    offset:0 atIndex:1];
@@ -2220,6 +2312,17 @@ struct MuseEngine {
                 [enc dispatchThreadgroups:MTLSizeMake((rowCount + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
             tmuOpsAccum.fetch_add((uint64_t)rowCount * (w.K / 2u), std::memory_order_relaxed);
+        } else if ((rowCount % 64u == 0u) && postOp == 0u && pFq4GemmChunkTops &&   // M5 tensor ops: any B > 16, beats small-M 2x at 256 rows
+                   ((((kLimit > 0u) ? kLimit : w.K) % 32u) == 0u)) {
+            [enc setComputePipelineState:pFq4GemmChunkTops];
+            [enc setBuffer:shPack  offset:0 atIndex:0];
+            [enc setBuffer:xF16    offset:0 atIndex:1];
+            [enc setBuffer:yF32    offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc setBuffer:shScale offset:0 atIndex:4];
+            [enc setBuffer:shOff   offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(rowCount / 64u, (B + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            tmuOpsAccum.fetch_add((uint64_t)rowCount * (w.K / 2u) * ((B + 63u) / 64u), std::memory_order_relaxed);
         } else if (rowCount <= 512u && (rowCount % 16u == 0u) && postOp == 0u && pFq4GemmSmallM) {
             [enc setComputePipelineState:pFq4GemmSmallM];
             [enc setBuffer:shPack  offset:0 atIndex:0];
@@ -2264,7 +2367,8 @@ struct MuseEngine {
             wu.packOff, wu.scaleOff, wu.offOff,
             B, wg.K, rowStart, rowCount, outStride
         };
-        [enc setComputePipelineState:pFusedGuChunk];
+        bool tops = (pFusedGuTops != nil) && (wg.K % 32u == 0u);
+        [enc setComputePipelineState:(tops ? pFusedGuTops : pFusedGuChunk)];
         [enc setBuffer:shards[wg.shardIdx].mtlBuf      offset:0 atIndex:0];
         [enc setBuffer:shards[wg.scaleShardIdx].mtlBuf offset:0 atIndex:1];
         [enc setBuffer:shards[wg.offShardIdx].mtlBuf   offset:0 atIndex:2];
@@ -2801,7 +2905,7 @@ struct MuseEngine {
         uint32_t globSplits = (B <= 16u && maxPos >= 2048u)
             ? (doSparseGlob ? 8u : std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(4u, (maxPos + 4095u) / 4096u)))
             : 1u;
-        bool canStat512  = (useFrankenstein && useAne && useStaticAne && B >= 320u && B <= AneMuseFleet::PREFILL_S512);
+        bool canStat512  = (useFrankenstein && useAne && useStaticAne && B >= hw.profile.museFabricMinB && B <= AneMuseFleet::PREFILL_S512);
         bool doDynFfn512 = (useFrankenstein && useAne && B >= 320u && B <= AneMuseFleet::PREFILL_S512 && ane.ffn512Ready);
         bool doDynFfn256 = (useFrankenstein && useAne && !doDynFfn512 && B >= 192u && B <= AneMuseFleet::PREFILL_S256 && ane.ffn256Ready);
         bool doAneLmHead = (useFrankenstein && useAne && computeLogits && ane.lmReady);
@@ -2973,7 +3077,7 @@ struct MuseEngine {
 
             bool useStatFfnL  = (canStat512 && ane.staticFfnReady[il].load(std::memory_order_acquire) && pAnePackXCh && pMergeAneAmx);
             bool useStatGateL = (canStat512 && ane.staticGateReady[il].load(std::memory_order_acquire) && pAnePackXCh && pAttnGateAneCh);
-            bool useAmxL      = (useStatFfnL && useAmx && amxFfn.ready);
+            bool useAmxL      = (useStatFfnL && useAmx && amxFfn.ready && amxFfn.AMX_DIM > 0u);
             bool useDynAneL   = (!useStatFfnL && (doDynFfn512 || doDynFfn256));
 
             // Fire CPU AMX 12-core NEON dequant right at start of Attention (2.76ms hidden behind Attention!)
@@ -3292,7 +3396,7 @@ struct MuseEngine {
                 amxODoneV = ++amxFfn.evCounter;
                 [cb encodeSignalEvent:amxFfn.mtlEv value:amxOWaitV];
                 enc = [cb computeCommandEncoder];
-                encodeFq4Mat(enc, L.oProj, bAttnGatedF32, bAttnGatedF16, bProjOut, nil, B, 0, AmxPrefillFfn::AMX_OPROJ_OFF, MUSE_H, 0, 0);
+                encodeFq4Mat(enc, L.oProj, bAttnGatedF32, bAttnGatedF16, bProjOut, nil, B, 0, amxFfn.AMX_OPROJ_OFF, MUSE_H, 0, 0);
                 [enc endEncoding];
                 [cb encodeWaitForEvent:amxFfn.mtlEv value:amxODoneV];
                 enc = [cb computeCommandEncoder];
@@ -3312,7 +3416,7 @@ struct MuseEngine {
             //     - 16c 4-Tile ANE   : ch [13824 .. 19967]  (6,144 ch, 4x1536 SRAM-resident,    14.2ms)
             // =========================================================================
             uint32_t gpuFfnRows = MUSE_I;
-            if (useStatFfnL)     gpuFfnRows = useAmxL ? AmxPrefillFfn::AMX_OFF : AneMuseFleet::STATIC_FFN_OFF;
+            if (useStatFfnL)     gpuFfnRows = useAmxL ? amxFfn.AMX_OFF : ane.staticFfnOff();
             else if (useDynAneL) gpuFfnRows = MUSE_I - AneMuseFleet::FFN_SLICE_DIM;
 
             uint64_t ffnSigV = 0, amxDoneV = 0;
@@ -3746,17 +3850,21 @@ struct MuseEngine {
             encodeRmsNorm(enc, hBuf, L.preFfnNorm, bNormF32, norm16Buf, HB, MUSE_H, 1u, MUSE_RMS_EPS, true, false);
         };
 
-        // Helper: Join ANE + AMX FFN into projBuf + PostFfnNorm + Residual -> hBuf
+        // AMX share of the 2-step FFN comes from the hardware profile; with AMX_DIM_2S == 0
+        // (e.g. M5 tensor-op GPUs) the pipeline runs GPU + ANE only.
+        const bool use2sAmx = useAmx && amxFfn.ready && amxFfn.AMX_DIM_2S > 0u;
+
+        // Helper: Join ANE (+ AMX) FFN into projBuf + PostFfnNorm + Residual -> hBuf
         auto encodeJoinFfn = [&](uint32_t joinLayer, uint64_t aneWaitVal, uint64_t amxWaitVal,
                                  id<MTLBuffer> projBuf, id<MTLBuffer> hBuf) {
             [enc endEncoding];
             [cb encodeWaitForEvent:ane.mtlEv value:aneWaitVal];
-            [cb encodeWaitForEvent:amxFfn.mtlEv value:amxWaitVal];
+            if (use2sAmx) [cb encodeWaitForEvent:amxFfn.mtlEv value:amxWaitVal];
             enc = [cb computeCommandEncoder];
-            uint32_t S = AneMuseFleet::PREFILL_S512, H = MUSE_H, hasA = 1u, bSz = HB;
+            uint32_t S = AneMuseFleet::PREFILL_S512, H = MUSE_H, hasA = use2sAmx ? 1u : 0u, bSz = HB;
             [enc setComputePipelineState:pMergeAneAmx];
             [enc setBuffer:ane.bStatFfnY offset:0 atIndex:0];
-            [enc setBuffer:amxFfn.bAmxY  offset:0 atIndex:1];
+            [enc setBuffer:(use2sAmx ? amxFfn.bAmxY : projBuf) offset:0 atIndex:1];
             [enc setBuffer:projBuf       offset:0 atIndex:2];
             [enc setBytes:&bSz  length:4 atIndex:3];
             [enc setBytes:&S    length:4 atIndex:4];
@@ -3766,8 +3874,8 @@ struct MuseEngine {
             encodeRmsNorm(enc, projBuf, lmLayers[joinLayer].postFfnNorm, hBuf, nil, HB, MUSE_H, 1u, MUSE_POST_EPS, false, true);
         };
 
-        // Helper: Launch 3-Way FFN (ANE 6,144 + AMX 6,144 + GPU 7,680) without waiting for ANE/AMX yet!
-        const uint32_t gpuFfnRows2S = AmxPrefillFfn::AMX_OFF_2S; // 7,680 ch!
+        // Helper: Launch 3-Way FFN (stock: ANE 6,144 + AMX 6,144 + GPU 7,680) without waiting for ANE/AMX yet!
+        const uint32_t gpuFfnRows2S = use2sAmx ? amxFfn.AMX_OFF_2S : ane.staticFfnOff(); // stock 7,680 ch
         auto encodeLaunchFfn = [&](uint32_t il, uint32_t xSlot, bool skipDeq,
                                    id<MTLBuffer> norm16Buf, id<MTLBuffer> projBuf,
                                    uint64_t &outAneSig, uint64_t &outAmxSig) {
@@ -3787,10 +3895,13 @@ struct MuseEngine {
             [cb encodeSignalEvent:ane.mtlEv value:aneW];
             aneJobs.push_back({ ANE_MUSE_STATIC_FFN_512, il, aneW, outAneSig });
 
-            uint64_t amxW = ++amxFfn.evCounter;
-            outAmxSig     = ++amxFfn.evCounter;
-            [cb encodeSignalEvent:amxFfn.mtlEv value:amxW];
-            amxJobs.push_back({ il, HB, 0ULL, 0ULL, 0ULL, amxW, outAmxSig, AmxPrefillFfn::AMX_DIM_2S, xSlot, skipDeq });
+            outAmxSig = 0ULL;
+            if (use2sAmx) {
+                uint64_t amxW = ++amxFfn.evCounter;
+                outAmxSig     = ++amxFfn.evCounter;
+                [cb encodeSignalEvent:amxFfn.mtlEv value:amxW];
+                amxJobs.push_back({ il, HB, 0ULL, 0ULL, 0ULL, amxW, outAmxSig, amxFfn.AMX_DIM_2S, xSlot, skipDeq });
+            }
 
             enc = [cb computeCommandEncoder];
             encodeFusedGateUpSwiGlu(enc, L.mlpGate, L.mlpUp, norm16Buf, bFfnActF16, HB, 0u, gpuFfnRows2S, MUSE_I);
@@ -4368,8 +4479,8 @@ struct MuseEngine {
             maxSlotPos = std::max(maxSlotPos, s.pos);
         }
         bool busy = (strcmp(phase, "IDLE") != 0 && strcmp(phase, "BOOT") != 0);
-        double bwUtil = (lastGpuBw / 380.0) * 100.0;
-        double tfUtil = (lastGpuTflops / 14.3) * 100.0; // Apple M3 Max 40-core GPU peak = 14.3 TFLOP/s!
+        double bwUtil = (lastGpuBw / hw.profile.memBwGBs) * 100.0;
+        double tfUtil = (lastGpuTflops / hw.profile.gpuPeakTflops) * 100.0; // per-chip GPU peak from the hardware profile
         double gpuUtil = busy ? std::min(100.0, std::max(bwUtil, tfUtil)) : 0.0;
         double tmuUtil = busy ? std::min(100.0, tmuGops / 40.0 * 100.0) : 0.0;
         double amxUtil = busy ? std::min(100.0, ((double)dAmxU / (dtSec * 1e6)) * 100.0) : 0.0;
@@ -5031,8 +5142,11 @@ struct MuseEngine {
 
         bootProgress(100, "ONLINE_6_FABRIC_MUSE_1_5");
         printf("READY {\"max_ctx\":%u,\"max_slots\":%u,\"kv_quant\":\"fq4_gs32\",\"ane_models\":%d,"
-               "\"mem_engine_gb\":%.2f,\"mem_kv_gb\":%.2f,\"ssd_offload_gb\":0.00,\"fpga_peak_tbitops\":230.0}\n",
-               maxCtx, maxSlots, ane.activeModels.load(), std::max(memEngineGb, physFootprintGb()), memKvGb);
+               "\"mem_engine_gb\":%.2f,\"mem_kv_gb\":%.2f,\"ssd_offload_gb\":0.00,\"fpga_peak_tbitops\":230.0,"
+               "\"hw_chip\":\"%s\",\"hw_profile\":\"%s\",\"gpu_cores\":%u,\"tensor_ops\":%s,\"amx\":%s}\n",
+               maxCtx, maxSlots, ane.activeModels.load(), std::max(memEngineGb, physFootprintGb()), memKvGb,
+               hw.hw.chip.c_str(), hw.profile.name.c_str(), hw.hw.gpuCores, pFq4GemmChunkTops ? "true" : "false",
+               (useAmx && amxFfn.ready) ? "true" : "false");
         fflush(stdout);
 
         double lastTelemEmit = nowMs();
@@ -5229,7 +5343,8 @@ struct MuseEngine {
             if (pfSlot >= 0) {
                 auto &s = slots[pfSlot];
                 uint32_t rem = (uint32_t)(s.promptToks.size() - s.prefillDone);
-                bool canTwoStep = (useFrankenstein && useTwoStep && useAne && useStaticAne && useAmx && amxFfn.ready &&
+                bool canTwoStep = (useFrankenstein && useTwoStep && useAne && useStaticAne &&
+                                   (!(useAmx && amxFfn.AMX_DIM_2S > 0u) || amxFfn.ready) &&
                                    chunkSize == 512u && rem >= 1024u && pAnePackXCh && pMergeAneAmx && pFusedGuChunk &&
                                    pAttnSwaGqa16Bq8 && pAttnGlobGqa16Bq8 && pAttnGlobSparseBq8);
                 if (canTwoStep) {
@@ -5744,6 +5859,7 @@ int main(int argc, char **argv) {
             else if (a == "--wait-ane") eng.syncStaticAne = true;
             else if (a == "--no-amx") eng.useAmx = false;
             else if (a == "--no-sparse-attn") eng.useSparseAttn = false;
+            else if (a == "--hw-profile" && i + 1 < argc) eng.hwProfileName = argv[++i];
             else if (a == "--no-last-layer-tail") eng.useLastLayerTail = false;
             else if (a == "--test-parity") dumpParity = true;
             else if (a == "--test-clone") cloneTest = true;
