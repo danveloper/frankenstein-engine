@@ -7442,3 +7442,459 @@ kernel void k_qsa_idx_update_q8_b8(device const float* idxQK         [[buffer(0)
         }
     }
 }
+
+// ============================================================================
+// 23. Yukon Overdrive Kernels:
+//     (A) Draft-Only Q4_0 LM-Head Vocab Shortlist (49,152 leading + special + dynamic IDs)
+//         -> ~5x less DRAM traffic on every MTP draft step, 100% exact target verify!
+//     (B) Deferred Gated DeltaNet State + Register Tape Replay (B=1..4 & B=1..8)
+//         -> Eliminates 180-360 MiB/step of discarded FP32 rollback snapshots (0-ULP identical!)
+// ============================================================================
+
+struct Q4ShortlistParams {
+    uint leadRows;   // e.g. 49152
+    uint totalRows;  // leadRows + nTail
+    uint K;          // 2048
+    uint B;          // 1..4
+};
+
+kernel void k_q4_gemv_shortlist(device const uint4* Wq         [[buffer(0)]],
+                                device const half* Ws          [[buffer(1)]],
+                                device const float4* X         [[buffer(2)]],
+                                device float* Y                [[buffer(3)]],
+                                device const uint* tailIds     [[buffer(4)]],
+                                constant Q4ShortlistParams& p  [[buffer(5)]],
+                                texture1d<half, access::read> lut [[texture(0)]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint sg   [[simdgroup_index_in_threadgroup]],
+                                uint tg   [[threadgroup_position_in_grid]]) {
+    uint outIdx = tg * 8u + sg;
+    if (outIdx >= p.totalRows) return;
+    uint row = (outIdx < p.leadRows) ? outIdx : tailIds[outIdx - p.leadRows];
+    uint Kb = p.K >> 5u;
+    device const uint4* rowW = Wq + (ulong)row * (ulong)Kb;
+    device const half*  rowS = Ws + (ulong)row * (ulong)Kb;
+
+    float acc = 0.0f;
+    for (uint b = lane; b < Kb; b += 32u) {
+        float sc = float(rowS[b]);
+        acc += q4_block_dot_f4(rowW[b], X + b * 8u) * sc;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) Y[outIdx] = acc;
+}
+
+kernel void k_q4_gemv_b_shortlist(device const uint4* Wq         [[buffer(0)]],
+                                  device const half* Ws          [[buffer(1)]],
+                                  device const half4* Xh         [[buffer(2)]],
+                                  device float* Y                [[buffer(3)]],
+                                  device const uint* tailIds     [[buffer(4)]],
+                                  constant Q4ShortlistParams& p  [[buffer(5)]],
+                                  texture1d<half, access::read> lut [[texture(0)]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg   [[simdgroup_index_in_threadgroup]],
+                                  uint tg   [[threadgroup_position_in_grid]]) {
+    uint outIdx = tg * 8u + sg;
+    if (outIdx >= p.totalRows) return;
+    uint row = (outIdx < p.leadRows) ? outIdx : tailIds[outIdx - p.leadRows];
+    uint Kb = p.K >> 5u;
+    device const uint4* rowW = Wq + (ulong)row * (ulong)Kb;
+    device const half*  rowS = Ws + (ulong)row * (ulong)Kb;
+
+    float4 acc = float4(0.0f);
+    for (uint b = lane; b < Kb; b += 32u) {
+        float sc = float(rowS[b]);
+        half4 blk = mxfp4_block_dot_h4(rowW[b], Xh + b * 32u, lut);
+        acc += float4(blk) * sc;
+    }
+    float4 v = simd_sum(acc);
+    if (lane == 0u) {
+        uint st = p.totalRows;
+        Y[outIdx] = v.x;
+        if (p.B > 1u) Y[st + outIdx] = v.y;
+        if (p.B > 2u) Y[2u * st + outIdx] = v.z;
+        if (p.B > 3u) Y[3u * st + outIdx] = v.w;
+    }
+}
+
+kernel void k_argmax_stage2_shortlist(device const float* blockMax [[buffer(0)]],
+                                      device const uint* blockIdx  [[buffer(1)]],
+                                      device const uint* tailIds   [[buffer(2)]],
+                                      device uint* outToken        [[buffer(3)]],
+                                      constant uint& leadRows      [[buffer(4)]],
+                                      uint tid [[thread_position_in_threadgroup]]) {
+    threadgroup float smVal[8];
+    threadgroup uint  smIdx[8];
+    float bestV = blockMax[tid];
+    uint  bestI = blockIdx[tid];
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(bestV, off);
+        uint  oi = simd_shuffle_down(bestI, off);
+        if (ov > bestV) { bestV = ov; bestI = oi; }
+    }
+    if ((tid & 31u) == 0u) { smVal[tid >> 5u] = bestV; smIdx[tid >> 5u] = bestI; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = smVal[0]; uint bi = smIdx[0];
+        for (uint k = 1u; k < 8u; ++k) if (smVal[k] > bv) { bv = smVal[k]; bi = smIdx[k]; }
+        outToken[0] = (bi < leadRows) ? bi : tailIds[bi - leadRows];
+    }
+}
+
+kernel void k_argmax_stage2_b_shortlist(device const float* blockMax [[buffer(0)]],
+                                        device const uint* blockIdx  [[buffer(1)]],
+                                        device const uint* tailIds   [[buffer(2)]],
+                                        device uint* outTokens       [[buffer(3)]],
+                                        constant uint& leadRows      [[buffer(4)]],
+                                        uint tid [[thread_position_in_threadgroup]],
+                                        uint t   [[threadgroup_position_in_grid]]) {
+    threadgroup float smVal[8];
+    threadgroup uint  smIdx[8];
+    float bestV = blockMax[t * 256u + tid];
+    uint  bestI = blockIdx[t * 256u + tid];
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(bestV, off);
+        uint  oi = simd_shuffle_down(bestI, off);
+        if (ov > bestV) { bestV = ov; bestI = oi; }
+    }
+    if ((tid & 31u) == 0u) { smVal[tid >> 5u] = bestV; smIdx[tid >> 5u] = bestI; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = smVal[0]; uint bi = smIdx[0];
+        for (uint k = 1u; k < 8u; ++k) if (smVal[k] > bv) { bv = smVal[k]; bi = smIdx[k]; }
+        outTokens[t] = (bi < leadRows) ? bi : tailIds[bi - leadRows];
+    }
+}
+
+struct DeltaNetDeferredParams {
+    ulong aLogByteOff;
+    ulong dtBiasByteOff;
+    ulong normWByteOff;
+    float eps;
+    uint  B;
+    uint  inSlot;
+    uint  outSlotFinal;
+    uint  writeTape;      // 1 during speculative verify (B >= 2)
+    uint  prevBaseSlot;   // valid when prevReplayKeep > 0
+    uint  prevReplayKeep; // 0..7
+    uint  pad0;
+    uint  pad1;
+};
+
+struct DeltaNetFlushParams {
+    uint baseSlot;
+    uint dstSlot;
+    uint replayKeep;
+    uint pad;
+};
+
+// Standalone tape materializer (only called when switching out of decode to snapshot/prefill/save)
+kernel void k_deltanet_tape_flush(device float* recStates             [[buffer(0)]],
+                                  device const float* tape            [[buffer(1)]], // [8, 32, 260]
+                                  constant DeltaNetFlushParams& p     [[buffer(2)]],
+                                  uint tid [[thread_position_in_threadgroup]],
+                                  uint h   [[threadgroup_position_in_grid]]) {
+    threadgroup float kSh[128];
+    threadgroup float colRed[4][128];
+    uint j = tid & 127u;
+    uint c = tid >> 7u;
+    uint iBase = c * 32u;
+
+    device const float* Sin = recStates + ((ulong)p.baseSlot * 32ul + (ulong)h) * 16384ul;
+    float sReg[32];
+    for (uint r = 0u; r < 32u; ++r) sReg[r] = Sin[(iBase + r) * 128u + j];
+
+    for (uint rt = 0u; rt < p.replayKeep; ++rt) {
+        device const float* tp = tape + ((ulong)rt * 32ul + (ulong)h) * 260ul;
+        float rDec  = tp[256];
+        float rBeta = tp[257];
+        if (c == 0u) kSh[j] = tp[j];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float kvPart = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s = sReg[r] * rDec;
+            sReg[r] = s;
+            kvPart += s * kSh[iBase + r];
+        }
+        colRed[c][j] = kvPart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+        float delta = (tp[128u + j] - kvMem) * rBeta;
+        for (uint r = 0u; r < 32u; ++r) sReg[r] += kSh[iBase + r] * delta;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float* Sout = recStates + ((ulong)p.dstSlot * 32ul + (ulong)h) * 16384ul;
+    for (uint r = 0u; r < 32u; ++r) Sout[(iBase + r) * 128u + j] = sReg[r];
+}
+
+// Deferred-state DeltaNet B=1..4 kernel: writes ONLY final state + tiny 260-float/head tape!
+// If prevReplayKeep > 0, replays previous accepted prefix directly in registers (0-ULP identical)!
+kernel void k_deltanet_step_b_deferred(device const float* mixedQKV         [[buffer(0)]], // [B * 8192]
+                                       device const float* zBuf             [[buffer(1)]], // [B * 4096]
+                                       device const float* aBuf             [[buffer(2)]], // [B * 32]
+                                       device const float* bBuf             [[buffer(3)]], // [B * 32]
+                                       device float* recStates              [[buffer(4)]], // [8 * 32 * 16384]
+                                       device const uchar* shard            [[buffer(5)]],
+                                       device half4* coreOutH4              [[buffer(6)]], // [4096] half4
+                                       device float* tape                   [[buffer(7)]], // [8 * 32 * 260]
+                                       constant DeltaNetDeferredParams& p   [[buffer(8)]],
+                                       uint tid [[thread_position_in_threadgroup]],
+                                       uint h   [[threadgroup_position_in_grid]]) {
+    threadgroup float qSh[128];
+    threadgroup float kSh[128];
+    threadgroup float redQ[4];
+    threadgroup float redK[4];
+    threadgroup float colRed[4][128];
+
+    uint j = tid & 127u;
+    uint c = tid >> 7u;
+    uint kh = h >> 1u;
+    uint iBase = c * 32u;
+
+    float aLog = bf16_to_f32(((device const ushort*)(shard + p.aLogByteOff))[h]);
+    float dtB  = bf16_to_f32(((device const ushort*)(shard + p.dtBiasByteOff))[h]);
+    float nw   = (c == 0u) ? bf16_to_f32(((device const ushort*)(shard + p.normWByteOff))[j]) : 0.0f;
+
+    uint loadSlot = (p.prevReplayKeep > 0u) ? p.prevBaseSlot : p.inSlot;
+    device const float* Sin = recStates + ((ulong)loadSlot * 32ul + (ulong)h) * 16384ul;
+    float sReg[32];
+    for (uint r = 0u; r < 32u; ++r) sReg[r] = Sin[(iBase + r) * 128u + j];
+
+    // Lazy register replay of prior partial-accept prefix (0 extra launches, 0-ULP exact!)
+    if (p.prevReplayKeep > 0u) {
+        for (uint rt = 0u; rt < p.prevReplayKeep; ++rt) {
+            device const float* tp = tape + ((ulong)rt * 32ul + (ulong)h) * 260ul;
+            float rDec  = tp[256];
+            float rBeta = tp[257];
+            if (c == 0u) kSh[j] = tp[j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float kvPart = 0.0f;
+            for (uint r = 0u; r < 32u; ++r) {
+                float s = sReg[r] * rDec;
+                sReg[r] = s;
+                kvPart += s * kSh[iBase + r];
+            }
+            colRed[c][j] = kvPart;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+            float delta = (tp[128u + j] - kvMem) * rBeta;
+            for (uint r = 0u; r < 32u; ++r) sReg[r] += kSh[iBase + r] * delta;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // Materialize inSlot so if THIS window also partially accepts, inSlot is a clean base!
+        if (p.writeTape != 0u) {
+            device float* Sbase = recStates + ((ulong)p.inSlot * 32ul + (ulong)h) * 16384ul;
+            for (uint r = 0u; r < 32u; ++r) Sbase[(iBase + r) * 128u + j] = sReg[r];
+        }
+    }
+
+    half4 outPacked = half4(0.0h);
+
+    for (uint t = 0u; t < p.B; ++t) {
+        device const float* qkvT = mixedQKV + t * 8192u;
+        float qv = 0.0f, kv = 0.0f;
+        if (c == 0u) {
+            qv = qkvT[kh * 128u + j];
+            kv = qkvT[2048u + kh * 128u + j];
+            float qSq = simd_sum(qv * qv);
+            float kSq = simd_sum(kv * kv);
+            if ((j & 31u) == 0u) { redQ[j >> 5u] = qSq; redK[j >> 5u] = kSq; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) {
+            float qInv = rsqrt(redQ[0] + redQ[1] + redQ[2] + redQ[3] + 1e-6f) * rsqrt(128.0f);
+            float kInv = rsqrt(redK[0] + redK[1] + redK[2] + redK[3] + 1e-6f);
+            qSh[j] = qv * qInv;
+            kSh[j] = kv * kInv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float g    = -exp(aLog) * softplus_f32(aBuf[t * 32u + h] + dtB);
+        float dec  = exp(g);
+        float beta = sigmoid_f32(bBuf[t * 32u + h]);
+
+        float kvPart = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s = sReg[r] * dec;
+            sReg[r] = s;
+            kvPart += s * kSh[iBase + r];
+        }
+        colRed[c][j] = kvPart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+        float vv = qkvT[4096u + h * 128u + j];
+        float delta = (vv - kvMem) * beta;
+
+        // Record tiny 1 KiB/head tape for t < B-1 (needed only if partial accept happens!)
+        if (p.writeTape != 0u && t + 1u < p.B && c == 0u) {
+            device float* tp = tape + ((ulong)t * 32ul + (ulong)h) * 260ul;
+            tp[j] = kSh[j];
+            tp[128u + j] = vv;
+            if (j == 0u) { tp[256] = dec; tp[257] = beta; }
+        }
+
+        float outPart = 0.0f;
+        bool doWrite = (t + 1u == p.B);
+        device float* Sout = recStates + ((ulong)p.outSlotFinal * 32ul + (ulong)h) * 16384ul;
+        for (uint r = 0u; r < 32u; ++r) {
+            float sNew = sReg[r] + kSh[iBase + r] * delta;
+            sReg[r] = sNew;
+            if (doWrite) Sout[(iBase + r) * 128u + j] = sNew;
+            outPart += sNew * qSh[iBase + r];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        colRed[c][j] = outPart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float outJ = 0.0f;
+        if (c == 0u) {
+            outJ = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+            float oSq = simd_sum(outJ * outJ);
+            if ((j & 31u) == 0u) redQ[j >> 5u] = oSq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) {
+            float invRms = rsqrt((redQ[0] + redQ[1] + redQ[2] + redQ[3]) / 128.0f + p.eps);
+            float zv = zBuf[t * 4096u + h * 128u + j];
+            half val = half((outJ * invRms * nw) * sigmoid_f32(zv));
+            if (t == 0u) outPacked.x = val;
+            else if (t == 1u) outPacked.y = val;
+            else if (t == 2u) outPacked.z = val;
+            else outPacked.w = val;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (c == 0u) coreOutH4[h * 128u + j] = outPacked;
+}
+
+// Deferred-state DeltaNet B=1..8 kernel for MTP K=4..6 (saves 360 MiB/step at K=6!)
+kernel void k_deltanet_step_spec_b8_deferred(device const float* mixedQKV         [[buffer(0)]],
+                                             device const float* zBuf             [[buffer(1)]],
+                                             device const float* aBuf             [[buffer(2)]],
+                                             device const float* bBuf             [[buffer(3)]],
+                                             device float* recStates              [[buffer(4)]],
+                                             device const uchar* shard            [[buffer(5)]],
+                                             device half* coreOutF16              [[buffer(6)]],
+                                             device float* tape                   [[buffer(7)]],
+                                             constant DeltaNetDeferredParams& p   [[buffer(8)]],
+                                             uint tid [[thread_position_in_threadgroup]],
+                                             uint h   [[threadgroup_position_in_grid]]) {
+    threadgroup float qSh[128];
+    threadgroup float kSh[128];
+    threadgroup float redQ[4];
+    threadgroup float redK[4];
+    threadgroup float colRed[4][128];
+
+    uint j = tid & 127u;
+    uint c = tid >> 7u;
+    uint kh = h >> 1u;
+    uint iBase = c * 32u;
+
+    float aLog = bf16_to_f32(((device const ushort*)(shard + p.aLogByteOff))[h]);
+    float dtB  = bf16_to_f32(((device const ushort*)(shard + p.dtBiasByteOff))[h]);
+    float nw   = (c == 0u) ? bf16_to_f32(((device const ushort*)(shard + p.normWByteOff))[j]) : 0.0f;
+
+    uint loadSlot = (p.prevReplayKeep > 0u) ? p.prevBaseSlot : p.inSlot;
+    device const float* Sin = recStates + ((ulong)loadSlot * 32ul + (ulong)h) * 16384ul;
+    float sReg[32];
+    for (uint r = 0u; r < 32u; ++r) sReg[r] = Sin[(iBase + r) * 128u + j];
+
+    if (p.prevReplayKeep > 0u) {
+        for (uint rt = 0u; rt < p.prevReplayKeep; ++rt) {
+            device const float* tp = tape + ((ulong)rt * 32ul + (ulong)h) * 260ul;
+            float rDec  = tp[256];
+            float rBeta = tp[257];
+            if (c == 0u) kSh[j] = tp[j];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float kvPart = 0.0f;
+            for (uint r = 0u; r < 32u; ++r) {
+                float s = sReg[r] * rDec;
+                sReg[r] = s;
+                kvPart += s * kSh[iBase + r];
+            }
+            colRed[c][j] = kvPart;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+            float delta = (tp[128u + j] - kvMem) * rBeta;
+            for (uint r = 0u; r < 32u; ++r) sReg[r] += kSh[iBase + r] * delta;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (p.writeTape != 0u) {
+            device float* Sbase = recStates + ((ulong)p.inSlot * 32ul + (ulong)h) * 16384ul;
+            for (uint r = 0u; r < 32u; ++r) Sbase[(iBase + r) * 128u + j] = sReg[r];
+        }
+    }
+
+    for (uint t = 0u; t < p.B; ++t) {
+        device const float* qkvT = mixedQKV + t * 8192u;
+        float qv = 0.0f, kv = 0.0f;
+        if (c == 0u) {
+            qv = qkvT[kh * 128u + j];
+            kv = qkvT[2048u + kh * 128u + j];
+            float qSq = simd_sum(qv * qv);
+            float kSq = simd_sum(kv * kv);
+            if ((j & 31u) == 0u) { redQ[j >> 5u] = qSq; redK[j >> 5u] = kSq; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) {
+            float qInv = rsqrt(redQ[0] + redQ[1] + redQ[2] + redQ[3] + 1e-6f) * rsqrt(128.0f);
+            float kInv = rsqrt(redK[0] + redK[1] + redK[2] + redK[3] + 1e-6f);
+            qSh[j] = qv * qInv;
+            kSh[j] = kv * kInv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float g    = -exp(aLog) * softplus_f32(aBuf[t * 32u + h] + dtB);
+        float dec  = exp(g);
+        float beta = sigmoid_f32(bBuf[t * 32u + h]);
+
+        float kvPart = 0.0f;
+        for (uint r = 0u; r < 32u; ++r) {
+            float s = sReg[r] * dec;
+            sReg[r] = s;
+            kvPart += s * kSh[iBase + r];
+        }
+        colRed[c][j] = kvPart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+        float vv = qkvT[4096u + h * 128u + j];
+        float delta = (vv - kvMem) * beta;
+
+        if (p.writeTape != 0u && t + 1u < p.B && c == 0u) {
+            device float* tp = tape + ((ulong)t * 32ul + (ulong)h) * 260ul;
+            tp[j] = kSh[j];
+            tp[128u + j] = vv;
+            if (j == 0u) { tp[256] = dec; tp[257] = beta; }
+        }
+
+        float outPart = 0.0f;
+        bool doWrite = (t + 1u == p.B);
+        device float* Sout = recStates + ((ulong)p.outSlotFinal * 32ul + (ulong)h) * 16384ul;
+        for (uint r = 0u; r < 32u; ++r) {
+            float sNew = sReg[r] + kSh[iBase + r] * delta;
+            sReg[r] = sNew;
+            if (doWrite) Sout[(iBase + r) * 128u + j] = sNew;
+            outPart += sNew * qSh[iBase + r];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        colRed[c][j] = outPart;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float outJ = 0.0f;
+        if (c == 0u) {
+            outJ = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
+            float oSq = simd_sum(outJ * outJ);
+            if ((j & 31u) == 0u) redQ[j >> 5u] = oSq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c == 0u) {
+            float invRms = rsqrt((redQ[0] + redQ[1] + redQ[2] + redQ[3]) / 128.0f + p.eps);
+            float zv = zBuf[t * 4096u + h * 128u + j];
+            coreOutF16[(ulong)t * 4096ul + h * 128u + j] = half((outJ * invRms * nw) * sigmoid_f32(zv));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

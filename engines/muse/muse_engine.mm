@@ -22,6 +22,7 @@
 #import <objc/runtime.h>
 #include <arm_neon.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -1567,6 +1568,47 @@ struct MuseEngine {
     AneMuseFleet ane;
     AmxDFlash2Selector amxSel;
     AmxPrefillFfn amxFfn;
+    // macOS AudioWorkInterval P-core clock pinning for zero DVFS dips between Metal/ANE/AMX steps
+    struct AppleWorkInterval {
+        using CreateFn = void *(*)(const char *, uint32_t, void *);
+        using JoinFn   = int (*)(void *, void *);
+        using LeaveFn  = void (*)(void *, void *);
+        using StartFn  = int (*)(void *, uint64_t, uint64_t, void *);
+        using FinishFn = int (*)(void *, void *);
+        void *group = nullptr;
+        JoinFn fnJoin = nullptr; LeaveFn fnLeave = nullptr; StartFn fnStart = nullptr; FinishFn fnFinish = nullptr;
+        uint64_t periodTicks = 0;
+        alignas(16) uint8_t joinToken[64] = {0};
+        bool joined = false, open = false;
+        void init(double periodMs = 4.0) {
+            const char *off = getenv("FRANKENSTEIN_NO_WORK_INTERVAL");
+            if (off && off[0] == '1') return;
+            void *audio = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
+            if (!audio) return;
+            auto fnCreate = (CreateFn)dlsym(audio, "AudioWorkIntervalCreate");
+            fnJoin   = (JoinFn)dlsym(RTLD_DEFAULT, "os_workgroup_join");
+            fnLeave  = (LeaveFn)dlsym(RTLD_DEFAULT, "os_workgroup_leave");
+            fnStart  = (StartFn)dlsym(RTLD_DEFAULT, "os_workgroup_interval_start");
+            fnFinish = (FinishFn)dlsym(RTLD_DEFAULT, "os_workgroup_interval_finish");
+            if (!fnCreate || !fnJoin || !fnLeave || !fnStart || !fnFinish) return;
+            group = fnCreate("io.frankenstein.muse.engine", 32u, nullptr);
+            if (!group) return;
+            mach_timebase_info_data_t tb{};
+            mach_timebase_info(&tb);
+            periodTicks = std::max<uint64_t>(1ULL, (uint64_t)(periodMs * 1e6 * (double)tb.denom / (double)std::max<uint32_t>(tb.numer, 1u)));
+        }
+        void beginStep() {
+            if (!group) return;
+            if (!joined) { if (fnJoin(group, joinToken) == 0) joined = true; else return; }
+            if (open) { fnFinish(group, nullptr); open = false; }
+            uint64_t now = mach_absolute_time();
+            if (fnStart(group, now, now + periodTicks, nullptr) == 0) open = true;
+        }
+        void shutdown() {
+            if (group && open) { fnFinish(group, nullptr); open = false; }
+            if (group && joined) { fnLeave(group, joinToken); joined = false; }
+        }
+    } workInterval;
     id<MTLAccelerationStructure> rtBvh = nil;
     double rtBvhMb = 0.0;
     uint32_t rtBvhBlocks = 0;
@@ -1583,6 +1625,7 @@ struct MuseEngine {
     bool syncStaticAne = false;
     bool useAmx = true;
     bool useSparseAttn = true;
+    bool useLastLayerTail = true;
 
     static constexpr uint32_t SPARSE_BLK_SZ   = 64;
     static constexpr uint32_t SPARSE_QGRP_SZ  = 8;
@@ -2024,6 +2067,7 @@ struct MuseEngine {
             if (daemonMode) bootProgress(80, "LOADING_107_MODEL_16C_ANE_FLEET");
             ane.init(device, shards, lmHeadW, lmLayers, useStaticAne, syncStaticAne || !daemonMode);
         }
+        workInterval.init(4.0);
 
         // Init Fabric 4b: Undocumented Raw Apple Silicon AMX_FMA16 (D=4608 FFN + 2560 Split O_proj, 220 MB scratch!)
         if (useFrankenstein && useAmx) {
@@ -2078,7 +2122,8 @@ struct MuseEngine {
                       id<MTLBuffer> yF32, id<MTLBuffer> yF16,
                       uint32_t B, uint32_t rowStart, uint32_t rowCount,
                       uint32_t outStride, uint32_t outColOff,
-                      uint32_t postOp, float logitMult = 1.0f, float softcap = 0.0f, uint32_t kLimit = 0u) {
+                      uint32_t postOp, float logitMult = 1.0f, float softcap = 0.0f, uint32_t kLimit = 0u,
+                      NSUInteger xOffBytes = 0, NSUInteger yOffBytes = 0) {
         Fq4MatParams p{ w.packOff, w.scaleOff, w.offOff, B, w.M, w.K, kLimit, rowStart, rowCount, outStride, outColOff, postOp, logitMult, softcap };
         id<MTLBuffer> shPack  = shards[w.shardIdx].mtlBuf;
         id<MTLBuffer> shScale = shards[w.scaleShardIdx].mtlBuf;
@@ -2086,8 +2131,8 @@ struct MuseEngine {
         if (B == 1u) {
             [enc setComputePipelineState:pFq4GemvB1];
             [enc setBuffer:shPack  offset:0 atIndex:0];
-            [enc setBuffer:xF32    offset:0 atIndex:1];
-            [enc setBuffer:yF32    offset:0 atIndex:2];
+            [enc setBuffer:xF32    offset:xOffBytes atIndex:1];
+            [enc setBuffer:yF32    offset:yOffBytes atIndex:2];
             [enc setBuffer:yF16    offset:0 atIndex:3];
             [enc setBytes:&p length:sizeof(p) atIndex:4];
             [enc setBuffer:shScale offset:0 atIndex:5];
@@ -2186,12 +2231,13 @@ struct MuseEngine {
 
     void encodeRmsNorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> xF32, const TensorRef &wRef,
                        id<MTLBuffer> outF32, id<MTLBuffer> outF16,
-                       uint32_t B, uint32_t D, uint32_t mode, float eps, bool writeF16, bool addRes) {
+                       uint32_t B, uint32_t D, uint32_t mode, float eps, bool writeF16, bool addRes,
+                       NSUInteger xOffBytes = 0, NSUInteger outOffBytes = 0) {
         RmsNormParams p{ wRef.valid() ? wRef.byteOff : 0ULL, B, D, mode, eps, writeF16 ? 1u : 0u, addRes ? 1u : 0u };
         [enc setComputePipelineState:pRmsNorm];
-        [enc setBuffer:xF32 offset:0 atIndex:0];
+        [enc setBuffer:xF32 offset:xOffBytes atIndex:0];
         [enc setBuffer:(wRef.valid() ? shards[wRef.shardIdx].mtlBuf : xF32) offset:0 atIndex:1];
-        [enc setBuffer:outF32 offset:0 atIndex:2];
+        [enc setBuffer:outF32 offset:outOffBytes atIndex:2];
         [enc setBuffer:(outF16 ? outF16 : outF32) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -2592,6 +2638,7 @@ struct MuseEngine {
     void forwardTargetBatch(const uint32_t *tokIds, const uint32_t *posArr, const uint32_t *slotArr,
                             uint32_t B, bool captureDFlash, bool computeLogits, bool logitsOnlyLast,
                             id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr) {
+        if (B <= 16u) workInterval.beginStep();
         memcpy(bTokIds.contents,  tokIds,  B * 4ULL);
         memcpy(bPosArr.contents,  posArr,  B * 4ULL);
         memcpy(bSlotArr.contents, slotArr, B * 4ULL);
@@ -2695,6 +2742,132 @@ struct MuseEngine {
         for (uint32_t il = 0; il < MUSE_NL; ++il) {
             const auto &L = lmLayers[il];
             bool isGlob = isMuseGlobalLayer(il);
+
+            // Yukon Final-Layer Prefill Tail Trimming (0-ULP exact!):
+            // Layer 51 is Global NoPE and NOT a DFlash-2 tap ({1,13,25,37,49}).
+            // During prefill (B > 1), earlier tokens only need K/V + Quest BBox cached —
+            // Q/Gate/Attention/O_proj/19968-wide FFN are skipped on non-final chunks and run ONLY on row B-1 on final chunk!
+            if (useLastLayerTail && il == MUSE_NL - 1u && B > 1u && (!computeLogits || logitsOnlyLast)) {
+                uint32_t idx = museGlobalIdx(il); // 12
+                encodeRmsNorm(enc, bHidden, L.inNorm, bNormF32, bNormF16, B, MUSE_H, 1u, MUSE_RMS_EPS, true, false);
+                encodeFq4Mat(enc, L.kProj, bNormF32, bNormF16, bK, nil, B, 0, MUSE_HKV * MUSE_HD, MUSE_HKV * MUSE_HD, 0, 0);
+                encodeFq4Mat(enc, L.vProj, bNormF32, bNormF16, bV, nil, B, 0, MUSE_HKV * MUSE_HD, MUSE_HKV * MUSE_HD, 0, 0);
+                {
+                    QkRopeKvParams qp{
+                        0ULL, 0ULL, B, 0u, MUSE_HKV, MUSE_HD,
+                        0u, 0u, 1u, MUSE_SWA_WIN, maxCtx, 0u, MUSE_ROPE_THETA, MUSE_RMS_EPS
+                    };
+                    [enc setComputePipelineState:pQkRopeKv];
+                    [enc setBuffer:bQ offset:0 atIndex:0];
+                    [enc setBuffer:bK offset:0 atIndex:1];
+                    [enc setBuffer:bV offset:0 atIndex:2];
+                    [enc setBuffer:bQ offset:0 atIndex:3];
+                    [enc setBuffer:bPosArr offset:0 atIndex:4];
+                    [enc setBuffer:bSlotArr offset:0 atIndex:5];
+                    [enc setBuffer:kSwa[0] offset:0 atIndex:6];
+                    [enc setBuffer:vSwa[0] offset:0 atIndex:7];
+                    [enc setBuffer:kGlobPack[idx] offset:0 atIndex:8];
+                    [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:9];
+                    [enc setBuffer:vGlobPack[idx] offset:0 atIndex:10];
+                    [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:11];
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:12];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, MUSE_HKV, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                    if (nBBoxTasks > 0u && pGlobUpdateBBox) {
+                        BBoxUpdateParams bp{ nBBoxTasks, maxCtx, maxGlobBlocks, 0u };
+                        [enc setComputePipelineState:pGlobUpdateBBox];
+                        [enc setBuffer:kGlobPack[idx] offset:0 atIndex:0];
+                        [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:1];
+                        [enc setBuffer:kGlobBBox[idx] offset:0 atIndex:2];
+                        [enc setBuffer:bBBoxTasks     offset:0 atIndex:3];
+                        [enc setBytes:&bp length:sizeof(bp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(nBBoxTasks, MUSE_HKV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                }
+                if (computeLogits && logitsOnlyLast) {
+                    NSUInteger lastHOff   = (NSUInteger)(B - 1u) * MUSE_H * 4ULL;
+                    NSUInteger lastPosOff = (NSUInteger)(B - 1u) * 4ULL;
+                    encodeFq4Mat(enc, L.qProj,    bNormF32, bNormF16, bQ,    nil, 1u, 0, MUSE_HQ * MUSE_HD, MUSE_HQ * MUSE_HD, 0, 0, 1.0f, 0.0f, 0u, lastHOff);
+                    encodeFq4Mat(enc, L.gateProj, bNormF32, bNormF16, bGate, nil, 1u, 0, MUSE_HQ * MUSE_HD, MUSE_HQ * MUSE_HD, 0, 0, 1.0f, 0.0f, 0u, lastHOff);
+                    {
+                        QkRopeKvParams qp{
+                            0ULL, 0ULL, 1u, MUSE_HQ, 0u, MUSE_HD,
+                            0u, 0u, 1u, MUSE_SWA_WIN, maxCtx, 1u, MUSE_ROPE_THETA, MUSE_RMS_EPS
+                        };
+                        [enc setComputePipelineState:pQkRopeKv];
+                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bK offset:0 atIndex:1];
+                        [enc setBuffer:bV offset:0 atIndex:2];
+                        [enc setBuffer:bQ offset:0 atIndex:3];
+                        [enc setBuffer:bPosArr offset:lastPosOff atIndex:4];
+                        [enc setBuffer:bSlotArr offset:lastPosOff atIndex:5];
+                        [enc setBuffer:kSwa[0] offset:0 atIndex:6];
+                        [enc setBuffer:vSwa[0] offset:0 atIndex:7];
+                        [enc setBuffer:kGlobPack[idx] offset:0 atIndex:8];
+                        [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:9];
+                        [enc setBuffer:vGlobPack[idx] offset:0 atIndex:10];
+                        [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:11];
+                        [enc setBytes:&qp length:sizeof(qp) atIndex:12];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, MUSE_HQ, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
+                    {
+                        uint32_t sp = globSplits;
+                        AttnParams ap{ 1u, MUSE_HQ, MUSE_HKV, MUSE_SWA_WIN, maxCtx, sp, MUSE_ATTN_SCALE, 0u, 0u };
+                        [enc setComputePipelineState:pAttnGlobal];
+                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
+                        [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
+                        [enc setBuffer:vGlobPack[idx] offset:0 atIndex:3];
+                        [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
+                        [enc setBuffer:bPosArr offset:lastPosOff atIndex:5];
+                        [enc setBuffer:bSlotArr offset:lastPosOff atIndex:6];
+                        [enc setBuffer:bAttnOut offset:0 atIndex:7];
+                        [enc setBuffer:bPartO offset:0 atIndex:8];
+                        [enc setBuffer:bPartML offset:0 atIndex:9];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+                        [enc dispatchThreadgroups:MTLSizeMake(sp, MUSE_HQ, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (sp > 1u) {
+                            [enc setComputePipelineState:pAttnReduce];
+                            [enc setBuffer:bPartO offset:0 atIndex:0];
+                            [enc setBuffer:bPartML offset:0 atIndex:1];
+                            [enc setBuffer:bAttnOut offset:0 atIndex:2];
+                            uint32_t hq = MUSE_HQ;
+                            [enc setBytes:&hq length:4 atIndex:3];
+                            [enc setBytes:&sp length:4 atIndex:4];
+                            [enc dispatchThreadgroups:MTLSizeMake(MUSE_HQ, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                    }
+                    {
+                        uint32_t N = MUSE_HQ * MUSE_HD;
+                        [enc setComputePipelineState:pAttnGate];
+                        [enc setBuffer:bAttnOut offset:0 atIndex:0];
+                        [enc setBuffer:bGate offset:0 atIndex:1];
+                        [enc setBuffer:bAttnGatedF16 offset:0 atIndex:2];
+                        [enc setBuffer:bAttnGatedF32 offset:0 atIndex:3];
+                        [enc setBytes:&N length:4 atIndex:4];
+                        [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    encodeFq4Mat(enc, L.oProj, bAttnGatedF32, bAttnGatedF16, bProjOut, nil, 1u, 0, MUSE_H, MUSE_H, 0, 0);
+                    encodeRmsNorm(enc, bProjOut, L.postAttnNorm, bHidden, nil, 1u, MUSE_H, 1u, MUSE_POST_EPS, false, true, 0, lastHOff);
+                    encodeRmsNorm(enc, bHidden, L.preFfnNorm, bNormF32, bNormF16, 1u, MUSE_H, 1u, MUSE_RMS_EPS, false, false, lastHOff, 0);
+                    encodeFq4Mat(enc, L.mlpGate, bNormF32, bNormF16, bFfnGate, nil, 1u, 0, MUSE_I, MUSE_I, 0, 0);
+                    encodeFq4Mat(enc, L.mlpUp,   bNormF32, bNormF16, bFfnUp,   nil, 1u, 0, MUSE_I, MUSE_I, 0, 0);
+                    {
+                        uint32_t N = MUSE_I;
+                        [enc setComputePipelineState:pSwiGlu];
+                        [enc setBuffer:bFfnGate offset:0 atIndex:0];
+                        [enc setBuffer:bFfnUp offset:0 atIndex:1];
+                        [enc setBuffer:bFfnActF16 offset:0 atIndex:2];
+                        [enc setBuffer:bFfnActF32 offset:0 atIndex:3];
+                        [enc setBytes:&N length:4 atIndex:4];
+                        [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    encodeFq4Mat(enc, L.mlpDown, bFfnActF32, bFfnActF16, bProjOut, nil, 1u, 0, MUSE_H, MUSE_H, 0, 0);
+                    encodeRmsNorm(enc, bProjOut, L.postFfnNorm, bHidden, nil, 1u, MUSE_H, 1u, MUSE_POST_EPS, false, true, 0, lastHOff);
+                }
+                continue;
+            }
+
             bool useStatFfnL  = (canStat512 && ane.staticFfnReady[il].load(std::memory_order_acquire) && pAnePackXCh && pMergeAneAmx);
             bool useStatGateL = (canStat512 && ane.staticGateReady[il].load(std::memory_order_acquire) && pAnePackXCh && pAttnGateAneCh);
             bool useAmxL      = (useStatFfnL && useAmx && amxFfn.ready);
@@ -3289,6 +3462,7 @@ struct MuseEngine {
                              uint32_t (*outCandIds)[DF_SEL_TOPK] = nullptr,
                              float    (*outProbs)[DF_SEL_TOPK]   = nullptr,
                              float    *outPickProb               = nullptr) {
+        workInterval.beginStep();
         uint32_t blkToks[DF_BLOCK_SIZE], blkPos[DF_BLOCK_SIZE], blkSlot[DF_BLOCK_SIZE];
         blkToks[0] = anchorTok;
         blkPos[0]  = anchorPos;
@@ -4759,6 +4933,7 @@ struct MuseEngine {
     }
 
     void shutdown() {
+        workInterval.shutdown();
         amxFfn.shutdown();
         ane.shutdown();
         for (int i = 0; i < 5; ++i) shards[i].unload();
@@ -4805,6 +4980,7 @@ int main(int argc, char **argv) {
             else if (a == "--wait-ane") eng.syncStaticAne = true;
             else if (a == "--no-amx") eng.useAmx = false;
             else if (a == "--no-sparse-attn") eng.useSparseAttn = false;
+            else if (a == "--no-last-layer-tail") eng.useLastLayerTail = false;
             else if (a == "--test-parity") dumpParity = true;
             else if (a == "--test-clone") cloneTest = true;
             else if (a == "--model-dir" && i + 1 < argc) modelDir = argv[++i];

@@ -44,16 +44,16 @@ All figures below were measured directly on a 40-core GPU / 16-core CPU (12P + 4
 | :--- | :--- | :--- |
 | Simultaneous 3-Fabric FFN Compute | **27.52 TFLOP/s** | 14.84 ms wall time (GPU 14.80 ms / AMX 14.01 ms / ANE 14.25 ms) |
 | Split `O_proj` (GPU 4,096 + AMX 2,560) | **1.78 ms** | Down from 4.05 ms pure GPU |
-| 52-Layer Prefill Peak (`B = 512`) | **426.9 tok/s** | `1.86×` pure GPU baseline; `32/32` exact token parity |
+| 52-Layer Prefill Peak (`B = 512`) | **434.2 tok/s** | `1.89×` pure GPU baseline; Layer-51 prefill tail trimming (0-ULP exact, up to `+13.3%` at 3.6K) |
 | 60K Long-Context Prefill (Quest + Soft-FPGA) | **315–346 tok/s** | **320.2 tok/s** cumulative 0→61.5K; exact needle recall 43,448 tokens back; zero token pruning |
-| DFlash-2 Speculative Decode (`temp = 0.8`) | **24.4 tok/s** | **2.82 tok/step** with exact Leviathan et al. rejection sampling + `top_p = 0.95` (2.59 tok/step greedy) |
+| DFlash-2 Speculative Decode | **24.4 tok/s** (`temp=0.8`) / **90.2 tok/s** (`temp=0`) | Exact Leviathan et al. rejection sampling + `top_p = 0.95` (`2.82 tok/step` sampled, up to `11.43 tok/step` greedy) |
 | Cross-Slot KV Prefix Blit + Multimodal Cache | **1.12–1.23 ms** | `max_diff = 0.0000000`; content-hashed image spans skip 50L ViT on cached turns (97–99%+ agent hit rate) |
 
 ### Qwen4-35B-A3B (MXFP4×FP8 MoE + MTP + SSD PLE)
 | Benchmark | Measured Result | Notes |
 | :--- | :--- | :--- |
-| MTP Speculative Decode (`K = 2..3`) | **87–144 tok/s** | Zero-copy `mmap` weights + 40.96 GB PLE 100% on NVMe SSD (`0 B` RAM) |
-| Concurrent Agent Slots | **4 slots @ 256K** | Auto-clamped to 2 slots at 512K–1M context; dual-checkpoint prefix cache |
+| MTP-K3 Speculative Decode (512→160) | **180.5 tok/s** | `81.3%` accept (`3.38 tok/step`), `2.34 ms` draft (65K vocab shortlist + 33 special + 223 dynamic session IDs), deferred DeltaNet tape replay (`-180 MiB/step`), `AudioWorkInterval` P-core pinning, `EXACT` parity |
+| Concurrent Agent Slots | **4 slots @ 256K** | Fused S=2 + MTP-K1 at `149.0 agg tok/s` (`EXACT`), auto-clamped to 2 slots at 512K–1M; dual-checkpoint prefix cache |
 
 ---
 

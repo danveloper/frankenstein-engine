@@ -16,10 +16,13 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <fcntl.h>
@@ -27,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <deque>
 #include <functional>
@@ -130,6 +134,76 @@ struct DnConvSpecB8Params       { uint64_t convWByteOff; uint32_t B; uint32_t in
 struct DeltaNetStepSpecB8Params { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t outSlots[8]; };
 struct QsaIdxUpdateB8Params     { uint64_t qNormOff; uint64_t kNormOff; uint32_t basePos; uint32_t maxGroups; float eps; float ropeTheta; uint32_t B; uint32_t inSlot; uint32_t writeAll; uint32_t zeroHist; uint32_t outSlots[8]; };
 struct UniqExpert16        { uint32_t eid; uint32_t tokMask; uint32_t pad0; uint32_t pad1; float w4[16]; };
+// Section 23: Yukon Overdrive structs (Draft Shortlist + Deferred DeltaNet Tape Replay)
+struct Q4ShortlistParams       { uint32_t leadRows; uint32_t totalRows; uint32_t K; uint32_t B; };
+struct DeltaNetDeferredParams  { uint64_t aLogByteOff; uint64_t dtBiasByteOff; uint64_t normWByteOff; float eps; uint32_t B; uint32_t inSlot; uint32_t outSlotFinal; uint32_t writeTape; uint32_t prevBaseSlot; uint32_t prevReplayKeep; uint32_t pad0; uint32_t pad1; };
+struct DeltaNetFlushParams     { uint32_t baseSlot; uint32_t dstSlot; uint32_t replayKeep; uint32_t pad; };
+
+// macOS Real-Time Audio Workgroup Interval (AudioWorkIntervalCreate + os_workgroup_interval_start):
+// Pins host command-buffer submission thread to a P-core at full clock without DVFS dips!
+struct AppleWorkInterval {
+    using CreateFn = void *(*)(const char *, uint32_t, void *);
+    using JoinFn   = int (*)(void *, void *);
+    using LeaveFn  = void (*)(void *, void *);
+    using StartFn  = int (*)(void *, uint64_t, uint64_t, void *);
+    using FinishFn = int (*)(void *, void *);
+
+    void *group = nullptr;
+    JoinFn   fnJoin   = nullptr;
+    LeaveFn  fnLeave  = nullptr;
+    StartFn  fnStart  = nullptr;
+    FinishFn fnFinish = nullptr;
+    uint64_t periodTicks = 0;
+    alignas(16) uint8_t joinToken[64] = {0};
+    bool joined = false;
+    bool open   = false;
+
+    void init(double periodMs = 4.0) {
+        const char *off = getenv("FRANKENSTEIN_NO_WORK_INTERVAL");
+        if (off && off[0] == '1') return;
+        void *audio = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
+        if (!audio) return;
+        auto fnCreate = (CreateFn)dlsym(audio, "AudioWorkIntervalCreate");
+        fnJoin   = (JoinFn)dlsym(RTLD_DEFAULT, "os_workgroup_join");
+        fnLeave  = (LeaveFn)dlsym(RTLD_DEFAULT, "os_workgroup_leave");
+        fnStart  = (StartFn)dlsym(RTLD_DEFAULT, "os_workgroup_interval_start");
+        fnFinish = (FinishFn)dlsym(RTLD_DEFAULT, "os_workgroup_interval_finish");
+        if (!fnCreate || !fnJoin || !fnLeave || !fnStart || !fnFinish) return;
+        // OS_CLOCK_MACH_ABSOLUTE_TIME = 32
+        group = fnCreate("io.frankenstein.qwen4.engine", 32u, nullptr);
+        if (!group) return;
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        double nanos = periodMs * 1e6;
+        periodTicks = std::max<uint64_t>(1ULL, (uint64_t)(nanos * (double)tb.denom / (double)std::max<uint32_t>(tb.numer, 1u)));
+    }
+
+    void beginStep() {
+        if (!group) return;
+        if (!joined) {
+            if (fnJoin(group, joinToken) == 0) joined = true;
+            else return;
+        }
+        if (open) { fnFinish(group, nullptr); open = false; }
+        uint64_t now = mach_absolute_time();
+        if (fnStart(group, now, now + periodTicks, nullptr) == 0) open = true;
+    }
+
+    void endStep() {
+        if (group && open) {
+            fnFinish(group, nullptr);
+            open = false;
+        }
+    }
+
+    void shutdown() {
+        endStep();
+        if (group && joined) {
+            fnLeave(group, joinToken);
+            joined = false;
+        }
+    }
+};
 
 // Private AppleNeuralEngine.framework (_ANEInMemoryModel) wrapper for real Qwen4 MTP Shared Expert on ane0 (h15g)!
 // Supports both S=4 (decode) and S=128 (chunked prefill at 8.01 FP16 TFLOPS in 95 us!)
@@ -1177,6 +1251,21 @@ public:
     id<MTLComputePipelineState> pBitopQsaSignHash;
     // Section 22: B <= 8 Speculative Rollback pipelines (MTP K <= 6 + Fused S=2 + MTP-K1!)
     id<MTLComputePipelineState> pPleConvAddB8, pDnConvSpecB8, pDnStepSpecB8, pQsaIdxUpdB8;
+    // Section 23: Yukon Overdrive pipelines (Draft Vocab Shortlist + Deferred DeltaNet Tape Replay!)
+    id<MTLComputePipelineState> pQ4GemvShort, pQ4GemvBShort, pArgmax2Short, pArgmax2BShort;
+    id<MTLComputePipelineState> pDnStepBDef, pDnStepSpecB8Def, pDnTapeFlush;
+    bool useDraftShortlist = true;
+    bool useDeferredDn     = true;
+    static constexpr uint32_t DRAFT_LEAD_ROWS = 65536u;
+    static constexpr uint32_t DRAFT_MAX_TAIL  = 256u;
+    id<MTLBuffer> bDraftTailIds = nil;
+    std::vector<uint32_t> draftTailIds;
+    std::unordered_set<uint32_t> draftTailSet;
+    id<MTLBuffer> bDnTape[30] = {nil};
+    uint32_t dnBaseSlot     = 0;
+    uint32_t dnReplayKeep   = 0;
+    uint32_t lastSpecInSlot = 0;
+    AppleWorkInterval workInterval;
     id<MTLBuffer> bFpgaOut = nil;
     std::atomic<uint64_t> totalFpgaGates{0};
     double lastFpgaTBitOps = 0.0, lastFpgaMs = 0.0;
@@ -1476,6 +1565,16 @@ public:
         pDnConvSpecB8          = mk(@"k_dn_conv_silu_spec_b8");
         pDnStepSpecB8          = mk(@"k_deltanet_step_spec_b8");
         pQsaIdxUpdB8           = mk(@"k_qsa_idx_update_q8_b8");
+        pQ4GemvShort           = mk(@"k_q4_gemv_shortlist");
+        pQ4GemvBShort          = mk(@"k_q4_gemv_b_shortlist");
+        pArgmax2Short          = mk(@"k_argmax_stage2_shortlist");
+        pArgmax2BShort         = mk(@"k_argmax_stage2_b_shortlist");
+        pDnStepBDef            = mk(@"k_deltanet_step_b_deferred");
+        pDnStepSpecB8Def       = mk(@"k_deltanet_step_spec_b8_deferred");
+        pDnTapeFlush           = mk(@"k_deltanet_tape_flush");
+        bDraftTailIds          = [dev newBufferWithLength:DRAFT_MAX_TAIL * 4 options:MTLResourceStorageModeShared];
+        resetDraftShortlist();
+        workInterval.init(4.0);
         bFpgaOut = [dev newBufferWithLength:1024 * 4 options:MTLResourceStorageModeShared];
 
         // Build Fabric #1: 1 KiB L1-locked Hardware TMU 1D RG16Float Dequantizer Textures (E2M1 & Q4_0)!
@@ -1913,6 +2012,7 @@ public:
         for (int i = 0; i < 30; i++) {
             bDnConvStates[i] = mkSh(STATE_SLOTS * 3 * 8192 * 4);
             bDnRecStates[i]  = mkSh(STATE_SLOTS * 32 * 128 * 128 * 4);
+            bDnTape[i]       = mkPriv(8 * 32 * 260 * 4); // 266 KiB/layer = 7.6 MiB total for deferred replay!
         }
         for (int i = 0; i < 10; i++) {
             bKCacheQ[i]   = mkSh(kvQBytes);
@@ -2105,6 +2205,66 @@ public:
         return true;
     }
 
+    void resetDraftShortlist() {
+        draftTailIds.clear();
+        draftTailSet.clear();
+        // Always include Qwen4's 33 real special tokens (EOS, im_start/end, <think>, <tool_call>, etc.)!
+        for (uint32_t sid = 248044u; sid <= 248076u; ++sid) {
+            draftTailIds.push_back(sid);
+            draftTailSet.insert(sid);
+        }
+        if (bDraftTailIds) {
+            memcpy(bDraftTailIds.contents, draftTailIds.data(), draftTailIds.size() * sizeof(uint32_t));
+        }
+    }
+
+    void recordDraftTokens(const uint32_t *ids, size_t n) {
+        if (!useDraftShortlist || !bDraftTailIds || draftTailIds.size() >= DRAFT_MAX_TAIL) return;
+        size_t oldSz = draftTailIds.size();
+        for (size_t i = 0; i < n && draftTailIds.size() < DRAFT_MAX_TAIL; ++i) {
+            uint32_t tid = ids[i];
+            if (tid >= DRAFT_LEAD_ROWS && tid < 248044u && draftTailSet.insert(tid).second) {
+                draftTailIds.push_back(tid);
+            }
+        }
+        if (draftTailIds.size() > oldSz) {
+            uint32_t *dst = (uint32_t *)bDraftTailIds.contents;
+            for (size_t i = oldSz; i < draftTailIds.size(); ++i) dst[i] = draftTailIds[i];
+        }
+    }
+
+    void flushDeferredDeltaNet() {
+        if (dnReplayKeep == 0u || !pDnTapeFlush) return;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        DeltaNetFlushParams fp = { dnBaseSlot, activeStateSlot, dnReplayKeep, 0u };
+        [enc setComputePipelineState:pDnTapeFlush];
+        for (int i = 0; i < 30; ++i) {
+            [enc setBuffer:bDnRecStates[i] offset:0 atIndex:0];
+            [enc setBuffer:bDnTape[i]      offset:0 atIndex:1];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        dnReplayKeep = 0u;
+    }
+
+    void commitSpeculativeState(const uint32_t *outSlots, uint32_t B, uint32_t numAccept) {
+        activeStateSlot = outSlots[numAccept];
+        if (useDeferredDn && B >= 2u) {
+            if (numAccept + 1u == B) {
+                dnReplayKeep = 0u;
+            } else {
+                dnBaseSlot   = lastSpecInSlot;
+                dnReplayKeep = numAccept + 1u;
+            }
+        } else {
+            dnReplayKeep = 0u;
+        }
+    }
+
     void resetState() {
         memset(bPleConvHist.contents, 0, bPleConvHist.length);
         for (int i = 0; i < 30; i++) {
@@ -2120,6 +2280,9 @@ public:
         for (uint32_t i = 0; i < PLE_RING; i++) pendingCb[i] = nil;
         pleRingIdx = 0;
         activeStateSlot = 0;
+        dnBaseSlot = 0;
+        dnReplayKeep = 0;
+        resetDraftShortlist();
         ngramHist0 = EOS_ID;
         ngramHist1 = EOS_ID;
         ngramSegPos = 0;
@@ -2777,6 +2940,8 @@ public:
 
     // Forward 1 token through all 40 layers. If needLogits==false (prefill non-last token), skips lm_head!
     uint32_t forwardToken(uint32_t tokId, uint32_t pos, bool needLogits, float temperature, int topK, std::mt19937 &rng, double *outGpuMs = nullptr) {
+        if (dnReplayKeep > 0u) flushDeferredDeltaNet();
+        workInterval.beginStep();
         uint32_t slot = pleRingIdx;
         pleRingIdx = (pleRingIdx + 1) % PLE_RING;
         if (pendingCb[slot] != nil) {
@@ -3487,18 +3652,38 @@ public:
             encodeMxfp4Batch(enc, lw.dnB, bMixedInH4, bB, B);
             memBarrier(enc);
 
-            DeltaNetStepBParams dp = { lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS, B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
-            [enc setComputePipelineState:pDnStepB];
-            [enc setBuffer:bQkv offset:0 atIndex:0];
-            [enc setBuffer:bZ offset:0 atIndex:1];
-            [enc setBuffer:bA offset:0 atIndex:2];
-            [enc setBuffer:bB offset:0 atIndex:3];
-            [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4];
-            [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
-            [enc setBuffer:bCoreOutH4 offset:0 atIndex:6];
-            [enc setBytes:&dp length:sizeof(dp) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
-            memBarrier(enc);
+            if (useDeferredDn && pDnStepBDef && ((writeAll && B >= 2u) || dnReplayKeep > 0u)) {
+                DeltaNetDeferredParams dp = {
+                    lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS,
+                    B, inSlot, outSlots[B - 1u], (writeAll && B >= 2u) ? 1u : 0u,
+                    dnBaseSlot, dnReplayKeep, 0u, 0u
+                };
+                [enc setComputePipelineState:pDnStepBDef];
+                [enc setBuffer:bQkv offset:0 atIndex:0];
+                [enc setBuffer:bZ offset:0 atIndex:1];
+                [enc setBuffer:bA offset:0 atIndex:2];
+                [enc setBuffer:bB offset:0 atIndex:3];
+                [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4];
+                [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
+                [enc setBuffer:bCoreOutH4 offset:0 atIndex:6];
+                [enc setBuffer:bDnTape[li] offset:0 atIndex:7];
+                [enc setBytes:&dp length:sizeof(dp) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                memBarrier(enc);
+            } else {
+                DeltaNetStepBParams dp = { lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS, B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
+                [enc setComputePipelineState:pDnStepB];
+                [enc setBuffer:bQkv offset:0 atIndex:0];
+                [enc setBuffer:bZ offset:0 atIndex:1];
+                [enc setBuffer:bA offset:0 atIndex:2];
+                [enc setBuffer:bB offset:0 atIndex:3];
+                [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4];
+                [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
+                [enc setBuffer:bCoreOutH4 offset:0 atIndex:6];
+                [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                memBarrier(enc);
+            }
 
             Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, B, 0 };
             [enc setComputePipelineState:pMxfp4HcInjB];
@@ -3596,6 +3781,8 @@ public:
         }
 
         uint32_t inSlot = activeStateSlot;
+        lastSpecInSlot = inSlot;
+        workInterval.beginStep();
         for (uint32_t t = 0; t < 4; t++) outSlots[t] = (inSlot + 1 + t) % STATE_SLOTS;
 
         // Fire 16*B async SSD pread()s BEFORE Layer 0 starts!
@@ -3680,7 +3867,10 @@ public:
         }
         [cb1 commit];
 
-        if (!writeAll) activeStateSlot = outSlots[B - 1];
+        if (!writeAll) {
+            activeStateSlot = outSlots[B - 1];
+            dnReplayKeep = 0u;
+        }
 
         if (!needLogits && !useMtp) {
             pendingCb[pleSlot] = cb1;
@@ -3830,26 +4020,61 @@ public:
         memBarrier(enc);
 
         if (needDraftArgmax) {
-            // B=1 fast float4 path: 0.79 ms Q4_0 draft lm_head (362 GB/s, 100% lossless because target verifies exact!)
+            // Draft-only vocab shortlist (49,152 leading + 33 special + dynamic session IDs -> 5x less DRAM traffic!)
+            // Target verification still runs full 248,320 vocab -> 100% lossless!
             encodeHCPre(enc, mtp.finalMixer, bMtpHyper, true);
-            encodeQ4(enc, lmHeadDraftQ4, bMixedIn, bLogits);
-            memBarrier(enc);
+            if (useDraftShortlist && pQ4GemvShort && pArgmax2Short) {
+                uint32_t totalRows = DRAFT_LEAD_ROWS + (uint32_t)draftTailIds.size();
+                Q4ShortlistParams sp = { DRAFT_LEAD_ROWS, totalRows, HIDDEN, 1u };
+                [enc setTexture:texQ4Lut atIndex:0];
+                [enc setComputePipelineState:pQ4GemvShort];
+                [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0];
+                [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
+                [enc setBuffer:bMixedIn offset:0 atIndex:2];
+                [enc setBuffer:bLogits offset:0 atIndex:3];
+                [enc setBuffer:bDraftTailIds offset:0 atIndex:4];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((totalRows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setTexture:texE2M1Lut atIndex:0];
+                memBarrier(enc);
 
-            uint32_t V = VOCAB_SIZE;
-            [enc setComputePipelineState:pArgmax1];
-            [enc setBuffer:bLogits offset:0 atIndex:0];
-            [enc setBuffer:bArgMaxV offset:0 atIndex:1];
-            [enc setBuffer:bArgMaxI offset:0 atIndex:2];
-            [enc setBytes:&V length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            memBarrier(enc);
+                [enc setComputePipelineState:pArgmax1];
+                [enc setBuffer:bLogits offset:0 atIndex:0];
+                [enc setBuffer:bArgMaxV offset:0 atIndex:1];
+                [enc setBuffer:bArgMaxI offset:0 atIndex:2];
+                [enc setBytes:&totalRows length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
 
-            [enc setComputePipelineState:pArgmax2];
-            [enc setBuffer:bArgMaxV offset:0 atIndex:0];
-            [enc setBuffer:bArgMaxI offset:0 atIndex:1];
-            [enc setBuffer:bDraftToks offset:(size_t)draftOutSlot * 16 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            memBarrier(enc);
+                uint32_t lead = DRAFT_LEAD_ROWS;
+                [enc setComputePipelineState:pArgmax2Short];
+                [enc setBuffer:bArgMaxV offset:0 atIndex:0];
+                [enc setBuffer:bArgMaxI offset:0 atIndex:1];
+                [enc setBuffer:bDraftTailIds offset:0 atIndex:2];
+                [enc setBuffer:bDraftToks offset:(size_t)draftOutSlot * 16 atIndex:3];
+                [enc setBytes:&lead length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
+            } else {
+                encodeQ4(enc, lmHeadDraftQ4, bMixedIn, bLogits);
+                memBarrier(enc);
+
+                uint32_t V = VOCAB_SIZE;
+                [enc setComputePipelineState:pArgmax1];
+                [enc setBuffer:bLogits offset:0 atIndex:0];
+                [enc setBuffer:bArgMaxV offset:0 atIndex:1];
+                [enc setBuffer:bArgMaxI offset:0 atIndex:2];
+                [enc setBytes:&V length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
+
+                [enc setComputePipelineState:pArgmax2];
+                [enc setBuffer:bArgMaxV offset:0 atIndex:0];
+                [enc setBuffer:bArgMaxI offset:0 atIndex:1];
+                [enc setBuffer:bDraftToks offset:(size_t)draftOutSlot * 16 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                memBarrier(enc);
+            }
         }
     }
 
@@ -4242,6 +4467,8 @@ public:
         }
 
         uint32_t inSlot = activeStateSlot;
+        lastSpecInSlot = inSlot;
+        workInterval.beginStep();
         for (uint32_t t = 0; t < 8u; t++) outSlots[t] = (t < B) ? ((inSlot + 1u + t) % STATE_SLOTS) : inSlot;
 
         launchAsyncNgramLookupBatch(tokIds, B, pleSlot, outNgSnaps);
@@ -4314,14 +4541,29 @@ public:
                 [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
 
-                DeltaNetStepSpecB8Params dp = { lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS, B, inSlot, writeAll ? 1u : 0u,
-                    { outSlots[0], outSlots[1], outSlots[2], outSlots[3], outSlots[4], outSlots[5], outSlots[6], outSlots[7] } };
-                [enc setComputePipelineState:pDnStepSpecB8];
-                [enc setBuffer:bMsQkv offset:0 atIndex:0]; [enc setBuffer:bMsZ offset:0 atIndex:1];
-                [enc setBuffer:bMsA offset:0 atIndex:2];   [enc setBuffer:bMsB offset:0 atIndex:3];
-                [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4]; [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
-                [enc setBuffer:bMsCoreF16 offset:0 atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                if (useDeferredDn && pDnStepSpecB8Def && ((writeAll && B >= 2u) || dnReplayKeep > 0u)) {
+                    DeltaNetDeferredParams dp = {
+                        lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS,
+                        B, inSlot, outSlots[B - 1u], (writeAll && B >= 2u) ? 1u : 0u,
+                        dnBaseSlot, dnReplayKeep, 0u, 0u
+                    };
+                    [enc setComputePipelineState:pDnStepSpecB8Def];
+                    [enc setBuffer:bMsQkv offset:0 atIndex:0]; [enc setBuffer:bMsZ offset:0 atIndex:1];
+                    [enc setBuffer:bMsA offset:0 atIndex:2];   [enc setBuffer:bMsB offset:0 atIndex:3];
+                    [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4]; [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
+                    [enc setBuffer:bMsCoreF16 offset:0 atIndex:6]; [enc setBuffer:bDnTape[li] offset:0 atIndex:7];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                } else {
+                    DeltaNetStepSpecB8Params dp = { lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS, B, inSlot, writeAll ? 1u : 0u,
+                        { outSlots[0], outSlots[1], outSlots[2], outSlots[3], outSlots[4], outSlots[5], outSlots[6], outSlots[7] } };
+                    [enc setComputePipelineState:pDnStepSpecB8];
+                    [enc setBuffer:bMsQkv offset:0 atIndex:0]; [enc setBuffer:bMsZ offset:0 atIndex:1];
+                    [enc setBuffer:bMsA offset:0 atIndex:2];   [enc setBuffer:bMsB offset:0 atIndex:3];
+                    [enc setBuffer:bDnRecStates[li] offset:0 atIndex:4]; [enc setBuffer:shards[lw.dnNorm.shardIdx] offset:0 atIndex:5];
+                    [enc setBuffer:bMsCoreF16 offset:0 atIndex:6]; [enc setBytes:&dp length:sizeof(dp) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                }
                 memBarrier(enc);
 
                 uint32_t kb[2] = { 4096u, B };
@@ -4505,7 +4747,10 @@ public:
             totalSsdCalls++;
         }
         [cb1 commit];
-        if (!writeAll) activeStateSlot = outSlots[B - 1u];
+        if (!writeAll) {
+            activeStateSlot = outSlots[B - 1u];
+            dnReplayKeep = 0u;
+        }
         [cb1 waitUntilCompleted];
         for (uint32_t i = 0; i < PLE_RING; i++) pendingCb[i] = nil;
         if (outGpuMs) *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
@@ -5324,6 +5569,8 @@ public:
                                   float temperature, int topK, std::mt19937 &rng, bool verboseProgress = false,
                                   std::function<void(uint32_t chunkToks, uint32_t curPos, double chunkWallMs, double chunkGpuMs)> onChunkDone = nullptr,
                                   std::atomic<bool> *cancelFlag = nullptr) {
+        if (dnReplayKeep > 0u) flushDeferredDeltaNet();
+        recordDraftTokens(promptIds, nPrompt);
         size_t nChunks = (nPrompt + chunkSize - 1) / chunkSize;
         if (nChunks == 0) return 0;
 
@@ -7196,9 +7443,11 @@ public:
                     forwardBatch(verIn, K + 1u, curPos, true, true, outToks, outS, ngS, &vMs);
                     uint32_t na = 0;
                     while (na < K && drafts[na] == outToks[na]) { prevAcc[na] = drafts[na]; na++; }
-                    activeStateSlot = outS[na];
+                    commitSpeculativeState(outS, K + 1u, na);
                     if (useNgramSSD) restoreNgramSnapshot(ngS[na]);
                     tok = outToks[na];
+                    if (na > 0u) recordDraftTokens(drafts, na);
+                    recordDraftTokens(&tok, 1u);
                     uint32_t em = na + 1u;
                     auto s1 = std::chrono::high_resolution_clock::now();
                     sumGpu += (mMs + vMs);
@@ -7433,6 +7682,11 @@ public:
         id<MTLBuffer> bPleConvHist = nil;
         id<MTLBuffer> bDnConvStates[30] = {nil};
         id<MTLBuffer> bDnRecStates[30]  = {nil};
+        id<MTLBuffer> bDnTape[30]       = {nil};
+        uint32_t dnBaseSlot = 0;
+        uint32_t dnReplayKeep = 0;
+        std::vector<uint32_t> draftTailIds;
+        std::unordered_set<uint32_t> draftTailSet;
         id<MTLBuffer> bKCacheQ[10] = {nil}, bKCacheS[10] = {nil};
         id<MTLBuffer> bVCacheQ[10] = {nil}, bVCacheS[10] = {nil};
         id<MTLBuffer> bQsaTail[10] = {nil}, bQsaCompKQ[10] = {nil}, bQsaCompKS[10] = {nil};
@@ -7535,6 +7789,7 @@ public:
                 for (int i = 0; i < 30; i++) {
                     sl.bDnConvStates[i] = bDnConvStates[i];
                     sl.bDnRecStates[i]  = bDnRecStates[i];
+                    sl.bDnTape[i]       = bDnTape[i];
                 }
                 for (int i = 0; i < 10; i++) {
                     sl.bKCacheQ[i]   = bKCacheQ[i];   sl.bKCacheS[i]   = bKCacheS[i];
@@ -7553,6 +7808,7 @@ public:
                 for (int i = 0; i < 30; i++) {
                     sl.bDnConvStates[i] = mkSh(STATE_SLOTS * 3 * 8192 * 4);
                     sl.bDnRecStates[i]  = mkSh(STATE_SLOTS * 32 * 128 * 128 * 4);
+                    sl.bDnTape[i]       = mkPriv(8 * 32 * 260 * 4);
                 }
                 for (int i = 0; i < 10; i++) {
                     sl.bKCacheQ[i]   = mkSh(kvQBytes);  sl.bKCacheS[i]   = mkSh(kvSBytes);
@@ -7579,6 +7835,10 @@ public:
         if (boundSlotIdx >= 0 && boundSlotIdx < (int)daemonSlots.size()) {
             auto &prev = daemonSlots[boundSlotIdx];
             prev.activeStateSlot = activeStateSlot;
+            prev.dnBaseSlot      = dnBaseSlot;
+            prev.dnReplayKeep    = dnReplayKeep;
+            prev.draftTailIds    = draftTailIds;
+            prev.draftTailSet    = draftTailSet;
             prev.ngramHist0      = ngramHist0;
             prev.ngramHist1      = ngramHist1;
             prev.ngramSegPos     = ngramSegPos;
@@ -7588,6 +7848,7 @@ public:
         for (int i = 0; i < 30; i++) {
             bDnConvStates[i] = sl.bDnConvStates[i];
             bDnRecStates[i]  = sl.bDnRecStates[i];
+            bDnTape[i]       = sl.bDnTape[i];
         }
         for (int i = 0; i < 10; i++) {
             bKCacheQ[i]   = sl.bKCacheQ[i];   bKCacheS[i]   = sl.bKCacheS[i];
@@ -7602,6 +7863,19 @@ public:
             bMtpQsaCompKQ = sl.bMtpQsaCompKQ; bMtpQsaCompKS = sl.bMtpQsaCompKS;
         }
         activeStateSlot = sl.activeStateSlot;
+        dnBaseSlot      = sl.dnBaseSlot;
+        dnReplayKeep    = sl.dnReplayKeep;
+        if (sl.draftTailIds.empty()) {
+            resetDraftShortlist();
+            sl.draftTailIds = draftTailIds;
+            sl.draftTailSet = draftTailSet;
+        } else {
+            draftTailIds = sl.draftTailIds;
+            draftTailSet = sl.draftTailSet;
+            if (bDraftTailIds) {
+                memcpy(bDraftTailIds.contents, draftTailIds.data(), draftTailIds.size() * sizeof(uint32_t));
+            }
+        }
         ngramHist0      = sl.ngramHist0;
         ngramHist1      = sl.ngramHist1;
         ngramSegPos     = sl.ngramSegPos;
@@ -7612,6 +7886,10 @@ public:
         if (boundSlotIdx >= 0 && boundSlotIdx < (int)daemonSlots.size()) {
             auto &cur = daemonSlots[boundSlotIdx];
             cur.activeStateSlot = activeStateSlot;
+            cur.dnBaseSlot      = dnBaseSlot;
+            cur.dnReplayKeep    = dnReplayKeep;
+            cur.draftTailIds    = draftTailIds;
+            cur.draftTailSet    = draftTailSet;
             cur.ngramHist0      = ngramHist0;
             cur.ngramHist1      = ngramHist1;
             cur.ngramSegPos     = ngramSegPos;
@@ -7632,6 +7910,7 @@ public:
     // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` as pre-decode rewind snapshot!
     void saveSlotSnapshot(int idx) {
         bindSlot(idx);
+        if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
         uint32_t s = sl.activeStateSlot;
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -7688,6 +7967,8 @@ public:
         [cb waitUntilCompleted];
 
         sl.activeStateSlot = 0; activeStateSlot = 0;
+        sl.dnBaseSlot = 0; dnBaseSlot = 0;
+        sl.dnReplayKeep = 0; dnReplayKeep = 0;
         sl.pos             = sl.snapPos;
         sl.mtpPos          = sl.snapMtpPos;
         sl.tokens          = sl.snapTokens;
@@ -7706,7 +7987,11 @@ public:
                          uint32_t maxLayers = NUM_LAYERS, uint32_t *outLayersDone = nullptr,
                          bool *outChunkFinished = nullptr, uint32_t *outChunkT = nullptr) {
         bindSlot(idx);
+        if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
+        if (sl.prefillOffset == 0 && !sl.pendingPrompt.empty()) {
+            recordDraftTokens(sl.pendingPrompt.data(), sl.pendingPrompt.size());
+        }
         size_t totalDelta = sl.pendingPrompt.size();
         size_t rem = totalDelta - sl.prefillOffset;
         if (rem == 0) {
@@ -8043,8 +8328,12 @@ public:
     // - Updates EACH agent's independent DeltaNet, PLE, QSA KV, QSA Indexer, and MTP KV at its OWN context length!
     void forwardMultiSlotStep(const int *slotIdxs, uint32_t S, uint32_t *outNewToks, double *outGpuMs = nullptr) {
         if (S == 0 || S > 4u) return;
+        for (uint32_t i = 0; i < S; ++i) {
+            if (daemonSlots[slotIdxs[i]].dnReplayKeep > 0u) { bindSlot(slotIdxs[i]); flushDeferredDeltaNet(); }
+        }
         syncBoundSlotOut();
         boundSlotIdx = -1; // Prevent stale engine ngramHist/activeStateSlot from clobbering any slot on subsequent steps!
+        workInterval.beginStep();
 
         // 1. Fire async SSD PLE lookups for all S agents BEFORE Layer 0!
         if (useNgramSSD) launchAsyncNgramMultiSlot(slotIdxs, S);
@@ -8754,26 +9043,53 @@ public:
         memBarrier(enc);
 
         encodeHCPreBatch(enc, mtp.finalMixer, B, bMtpHyper, true);
-        QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
-        [enc setTexture:texQ4Lut atIndex:0];
-        [enc setComputePipelineState:pQ4GemvB];
-        [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
-        [enc setBuffer:bMixedInH4 offset:0 atIndex:2];         [enc setBuffer:bLogits offset:0 atIndex:3];
-        [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setTexture:texE2M1Lut atIndex:0];
-        memBarrier(enc);
+        if (useDraftShortlist && pQ4GemvBShort && pArgmax2BShort) {
+            recordDraftTokens(daemonSlots[s0].draftTailIds.data(), daemonSlots[s0].draftTailIds.size());
+            recordDraftTokens(daemonSlots[s1].draftTailIds.data(), daemonSlots[s1].draftTailIds.size());
+            uint32_t totalRows = DRAFT_LEAD_ROWS + (uint32_t)draftTailIds.size();
+            Q4ShortlistParams sp = { DRAFT_LEAD_ROWS, totalRows, HIDDEN, B };
+            [enc setTexture:texQ4Lut atIndex:0];
+            [enc setComputePipelineState:pQ4GemvBShort];
+            [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
+            [enc setBuffer:bMixedInH4 offset:0 atIndex:2];         [enc setBuffer:bLogits offset:0 atIndex:3];
+            [enc setBuffer:bDraftTailIds offset:0 atIndex:4];      [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((totalRows + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setTexture:texE2M1Lut atIndex:0];
+            memBarrier(enc);
 
-        uint32_t V = VOCAB_SIZE;
-        [enc setComputePipelineState:pArgmax1B];
-        [enc setBuffer:bLogits offset:0 atIndex:0]; [enc setBuffer:bArgMaxV offset:0 atIndex:1];
-        [enc setBuffer:bArgMaxI offset:0 atIndex:2]; [enc setBytes:&V length:4 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        memBarrier(enc);
-        [enc setComputePipelineState:pArgmax2B];
-        [enc setBuffer:bArgMaxV offset:0 atIndex:0]; [enc setBuffer:bArgMaxI offset:0 atIndex:1];
-        [enc setBuffer:bOutToken offset:0 atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:pArgmax1B];
+            [enc setBuffer:bLogits offset:0 atIndex:0]; [enc setBuffer:bArgMaxV offset:0 atIndex:1];
+            [enc setBuffer:bArgMaxI offset:0 atIndex:2]; [enc setBytes:&totalRows length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            memBarrier(enc);
+            uint32_t lead = DRAFT_LEAD_ROWS;
+            [enc setComputePipelineState:pArgmax2BShort];
+            [enc setBuffer:bArgMaxV offset:0 atIndex:0]; [enc setBuffer:bArgMaxI offset:0 atIndex:1];
+            [enc setBuffer:bDraftTailIds offset:0 atIndex:2]; [enc setBuffer:bOutToken offset:0 atIndex:3];
+            [enc setBytes:&lead length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
+            [enc setTexture:texQ4Lut atIndex:0];
+            [enc setComputePipelineState:pQ4GemvB];
+            [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
+            [enc setBuffer:bMixedInH4 offset:0 atIndex:2];         [enc setBuffer:bLogits offset:0 atIndex:3];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setTexture:texE2M1Lut atIndex:0];
+            memBarrier(enc);
+
+            uint32_t V = VOCAB_SIZE;
+            [enc setComputePipelineState:pArgmax1B];
+            [enc setBuffer:bLogits offset:0 atIndex:0]; [enc setBuffer:bArgMaxV offset:0 atIndex:1];
+            [enc setBuffer:bArgMaxI offset:0 atIndex:2]; [enc setBytes:&V length:4 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(256, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            memBarrier(enc);
+            [enc setComputePipelineState:pArgmax2B];
+            [enc setBuffer:bArgMaxV offset:0 atIndex:0]; [enc setBuffer:bArgMaxI offset:0 atIndex:1];
+            [enc setBuffer:bOutToken offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         [enc endEncoding];
         [cb commit];
@@ -8791,8 +9107,11 @@ public:
     void forwardMultiSlotMtp2Step(int s0, int s1, const uint32_t drafts[2],
                                   uint32_t outTarget4[4], uint32_t outSlots2[2][2], NgramSnapshot outNg2[2][2],
                                   double *outGpuMs = nullptr) {
+        if (daemonSlots[s0].dnReplayKeep > 0u) { bindSlot(s0); flushDeferredDeltaNet(); }
+        if (daemonSlots[s1].dnReplayKeep > 0u) { bindSlot(s1); flushDeferredDeltaNet(); }
         syncBoundSlotOut();
         boundSlotIdx = -1;
+        workInterval.beginStep();
         int pair[2] = { s0, s1 };
         uint32_t toks4[4] = { daemonSlots[s0].nextTok, drafts[0], daemonSlots[s1].nextTok, drafts[1] };
 
@@ -9429,10 +9748,12 @@ public:
                     if ((int)gen.size() < maxNewToks) gen.push_back(tok);
                     if (tok == 248046u || tok == 248044u) { hitEos = true; break; }
                 }
-                activeStateSlot = outSlots[numAccept];
+                commitSpeculativeState(outSlots, B, numAccept);
                 if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
+                if (numAccept > 0u) recordDraftTokens(drafts, numAccept);
                 if (!hitEos && (int)gen.size() < maxNewToks) {
                     nextTok = targetOut[numAccept];
+                    recordDraftTokens(&nextTok, 1u);
                     gen.push_back(nextTok);
                 }
                 totDr += curK; totAcc += numAccept; totCyc++;
@@ -9891,6 +10212,8 @@ public:
                     sl.pos = 0;
                     sl.mtpPos = 0;
                     sl.activeStateSlot = 0; activeStateSlot = 0;
+        sl.dnBaseSlot = 0; dnBaseSlot = 0;
+        sl.dnReplayKeep = 0; dnReplayKeep = 0;
                     sl.ngramHist0 = EOS_ID; sl.ngramHist1 = EOS_ID; sl.ngramSegPos = 0;
                     ngramHist0 = EOS_ID; ngramHist1 = EOS_ID; ngramSegPos = 0;
                     sl.hasWarmState = false;
@@ -10103,12 +10426,14 @@ public:
                         sl.tokens.push_back(sl.nextTok);
                         for (uint32_t a = 0; a < numAccept; a++) sl.tokens.push_back(draftToks[a]);
 
-                        activeStateSlot = outSlots[numAccept];
+                        commitSpeculativeState(outSlots, B, numAccept);
                         if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
+                        if (numAccept > 0u) recordDraftTokens(draftToks, numAccept);
 
                         uint32_t emittedThisCycle = numAccept;
                         if (!sl.hitEos && sl.generated < maxG) {
                             sl.nextTok = targetOut[numAccept];
+                            recordDraftTokens(&sl.nextTok, 1u);
                             sl.generated++; totalToksGen++; emittedThisCycle++;
                             if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
                                 sl.hitEos = true;
@@ -10125,13 +10450,14 @@ public:
                         cumMtpDrafted += K; cumMtpAccepted += numAccept;
                         winWallMs += cyMs; winGpuMs += (mtpMs + verMs); winToks += emittedThisCycle; winCycs++;
 
-                        // Adaptive K controller: keep B <= 4 (K <= 3) in daemon mode so we stay on the fast half4 path
-                        // AND never touch bChPleKey[0] while a T=1024 layer-sliced prefill is in flight!
+                        // Adaptive K controller: EWMA acceptance rate selects optimal K in {1, 2, 3}
+                        // (drops to K=1 on very high-entropy prose where draft 2+ misses, stays K=3 on code/JSON!)
                         double stepRate = (double)numAccept / (double)std::max(1u, K);
                         sl.mtpAcceptEma = 0.80 * sl.mtpAcceptEma + 0.20 * stepRate;
-                        uint32_t maxK = std::max(2u, std::min(3u, sl.mtpK));
-                        if (sl.mtpAcceptEma >= 0.72 && maxK >= 3u) sl.dynMtpK = 3u;
-                        else sl.dynMtpK = 2u;
+                        uint32_t maxK = std::max(1u, std::min(3u, sl.mtpK));
+                        if (sl.mtpAcceptEma >= 0.65 && maxK >= 3u) sl.dynMtpK = 3u;
+                        else if (sl.mtpAcceptEma >= 0.35 && maxK >= 2u) sl.dynMtpK = 2u;
+                        else sl.dynMtpK = 1u;
 
                         sl.prevRefreshPos = sl.mtpPos + 1u;
                         sl.prevNumAccept  = numAccept;
@@ -10429,6 +10755,8 @@ int main(int argc, char **argv) {
         bool testMultiSlot = false;
         bool benchMtpKFlag = false;
         bool noChunkPrefill = false;
+        bool useDraftShortlistFlag = true;
+        bool useDeferredDnFlag     = true;
         bool daemonFlag = false;
         std::string saveCtxPath, loadCtxPath;
         uint32_t mtpK = 3;
@@ -10465,6 +10793,8 @@ int main(int argc, char **argv) {
             else if (a == "--test-multislot") testMultiSlot = true;
             else if (a == "--bench-mtp-k") benchMtpKFlag = true;
             else if (a == "--no-chunk-prefill") noChunkPrefill = true;
+            else if (a == "--no-draft-shortlist") useDraftShortlistFlag = false;
+            else if (a == "--no-deferred-dn") useDeferredDnFlag = false;
             else if (a == "--chunk-size" && i + 1 < argc) reqChunkSize = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--mtp-k" && i + 1 < argc) mtpK = std::max(1u, std::min(6u, (uint32_t)std::stoul(argv[++i])));
             else if (a == "--max-ctx" && i + 1 < argc) reqMaxCtx = (uint32_t)std::stoul(argv[++i]);
@@ -10533,6 +10863,8 @@ int main(int argc, char **argv) {
 
         Qwen4MetalEngine eng;
         eng.daemonMode = daemonFlag;
+        eng.useDraftShortlist = useDraftShortlistFlag;
+        eng.useDeferredDn     = useDeferredDnFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
         if (!eng.init(weightsDir, metallib, fastQ8, fastQ4, useNgram, useMtp, useAmx, useAne, useRtQsa, reqMaxCtx, (uint32_t)reqKvQuant, reqChunkSize, useRtIndexer)) return 1;
         if (daemonFlag) { eng.runDaemon(mtpK); return 0; }
@@ -10650,14 +10982,16 @@ int main(int argc, char **argv) {
                     if (tok == 248046 || tok == 248044) { hitEos = true; break; }
                 }
 
-                // 0-ns state commit to exact accepted slot!
-                eng.activeStateSlot = outSlots[numAccept];
+                // 0-ns state commit to exact accepted slot (deferred DeltaNet tape replay)!
+                eng.commitSpeculativeState(outSlots, B, numAccept);
                 if (eng.useNgramSSD) eng.restoreNgramSnapshot(ngSnaps[numAccept]);
+                if (numAccept > 0u) eng.recordDraftTokens(draftToks, numAccept);
 
                 // Bonus / corrected true target token at targetOut[numAccept]!
                 uint32_t emittedThisCycle = numAccept;
                 if (!hitEos && generated < maxNew) {
                     nextTok = targetOut[numAccept];
+                    eng.recordDraftTokens(&nextTok, 1u);
                     generated++;
                     emittedThisCycle++;
                     std::cout << "TOK " << nextTok << "\n" << std::flush;
