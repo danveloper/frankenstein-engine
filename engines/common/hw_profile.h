@@ -84,7 +84,9 @@ struct HwProfile {
     // ---- Muse prefill: 3-way FFN split of the 19,968 intermediate channels ----
     //   GPU : [0, I - ane - amx)   AMX : next museAmxFfnDim   ANE : last museAneFfnTiles*1536
     uint32_t museAneFfnTiles  = 4;     // static INT8 ANE tiles of 1536 ch (SRAM-resident)
-    uint32_t museAmxFfnDim    = 4608;  // AMX_FMA16 slice (multiple of 64)
+    uint32_t museAmxFfnDim    = 4608;  // AMX_FMA16 slice, 1-step B=512 prefill (multiple of 64)
+    uint32_t museAmxFfnDim2S  = 6144;  // AMX_FMA16 slice, 2-step B=1024 daemon prefill (0 = GPU + ANE only)
+    bool     museTwoStep      = true;  // 2-step B=1024 pipelined prefill (daemon mode)
     uint32_t museAmxOprojDim  = 2560;  // AMX share of o_proj rows (multiple of 64)
     uint32_t museFabricMinB   = 320;   // smallest prefill chunk that engages ANE+AMX
     uint32_t amxWorkers       = 12;    // AMX GEMM worker threads
@@ -127,6 +129,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.gpuCoresHint    = 20;
         p.museAneFfnTiles = 5;
         p.museAmxFfnDim   = 0;      // 0 = no AMX prefill slices (GPU + ANE only)
+        p.museAmxFfnDim2S = 0;
         p.museAmxOprojDim = 0;
         p.museFabricMinB  = 320;
         p.amxWorkers      = 6;      // one per Super core (single L2 cluster); used if AMX is re-enabled
@@ -307,6 +310,8 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     auto note = [&](bool hit, const char *k) { if (hit) c.overrides.push_back(k); };
     note(envU32 ("MUSE_ANE_FFN_TILES", p.museAneFfnTiles), "MUSE_ANE_FFN_TILES");
     note(envU32 ("MUSE_AMX_FFN_DIM",   p.museAmxFfnDim),   "MUSE_AMX_FFN_DIM");
+    note(envU32 ("MUSE_AMX_FFN_DIM_2S", p.museAmxFfnDim2S), "MUSE_AMX_FFN_DIM_2S");
+    note(envBool("MUSE_TWO_STEP",      p.museTwoStep),     "MUSE_TWO_STEP");
     note(envU32 ("MUSE_AMX_OPROJ_DIM", p.museAmxOprojDim), "MUSE_AMX_OPROJ_DIM");
     note(envU32 ("MUSE_FABRIC_MIN_B",  p.museFabricMinB),  "MUSE_FABRIC_MIN_B");
     note(envU32 ("AMX_WORKERS",        p.amxWorkers),      "AMX_WORKERS");

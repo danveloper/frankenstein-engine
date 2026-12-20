@@ -39,7 +39,9 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Knob | `m3-max` (stock) | `m5-pro` | Env override (`FRANKENSTEIN_` + …) |
 |---|---|---|---|
 | Muse ANE static FFN tiles (×1536 ch) | 4 | **5** | `MUSE_ANE_FFN_TILES` |
-| Muse AMX FFN slice (ch) | 4608 | **0 (off)** | `MUSE_AMX_FFN_DIM` |
+| Muse AMX FFN slice, B=512 chunks (ch) | 4608 | **0 (off)** | `MUSE_AMX_FFN_DIM` |
+| Muse AMX FFN slice, two-step B=1024 daemon prefill (ch) | 6144 | **0 (off)** | `MUSE_AMX_FFN_DIM_2S` |
+| Muse two-step B=1024 daemon prefill | on | on | `MUSE_TWO_STEP` |
 | Muse AMX o_proj rows | 2560 | **0 (off)** | `MUSE_AMX_OPROJ_DIM` |
 | Smallest chunk that uses ANE/AMX | 320 | 320 | `MUSE_FABRIC_MIN_B` |
 | AMX worker threads | 12 | 6 | `AMX_WORKERS` |
@@ -137,7 +139,34 @@ Once the GPU runs FFN at about 22 TFLOP/s, the CPU AMX slice finishes after the 
 only adds a synchronisation point. Taking that work back onto the GPU and giving the ANE one more
 SRAM-resident INT8 tile is the best split.
 
-For Qwen4, decode (`--fast-q4 --frankenstein`, 60-token prompt, 200 tokens) is about 116 tok/s
+### Two-step daemon prefill
+
+In daemon mode (the HUD and OpenAI server), upstream prefills 1,024 tokens per step as two
+pipelined 512-token halves: one half's attention overlaps the other half's GPU + ANE + AMX FFN.
+Stock splits each half's FFN as GPU 7,680 / AMX 6,144 / ANE 6,144 channels. The profile now sizes
+this split too. With AMX at 0 the step runs GPU + ANE only, and the ANE share follows
+`MUSE_ANE_FFN_TILES`.
+
+Measured with the daemon (`REQ` over stdin, `--no-disk-cache`), prefill speed = prompt tokens / time
+to first token, on 6,259- and 16,384-token prompts, 2–3 runs each:
+
+| Two-step split on M5 Pro (tensor ops on) | 6K tok/s | 16K tok/s |
+|---|---|---|
+| Two-step off (B=512 chunks, ANE 5 tiles) | 346–348 | 334–338 |
+| AMX 6144 (stock size), ANE 5 tiles | 216–280 | 239–240 |
+| AMX 3072, ANE 5 tiles | 333–340 | 321–326 |
+| **AMX off, ANE 5 tiles** | **340–426** | **318–352** |
+| AMX off, ANE 4 tiles | 347–400 | 331–333 |
+| AMX off, ANE 6 tiles | 331–392 | 319–365 |
+| AMX off, ANE 7 / 8 tiles | 335–339 / 342–343 | 325–328 / 346 |
+
+As with B=512 chunks, the AMX slice only slows the M5 down. The tile counts from 4 to 8 are within
+run-to-run noise of each other, so the profile keeps 5 tiles, which is also the best for B=512 chunks.
+The first request after a tile change runs slower because the ANE compiles the new tile models.
+
+### Qwen4
+
+For Qwen4, decode (`--fast-q4 --frankenstein`, 60-token prompt, 200 tokens) was about 116 tok/s
 whether the ANE and AMX are on or off. MTP K=2 gives 109 tok/s and K=3 gives 116. On an
 11,154-token prompt, the ANE and AMX help: prefill runs at 525 vs 483 tok/s, and decode at 98 vs
 84–90 tok/s, so they stay on.
@@ -149,7 +178,25 @@ kernels to tensor ops is left for later.
 
 ## End-to-end results (M5 Pro, 64 GB)
 
-These compare the unmodified upstream build with the `m5-pro` profile, on the same machine and the
+### Against upstream `78fe8ad` (two-step daemon pipeline)
+
+The current upstream build compared with this branch's `m5-pro` profile, on the same machine. Daemon
+rows use the method from the two-step section above. Ranges cover 2–5 runs.
+
+| Benchmark | Upstream | `m5-pro` | Gain |
+|---|---|---|---|
+| Muse daemon prefill, 6,259 tokens | 185–204 tok/s | 340–426 tok/s | 1.8–2.1× |
+| Muse daemon prefill, 16,384 tokens | 187–195 tok/s | 318–352 tok/s | 1.7–1.8× |
+| Muse daemon decode, greedy (256 tokens) | 18.6 tok/s | 22.2–22.8 tok/s | 1.2× |
+| Muse CLI prefill, 2,159 tokens | 157 tok/s | 402 tok/s | 2.6× |
+| Qwen4 decode, 60-token prompt (200 tokens) | 124.6–125.0 tok/s | 124.9–125.4 tok/s | same output |
+
+With `--hw-profile m3-max`, this branch gives the same Muse logits as upstream
+(`PARITY_LM_TOP5` identical) and the same Qwen4 output.
+
+### Against upstream `f411e58` (before the two-step pipeline)
+
+These compare the then-current upstream build with the `m5-pro` profile, on the same machine and the
 same prompts. Ranges cover 2–3 runs; thermals cause 5–10% run-to-run variation.
 
 | Benchmark | Upstream (stock M3 Max tuning) | `m5-pro` | Gain |
