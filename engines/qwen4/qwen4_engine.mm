@@ -1314,7 +1314,7 @@ public:
     std::atomic<uint64_t> totalFpgaGates{0};
     double lastFpgaTBitOps = 0.0, lastFpgaMs = 0.0;
     std::atomic<uint64_t> totalSsdPreads{0}, totalSsdBytesRead{0};
-    bool reusePleChunkRows = true;
+    bool reusePleChunkRows = false;
     double lastRtRaysSec = 0.0, lastRtBvhMb = 0.0;
     uint32_t lastRtHits = 0;
     double kvAllocGiB = 0.0;
