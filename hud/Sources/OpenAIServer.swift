@@ -1022,11 +1022,12 @@ final class OpenAIServer: @unchecked Sendable {
         let stream = (bodyObj["stream"] as? Bool) ?? false
         let maxTokens = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int) ?? 2048
         // Model-specific defaults when client omits sampling params:
+        //   - Qwen4-35B-A3B: official generation_config.json is temp 1.0, top_p 0.95, top_k 20
         //   - Nemotron Cascade-3: official eval config is temp 1.0, top_p 0.95, top_k 64
         //   - Muse Glimmer 1.5: 0.8 (keeps coding tool calls sharp without greedy loops)
-        //   - Qwen4-35B-A3B: 0.0 (greedy)
-        let defaultTemp: Double = (resolvedModel == .nemotron3) ? 1.0 : (resolvedModel == .muse15 ? 0.8 : 0.0)
+        let defaultTemp: Double = (resolvedModel == .muse15) ? 0.8 : 1.0
         let temp = (bodyObj["temperature"] as? Double) ?? defaultTemp
+        let topP = (bodyObj["top_p"] as? Double) ?? 0.95
         let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .qwen4 ? 20 : 64)
         let chatTemplateKwargs = bodyObj["chat_template_kwargs"] as? [String: Any]
         let reasoningEffort = (bodyObj["reasoning_effort"] as? String)
@@ -1114,6 +1115,7 @@ final class OpenAIServer: @unchecked Sendable {
             imgFile: encRes.imgFile,
             maxTokens: maxTokens,
             temp: temp,
+            topP: topP,
             topK: topK,
             mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
             clientLabel: clientLabel,
@@ -1476,8 +1478,10 @@ final class OpenAIServer: @unchecked Sendable {
         let prompt = (bodyObj["prompt"] as? String) ?? ""
         let stream = (bodyObj["stream"] as? Bool) ?? false
         let maxTokens = (bodyObj["max_tokens"] as? Int) ?? 256
-        let defaultTemp: Double = (resolvedModel == .nemotron3) ? 1.0 : (resolvedModel == .muse15 ? 0.8 : 0.0)
+        let defaultTemp: Double = (resolvedModel == .muse15) ? 0.8 : 1.0
         let temp = (bodyObj["temperature"] as? Double) ?? defaultTemp
+        let topP = (bodyObj["top_p"] as? Double) ?? 0.95
+        let topK = (bodyObj["top_k"] as? Int) ?? (resolvedModel == .qwen4 ? 20 : 64)
 
         let reqId = "cmpl-\(UUID().uuidString.prefix(12).lowercased())"
         let created = Int(Date().timeIntervalSince1970)
@@ -1508,7 +1512,8 @@ final class OpenAIServer: @unchecked Sendable {
             tokFile: tmpTokFile,
             maxTokens: maxTokens,
             temp: temp,
-            topK: 20,
+            topP: topP,
+            topK: topK,
             mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
             clientLabel: detectClient(req.headers, bodyObj: bodyObj),
             promptPreview: String(prompt.replacingOccurrences(of: "\n", with: " ").prefix(120))

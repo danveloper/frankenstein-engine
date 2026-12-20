@@ -3190,7 +3190,9 @@ kernel void k_qsa_idx_score_hist_q8(device const float* idxQ       [[buffer(0)]]
         d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
 
         if (qLane == 0u) {
-            float s = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f; // 1 / sqrt(128)
+            float s = (g < 4u)
+                ? as_type<float>(2046u << 20u) // Pin sink groups 0..3 (tokens 0..15: effort header + prompt start)
+                : (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f; // 1 / sqrt(128)
             scoresOut[(ulong)bi * p.scoreStride + g] = s;
             myBin = min(2047u, as_type<uint>(s) >> 20u);
         }
@@ -3272,7 +3274,9 @@ kernel void k_qsa_idx_score_hist_q8_mb(device const float* idxQ          [[buffe
             d2 += simd_shuffle_xor(d2, 2u); d2 += simd_shuffle_xor(d2, 1u);
             d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
             if (qLane == 0u) {
-                float s = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
+                float s = (g < 4u)
+                    ? as_type<float>(2046u << 20u)
+                    : (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
                 scoresOut[(ulong)bi * p.scoreStride + g] = s;
                 myBin = min(2047u, as_type<uint>(s) >> 20u);
             }
@@ -4699,7 +4703,9 @@ kernel void k_qsa_idx_score_hist_sb16(device const float* idxQ       [[buffer(0)
             d2 += simd_shuffle_xor(d2, 2u); d2 += simd_shuffle_xor(d2, 1u);
             d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
             if (qLane == 0u) {
-                float s = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
+                float s = (g < 4u)
+                    ? as_type<float>(2046u << 20u)
+                    : (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
                 scoresOut[(ulong)bi * p.scoreStride + g] = s;
                 myBin = min(2047u, as_type<uint>(s) >> 20u);
             }
@@ -5795,7 +5801,9 @@ kernel void k_qsa_rt_rerank_hist_q8(device const float* idxQ         [[buffer(0)
     d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
 
     if (qLane == 0u) {
-        float s = (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
+        float s = (g < 4u)
+            ? as_type<float>(2046u << 20u)
+            : (max(0.0f, d0) + max(0.0f, d1) + max(0.0f, d2) + max(0.0f, d3)) * 0.0883883476f;
         candScoresOut[bi * strideG + ci] = s;
         candGroupsOut[bi * strideG + ci] = g;
         uint bin = min(2047u, as_type<uint>(s) >> 20u);

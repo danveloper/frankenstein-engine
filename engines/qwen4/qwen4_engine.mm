@@ -8191,7 +8191,9 @@ public:
         bool cachedCredited = false;
         uint32_t mtpK = 2;
         float temp = 0.0f;
+        float topP = 0.95f;
         int topK = 20;
+        std::mt19937 rng{1337u};
         bool hitEos = false;
         bool cancelled = false;
         // MTP-K2..K6 & Adaptive K rolling state
@@ -8557,6 +8559,135 @@ public:
         sl.mtpSynced         = true;
     }
 
+    struct SampledProb {
+        uint32_t tok;
+        float    prob;
+    };
+
+    // Build exact truncated target distribution (temperature + top_k + top_p) from FP32 logits[VOCAB_SIZE].
+    static uint32_t buildTargetDist(const float *lg, float temp, float topP, int topK,
+                                    SampledProb *outItems, uint32_t maxCap = 256u) {
+        uint32_t K = (topK > 0) ? (uint32_t)std::min<int>(topK, (int)maxCap) : maxCap;
+        if (K < 1u) K = 1u;
+        float vals[256];
+        uint32_t ids[256];
+        uint32_t cnt = 0u;
+        float minTop = -1e30f;
+        uint32_t minIdx = 0u;
+        for (uint32_t i = 0; i < VOCAB_SIZE; ++i) {
+            float v = lg[i];
+            if (cnt < K) {
+                vals[cnt] = v;
+                ids[cnt]  = i;
+                cnt++;
+                if (cnt == K) {
+                    minTop = vals[0]; minIdx = 0u;
+                    for (uint32_t j = 1u; j < K; ++j) {
+                        if (vals[j] < minTop) { minTop = vals[j]; minIdx = j; }
+                    }
+                }
+            } else if (v > minTop) {
+                vals[minIdx] = v;
+                ids[minIdx]  = i;
+                minTop = vals[0]; minIdx = 0u;
+                for (uint32_t j = 1u; j < K; ++j) {
+                    if (vals[j] < minTop) { minTop = vals[j]; minIdx = j; }
+                }
+            }
+        }
+        for (uint32_t i = 1u; i < cnt; ++i) {
+            float kv = vals[i]; uint32_t ki = ids[i];
+            uint32_t j = i;
+            while (j > 0u && vals[j - 1u] < kv) {
+                vals[j] = vals[j - 1u]; ids[j] = ids[j - 1u];
+                --j;
+            }
+            vals[j] = kv; ids[j] = ki;
+        }
+        float invT = 1.0f / std::max(temp, 1e-4f);
+        float maxV = vals[0];
+        double sumW = 0.0;
+        double ws[256];
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            double w = std::exp((double)(vals[i] - maxV) * (double)invT);
+            ws[i] = w;
+            sumW += w;
+        }
+        if (sumW <= 0.0 || !std::isfinite(sumW)) {
+            outItems[0] = { ids[0], 1.0f };
+            return 1u;
+        }
+        float pCut = std::clamp(topP, 1e-4f, 1.0f);
+        double cum = 0.0, keepSum = 0.0;
+        uint32_t keep = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            double p = ws[i] / sumW;
+            keep++;
+            keepSum += ws[i];
+            cum += p;
+            if (pCut < 0.9999f && cum >= (double)pCut) break;
+        }
+        for (uint32_t i = 0u; i < keep; ++i) {
+            outItems[i] = { ids[i], (float)(ws[i] / keepSum) };
+        }
+        return keep;
+    }
+
+    static uint32_t sampleFromLogits(const float *lg, float temp, float topP, int topK,
+                                     std::mt19937 &rng, uint32_t greedyFallback) {
+        if (temp <= 1e-4f) return greedyFallback;
+        SampledProb items[256];
+        uint32_t n = buildTargetDist(lg, temp, topP, topK, items);
+        if (n <= 1u) return items[0].tok;
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        float r = uni(rng), cum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            cum += items[i].prob;
+            if (r <= cum) return items[i].tok;
+        }
+        return items[0].tok;
+    }
+
+    // Exact Leviathan rejection verification for a deterministic point-mass draft token (q(draftTok)=1)
+    // against target distribution p(temp, topP, topK): unbiased & 100% distribution-exact!
+    static bool verifyPointDraftToken(const float *lg, uint32_t draftTok, float temp, float topP, int topK,
+                                      std::mt19937 &rng, uint32_t greedyTok, uint32_t &outCorrTok) {
+        if (temp <= 1e-4f) {
+            if (draftTok == greedyTok) return true;
+            outCorrTok = greedyTok;
+            return false;
+        }
+        SampledProb items[256];
+        uint32_t n = buildTargetDist(lg, temp, topP, topK, items);
+        float pDraft = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok == draftTok) { pDraft = items[i].prob; break; }
+        }
+        if (pDraft >= 1.0f - 1e-6f) return true;
+        std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+        if (pDraft > 0.0f && uni(rng) < pDraft) return true;
+
+        float remSum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok != draftTok) remSum += items[i].prob;
+        }
+        if (remSum <= 1e-7f) {
+            outCorrTok = items[0].tok;
+            return false;
+        }
+        float r = uni(rng) * remSum, cum = 0.0f;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok == draftTok) continue;
+            cum += items[i].prob;
+            if (r <= cum) { outCorrTok = items[i].tok; return false; }
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (items[i].tok != draftTok) { outCorrTok = items[i].tok; return false; }
+        }
+        outCorrTok = items[0].tok;
+        return false;
+    }
+
     // Prefill ONE chunk OR one 10-layer slice of a T=1024 chunk on slot `idx`!
     // Supports pos > 0 continuation, 44-model ANE fleet (incl. DynRouted @ T=1024), double-buffered SSD+2xAMX,
     // 10-layer slicing (~195ms/slice -> 4x smoother concurrent decode!), and fast B=4 path (T < 128).
@@ -8636,7 +8767,7 @@ public:
             }
             curChunkUseMrope = false;
             if (isLast) {
-                sl.nextTok = *(uint32_t *)bOutToken.contents;
+                sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, *(uint32_t *)bOutToken.contents);
                 copyHyperSlot(bHyperState, 0, sl.bSavedHyper0, 0);
                 // Release temporary vision embeddings once prompt prefill finishes!
                 sl.visEmbBuf = nil;
@@ -8876,7 +9007,8 @@ public:
                 }
                 lastB = B;
                 if (bLast) {
-                    sl.nextTok = argOut[B - 1u];
+                    const float *lgLast = (const float *)bLogits.contents + (size_t)(B - 1u) * VOCAB_SIZE;
+                    sl.nextTok = sampleFromLogits(lgLast, sl.temp, sl.topP, sl.topK, sl.rng, argOut[B - 1u]);
                 }
                 sl.tokens.insert(sl.tokens.end(), chunkPtr + j, chunkPtr + j + B);
                 sl.pos += B;
@@ -9393,7 +9525,8 @@ public:
             sl.pos++;
             sl.mtpPos = sl.pos - 1u;
             sl.prevNumAccept = 0;
-            outNewToks[si] = res[si];
+            const float *lg = (const float *)bLogits.contents + (size_t)si * VOCAB_SIZE;
+            outNewToks[si] = sampleFromLogits(lg, sl.temp, sl.topP, sl.topK, sl.rng, res[si]);
         }
     }
 
@@ -10421,6 +10554,7 @@ public:
             std::string id;
             int maxTokens;
             float temp;
+            float topP = 0.95f;
             int topK;
             uint32_t mtpK;
             std::string clientTag;
@@ -10682,7 +10816,14 @@ public:
                 } else if (cmd == "REQ") {
                     DaemonReq r;
                     ss >> r.id >> r.maxTokens >> r.temp >> r.topK >> r.mtpK >> r.clientTag >> r.tokFile;
-                    if (ss >> r.imgFile) { /* optional .q4v multimodal patch binary */ }
+                    std::string extraTok;
+                    while (ss >> extraTok) {
+                        if (extraTok.rfind("top_p=", 0) == 0) {
+                            try { r.topP = std::clamp(std::stof(extraTok.substr(6)), 0.01f, 1.0f); } catch (...) {}
+                        } else if (r.imgFile.empty()) {
+                            r.imgFile = extraTok;
+                        }
+                    }
                     // Backwards-compat if caller omitted clientTag
                     if (r.tokFile.empty() && !r.clientTag.empty()) {
                         r.tokFile = r.clientTag;
@@ -10865,7 +11006,12 @@ public:
                 sl.clientTag = req.clientTag;
                 sl.maxGen = req.maxTokens;
                 sl.temp = req.temp;
+                sl.topP = req.topP;
                 sl.topK = req.topK;
+                {
+                    std::random_device rd;
+                    sl.rng.seed(rd() ^ (uint32_t)((tickSeq + 1ULL) * 2654435761ULL));
+                }
                 sl.mtpK = std::max(1u, std::min(6u, std::max(req.mtpK, defaultMtpK)));
                 sl.dynMtpK = std::min<uint32_t>(sl.mtpK, 3u);
                 sl.mtpAcceptEma = 0.85;
@@ -11238,17 +11384,29 @@ public:
                             curHidBuf = bMsHyper;
                         }
 
+                        const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
+                        uint32_t bonusTok = targetOut[0];
+                        bool rejected = false;
                         {
                             std::lock_guard<std::mutex> olk(outMtx);
-                            while (numAccept < K && draftToks[numAccept] == targetOut[numAccept]) {
-                                uint32_t tok = draftToks[numAccept];
-                                sl.prevAcceptedToks[numAccept] = tok;
-                                numAccept++;
-                                if (sl.generated < maxG) {
-                                    sl.generated++; totalToksGen++;
-                                    if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
-                                    std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                            while (numAccept < K) {
+                                uint32_t corrTok = targetOut[numAccept];
+                                if (verifyPointDraftToken(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                          draftToks[numAccept], sl.temp, sl.topP, sl.topK,
+                                                          sl.rng, targetOut[numAccept], corrTok)) {
+                                    uint32_t tok = draftToks[numAccept];
+                                    sl.prevAcceptedToks[numAccept] = tok;
+                                    numAccept++;
+                                    if (sl.generated < maxG) {
+                                        sl.generated++; totalToksGen++;
+                                        if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
+                                        std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                                    }
+                                } else {
+                                    bonusTok = corrTok;
+                                    rejected = true;
+                                    break;
                                 }
                             }
                         }
@@ -11261,7 +11419,11 @@ public:
 
                         uint32_t emittedThisCycle = numAccept;
                         if (!sl.hitEos && sl.generated < maxG) {
-                            sl.nextTok = targetOut[numAccept];
+                            if (!rejected) {
+                                bonusTok = sampleFromLogits(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                            sl.temp, sl.topP, sl.topK, sl.rng, targetOut[numAccept]);
+                            }
+                            sl.nextTok = bonusTok;
                             recordDraftTokens(&sl.nextTok, 1u);
                             sl.generated++; totalToksGen++; emittedThisCycle++;
                             if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
@@ -11320,17 +11482,29 @@ public:
                             curHidBuf = bMsHyper;
                         }
 
+                        const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
+                        uint32_t bonusTok = targetOut[0];
+                        bool rejected = false;
                         {
                             std::lock_guard<std::mutex> olk(outMtx);
-                            while (numAccept < K && copyDraft[numAccept] == targetOut[numAccept]) {
-                                uint32_t tok = copyDraft[numAccept];
-                                sl.prevAcceptedToks[numAccept] = tok;
-                                numAccept++;
-                                if (sl.generated < maxG) {
-                                    sl.generated++; totalToksGen++;
-                                    if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
-                                    std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                            while (numAccept < K) {
+                                uint32_t corrTok = targetOut[numAccept];
+                                if (verifyPointDraftToken(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                          copyDraft[numAccept], sl.temp, sl.topP, sl.topK,
+                                                          sl.rng, targetOut[numAccept], corrTok)) {
+                                    uint32_t tok = copyDraft[numAccept];
+                                    sl.prevAcceptedToks[numAccept] = tok;
+                                    numAccept++;
+                                    if (sl.generated < maxG) {
+                                        sl.generated++; totalToksGen++;
+                                        if (tok == 248046u || tok == 248044u) { sl.hitEos = true; break; }
+                                        std::cout << "TOK " << sl.reqId << " " << tok << " M\n";
+                                    }
+                                } else {
+                                    bonusTok = corrTok;
+                                    rejected = true;
+                                    break;
                                 }
                             }
                         }
@@ -11343,7 +11517,11 @@ public:
 
                         uint32_t emittedThisCycle = numAccept;
                         if (!sl.hitEos && sl.generated < maxG) {
-                            sl.nextTok = targetOut[numAccept];
+                            if (!rejected) {
+                                bonusTok = sampleFromLogits(lgBase + (size_t)numAccept * VOCAB_SIZE,
+                                                            sl.temp, sl.topP, sl.topK, sl.rng, targetOut[numAccept]);
+                            }
+                            sl.nextTok = bonusTok;
                             recordDraftTokens(&sl.nextTok, 1u);
                             sl.generated++; totalToksGen++; emittedThisCycle++;
                             if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
@@ -11390,7 +11568,7 @@ public:
                         sl.tokens.push_back(fed);
                         sl.pos++;
                         if (useMtp && sl.mtpSynced) sl.mtpPos++;
-                        sl.nextTok = outT[0];
+                        sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, outT[0]);
                         recordDraftTokens(&sl.nextTok, 1u);
                         sl.generated++; totalToksGen++;
                         if (sl.nextTok == 248046u || sl.nextTok == 248044u) {
@@ -11477,12 +11655,16 @@ public:
                             int sIdx = pair[si];
                             auto &sl = daemonSlots[sIdx];
                             int maxG = std::min<int>(sl.maxGen, (int)(maxSeq - sl.pos - 8));
+                            const float *lg0 = (const float *)bLogits.contents + (size_t)(si * 2 + 0) * VOCAB_SIZE;
+                            const float *lg1 = (const float *)bLogits.contents + (size_t)(si * 2 + 1) * VOCAB_SIZE;
                             uint32_t t0Tok = target4[si * 2 + 0];
-                            uint32_t t1Tok = target4[si * 2 + 1];
+                            bool accepted = verifyPointDraftToken(lg0, drafts[si], sl.temp, sl.topP, sl.topK,
+                                                                  sl.rng, target4[si * 2 + 0], t0Tok);
                             sl.reqDrafted += 1; sl.reqCycles += 1;
                             cumMtpDrafted += 1; winDr += 1;
 
-                            if (t0Tok == drafts[si]) {
+                            if (accepted) {
+                                uint32_t t1Tok = sampleFromLogits(lg1, sl.temp, sl.topP, sl.topK, sl.rng, target4[si * 2 + 1]);
                                 // ACCEPTED! Emit draft + target bonus (2 tokens in 1 step!)
                                 sl.reqAccepted += 1; cumMtpAccepted += 1; winAcc += 1;
                                 uint32_t emitted = 0;

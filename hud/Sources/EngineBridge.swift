@@ -751,6 +751,7 @@ final class EngineBridge: @unchecked Sendable {
                        imgFile: String? = nil,
                        maxTokens: Int,
                        temp: Double,
+                       topP: Double = 0.95,
                        topK: Int,
                        mtpK: Int = 3,
                        clientLabel: String,
@@ -783,7 +784,8 @@ final class EngineBridge: @unchecked Sendable {
 
         let specK = (model == .muse15) ? 15 : (model == .nemotron3 ? 0 : mtpK)
         let imgArg = ((model == .muse15 || model == .qwen4) && imgFile != nil) ? " \(imgFile!)" : ""
-        let cmd = "REQ \(reqId) \(maxTokens) \(String(format: "%.3f", temp)) \(topK) \(specK) \(tagToSend) \(tokFile)\(imgArg)\n"
+        let topPArg = (model == .qwen4) ? " top_p=\(String(format: "%.3f", topP))" : ""
+        let cmd = "REQ \(reqId) \(maxTokens) \(String(format: "%.3f", temp)) \(topK) \(specK) \(tagToSend) \(tokFile)\(imgArg)\(topPArg)\n"
         engLock.lock()
         let writeOK: Bool
         if let writeFH = engIn {
