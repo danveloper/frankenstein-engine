@@ -441,14 +441,9 @@ final class EngineBridge: @unchecked Sendable {
         }
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = errPipe
-
-        errPipe.fileHandleForReading.readabilityHandler = { fh in
-            _ = fh.availableData
-        }
+        p.standardError = FileHandle.nullDevice
 
         do {
             try p.run()

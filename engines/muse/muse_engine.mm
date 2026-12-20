@@ -1604,10 +1604,14 @@ struct MuseEngine {
             uint64_t now = mach_absolute_time();
             if (fnStart(group, now, now + periodTicks, nullptr) == 0) open = true;
         }
-        void shutdown() {
+        void endStep() {
             if (group && open) { fnFinish(group, nullptr); open = false; }
+        }
+        void leave() {
+            endStep();
             if (group && joined) { fnLeave(group, joinToken); joined = false; }
         }
+        void shutdown() { leave(); }
     } workInterval;
     id<MTLAccelerationStructure> rtBvh = nil;
     double rtBvhMb = 0.0;
@@ -2639,6 +2643,7 @@ struct MuseEngine {
                             uint32_t B, bool captureDFlash, bool computeLogits, bool logitsOnlyLast,
                             id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr) {
         if (B <= 16u) workInterval.beginStep();
+        else          workInterval.leave();
         memcpy(bTokIds.contents,  tokIds,  B * 4ULL);
         memcpy(bPosArr.contents,  posArr,  B * 4ULL);
         memcpy(bSlotArr.contents, slotArr, B * 4ULL);
@@ -3379,6 +3384,7 @@ struct MuseEngine {
         if (!amxJobs.empty()) amxFfn.submitAsync(std::move(amxJobs));
         [cb commit];
         [cb waitUntilCompleted];
+        workInterval.endStep();
         if (!aneJobs.empty()) ane.waitDone();
         if (!amxJobs.empty()) amxFfn.waitDone();
 
@@ -3681,6 +3687,7 @@ struct MuseEngine {
         if (!aneJobs.empty()) ane.submitAsync(std::move(aneJobs));
         [cb commit];
         [cb waitUntilCompleted];
+        workInterval.endStep();
         if (doAneLm) ane.waitDone();
 
         // 5. Fabric 4: 2x CPU AMX CandidateSelector Bigram Lattice Walk (slots 1..15!)
@@ -4340,6 +4347,7 @@ struct MuseEngine {
                 bool anyActive = false;
                 for (const auto &s : slots) if (s.active) { anyActive = true; break; }
                 if (!anyActive && reqQueue.empty()) {
+                    workInterval.leave();
                     reqCv.wait_for(lk, std::chrono::milliseconds(250), [&]() { return !reqQueue.empty() || quitFlag.load(); });
                     if (quitFlag.load()) break;
                     if (reqQueue.empty()) continue;
@@ -4586,7 +4594,12 @@ struct MuseEngine {
                         if (s.genCount >= s.maxTokens) finishSlot(s, "length");
                     }
                 }
-                if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry("PREFILL"); lastTelemEmit = nowMs(); }
+                bool anyDecWaiting = false;
+                for (const auto &sl : slots) if (sl.active && !sl.prefilling && sl.hasNextTok) { anyDecWaiting = true; break; }
+                if (nowMs() - lastTelemEmit >= 120.0) {
+                    emitTelemetry(anyDecWaiting ? "FUSED" : "PREFILL");
+                    lastTelemEmit = nowMs();
+                }
                 // Interleave! Fall through so any active decoding slots still stream tokens right away!
             }
 
@@ -4672,57 +4685,70 @@ struct MuseEngine {
 
                 if (finished) {
                     finishSlot(s, finReason);
-                    emitTelemetry("IDLE");
+                    bool anyStillActive = false;
+                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                    emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
                     lastTelemEmit = nowMs();
                 } else if (nowMs() - lastTelemEmit >= 120.0) {
-                    emitTelemetry("DECODE");
+                    emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
                     lastTelemEmit = nowMs();
                 }
             } else {
                 // 4b. Multi-Slot Batched Dense Decode (OR Raw B=1 without DFlash):
                 //     100% of the 14.36 GB dense weights shared across ALL active sessions in ONE pass!
-                double tStep0 = nowMs();
-                uint32_t B = (uint32_t)decSlots.size();
-                uint32_t tokBuf[16], posBuf[16], slotBuf[16];
-                for (uint32_t i = 0; i < B; ++i) {
-                    auto &s = slots[decSlots[i]];
-                    tokBuf[i]  = s.nextTok;
-                    posBuf[i]  = s.pos;
-                    slotBuf[i] = (uint32_t)s.slotId;
-                }
-                forwardTargetBatch(tokBuf, posBuf, slotBuf, B, hasDFlash, true, false);
-                if (hasDFlash) dflash2InjectContext(posBuf, slotBuf, B);
-
-                const float    *allLogits = (const float *)bLogits.contents;
-                const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                double dtStep = std::max((nowMs() - tStep0) / 1000.0, 1e-4);
-                uint32_t emittedTot = 0;
-
-                for (uint32_t i = 0; i < B; ++i) {
-                    auto &s = slots[decSlots[i]];
-                    s.historyToks.push_back(s.nextTok);
-                    s.pos++;
-                    s.dflashPos = s.pos;
-                    uint32_t tok = sampleLogits(allLogits + (size_t)i * MUSE_V, s.temp, s.topK, allArgmax[i]);
-                    if (isStopToken(tok)) {
-                        finishSlot(s, "stop");
-                    } else if (s.pos + 2u >= maxCtx) {
-                        finishSlot(s, "length");
-                    } else {
-                        printf("TOK %s %u T\n", s.reqId.c_str(), tok);
-                        s.genCount++; emittedTot++;
-                        s.nextTok = tok;
-                        s.decodeTps = 1.0 / dtStep;
-                        if (s.genCount >= s.maxTokens) finishSlot(s, "length");
+                //     Run a smooth 6-token burst when interleaved with long prefill so decoding sessions don't starve!
+                int burstMax = (pfSlot >= 0) ? 6 : 1;
+                for (int bi = 0; bi < burstMax; ++bi) {
+                    decSlots.clear();
+                    for (int i = 0; i < (int)slots.size(); ++i) {
+                        if (slots[i].active && !slots[i].prefilling && slots[i].hasNextTok) decSlots.push_back(i);
                     }
+                    if (decSlots.empty()) break;
+                    if (bi > 0 && decSlots.size() == 1u && hasDFlash && slots[decSlots[0]].specK > 0) break;
+
+                    double tStep0 = nowMs();
+                    uint32_t B = (uint32_t)decSlots.size();
+                    uint32_t tokBuf[16], posBuf[16], slotBuf[16];
+                    for (uint32_t i = 0; i < B; ++i) {
+                        auto &s = slots[decSlots[i]];
+                        tokBuf[i]  = s.nextTok;
+                        posBuf[i]  = s.pos;
+                        slotBuf[i] = (uint32_t)s.slotId;
+                    }
+                    forwardTargetBatch(tokBuf, posBuf, slotBuf, B, hasDFlash, true, false);
+                    if (hasDFlash) dflash2InjectContext(posBuf, slotBuf, B);
+
+                    const float    *allLogits = (const float *)bLogits.contents;
+                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+                    double dtStep = std::max((nowMs() - tStep0) / 1000.0, 1e-4);
+                    uint32_t emittedTot = 0;
+
+                    for (uint32_t i = 0; i < B; ++i) {
+                        auto &s = slots[decSlots[i]];
+                        s.historyToks.push_back(s.nextTok);
+                        s.pos++;
+                        s.dflashPos = s.pos;
+                        uint32_t tok = sampleLogits(allLogits + (size_t)i * MUSE_V, s.temp, s.topK, allArgmax[i]);
+                        if (isStopToken(tok)) {
+                            finishSlot(s, "stop");
+                        } else if (s.pos + 2u >= maxCtx) {
+                            finishSlot(s, "length");
+                        } else {
+                            printf("TOK %s %u T\n", s.reqId.c_str(), tok);
+                            s.genCount++; emittedTot++;
+                            s.nextTok = tok;
+                            s.decodeTps = 1.0 / dtStep;
+                            if (s.genCount >= s.maxTokens) finishSlot(s, "length");
+                        }
+                    }
+                    fflush(stdout);
+                    totalTokGen.fetch_add(emittedTot);
+                    lastDecodeTps = (double)B / dtStep;
+                    bool anyStillActive = false;
+                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                    if (!anyStillActive) { emitTelemetry("IDLE"); lastTelemEmit = nowMs(); break; }
+                    else if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry("FUSED"); lastTelemEmit = nowMs(); }
                 }
-                fflush(stdout);
-                totalTokGen.fetch_add(emittedTot);
-                lastDecodeTps = (double)B / dtStep;
-                bool anyStillActive = false;
-                for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
-                if (!anyStillActive) { emitTelemetry("IDLE"); lastTelemEmit = nowMs(); }
-                else if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry("FUSED"); lastTelemEmit = nowMs(); }
             }
         }
 

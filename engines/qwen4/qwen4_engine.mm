@@ -196,13 +196,15 @@ struct AppleWorkInterval {
         }
     }
 
-    void shutdown() {
+    void leave() {
         endStep();
         if (group && joined) {
             fnLeave(group, joinToken);
             joined = false;
         }
     }
+
+    void shutdown() { leave(); }
 };
 
 // Private AppleNeuralEngine.framework (_ANEInMemoryModel) wrapper for real Qwen4 MTP Shared Expert on ane0 (h15g)!
@@ -3022,6 +3024,7 @@ public:
         }
 
         [cb1 waitUntilCompleted];
+        workInterval.endStep();
         for (uint32_t i = 0; i < PLE_RING; i++) pendingCb[i] = nil;
         if (outGpuMs) {
             *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
@@ -3877,6 +3880,7 @@ public:
             return;
         }
         [cb1 waitUntilCompleted];
+        workInterval.endStep();
         for (uint32_t i = 0; i < PLE_RING; i++) pendingCb[i] = nil;
         if (outGpuMs) {
             *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
@@ -4752,6 +4756,7 @@ public:
             dnReplayKeep = 0u;
         }
         [cb1 waitUntilCompleted];
+        workInterval.endStep();
         for (uint32_t i = 0; i < PLE_RING; i++) pendingCb[i] = nil;
         if (outGpuMs) *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
         if (needLogits && outArgmaxToks) {
@@ -5569,6 +5574,7 @@ public:
                                   float temperature, int topK, std::mt19937 &rng, bool verboseProgress = false,
                                   std::function<void(uint32_t chunkToks, uint32_t curPos, double chunkWallMs, double chunkGpuMs)> onChunkDone = nullptr,
                                   std::atomic<bool> *cancelFlag = nullptr) {
+        workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         recordDraftTokens(promptIds, nPrompt);
         size_t nChunks = (nPrompt + chunkSize - 1) / chunkSize;
@@ -7910,6 +7916,7 @@ public:
     // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` as pre-decode rewind snapshot!
     void saveSlotSnapshot(int idx) {
         bindSlot(idx);
+        workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
         uint32_t s = sl.activeStateSlot;
@@ -7987,6 +7994,7 @@ public:
                          uint32_t maxLayers = NUM_LAYERS, uint32_t *outLayersDone = nullptr,
                          bool *outChunkFinished = nullptr, uint32_t *outChunkT = nullptr) {
         bindSlot(idx);
+        workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
         if (sl.prefillOffset == 0 && !sl.pendingPrompt.empty()) {
@@ -8758,6 +8766,7 @@ public:
         [enc1 endEncoding];
         [cb1 commit];
         [cb1 waitUntilCompleted];
+        workInterval.endStep();
         if (outGpuMs) *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
 
         const uint32_t *res = (const uint32_t *)bOutToken.contents;
@@ -9481,6 +9490,7 @@ public:
         [enc1 endEncoding];
         [cb1 commit];
         [cb1 waitUntilCompleted];
+        workInterval.endStep();
         if (outGpuMs) *outGpuMs = ((cb0.GPUEndTime - cb0.GPUStartTime) + (cb1.GPUEndTime - cb1.GPUStartTime)) * 1e3;
 
         const uint32_t *res = (const uint32_t *)bOutToken.contents;
@@ -10275,7 +10285,8 @@ public:
             }
 
             if (activePrefillSlot < 0 && nDec == 0) {
-                // Truly idle — sleep cleanly on condition variable (0% CPU!)
+                // Truly idle — leave RT workgroup & sleep cleanly on condition variable (0% CPU!)
+                workInterval.leave();
                 std::unique_lock<std::mutex> lk(qMtx);
                 qCv.wait_for(lk, std::chrono::milliseconds(500), [&]() {
                     return !reqQueue.empty() || !cancelIds.empty() || quitFlag.load() || pingFlag.load();
@@ -10330,7 +10341,7 @@ public:
                 double lFrac = (double)std::max(1u, layersDone) / (double)NUM_LAYERS;
                 double bw = (chGpuMs > 0.1) ? (((12.5 * (double)fullChunkT / 1024.0 + 1.5) * lFrac) / (chGpuMs * 1e-3)) : 0.0;
                 double tmuGops = (chWallMs > 0.1) ? (((fullChunkT >= 128u ? 4.0 : 90.0) * lFrac) / (chWallMs * 1e-3)) : 0.0;
-                emitTelem("PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
+                emitTelem(nDec > 0 ? "FUSED" : "PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
 
                 if (chunkFinished && sl.prefillOffset >= sl.pendingPrompt.size()) {
                     // Prefill COMPLETE for this slot!
@@ -10495,7 +10506,7 @@ public:
                         double bytesPerCyc = 3.2 + 0.75 * (double)lastMtpK;
                         double bw = (winGpuMs > 0.1) ? ((bytesPerCyc * (double)winCycs) / (winGpuMs * 1e-3)) : 0.0;
                         double tmuGops = (winWallMs > 0.1) ? ((3.15 * (double)winCycs) / (winWallMs * 1e-3)) : 0.0;
-                        emitTelem("DECODE", winWallMs, winGpuMs, std::min(398.0, bw), tmuGops, 0.0, false);
+                        emitTelem(activePrefillSlot >= 0 ? "FUSED" : "DECODE", winWallMs, winGpuMs, std::min(398.0, bw), tmuGops, 0.0, false);
                         winWallMs = 0.0; winGpuMs = 0.0; winToks = 0; winCycs = 0;
                     }
                 }
@@ -10516,7 +10527,7 @@ public:
                     double bytesPerCyc = 3.2 + 0.75 * (double)lastMtpK;
                     double bw = (winGpuMs > 0.1) ? ((bytesPerCyc * (double)winCycs) / (winGpuMs * 1e-3)) : 0.0;
                     double tmuGops = (winWallMs > 0.1) ? ((3.15 * (double)winCycs) / (winWallMs * 1e-3)) : 0.0;
-                    emitTelem("DECODE", winWallMs, winGpuMs, std::min(398.0, bw), tmuGops, 0.0, false);
+                    emitTelem(activePrefillSlot >= 0 ? "FUSED" : "DECODE", winWallMs, winGpuMs, std::min(398.0, bw), tmuGops, 0.0, false);
                 }
                 if (sl.hitEos || sl.generated >= maxG) {
                     finishSlot(sIdx, sl.hitEos ? "stop" : "length");
