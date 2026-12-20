@@ -376,8 +376,10 @@ struct CyberpunkHUDView: View {
             HStack(spacing: 8) {
                 FabricCard(
                     title: "\(state.hw.gpuCores)c METAL GPU",
-                    subtitle: (state.activeModel == .muse15 ? "52L FQ4 + ViT-G/14" : "Apple \(state.chipName)")
-                        + (state.engineTensorOps ? " • Neural Accel" : " • simdgroup") + " • \(state.hwProfile)",
+                    subtitle: state.activeModel == .nemotron3
+                        ? "23L Mamba-2 + 23L MoE + 6L NoPE • \(state.hwProfile)"
+                        : ((state.activeModel == .muse15 ? "52L FQ4 + ViT-G/14" : "Apple \(state.chipName)")
+                           + (state.engineTensorOps ? " • Neural Accel" : " • simdgroup") + " • \(state.hwProfile)"),
                     utilPct: state.gpuUtil,
                     primaryMetric: String(format: "%.0f GB/s", state.gpuBwGbs),
                     secondaryMetric: String(format: "%.1f ms/step", state.gpuMs),
@@ -386,7 +388,9 @@ struct CyberpunkHUDView: View {
                 )
                 FabricCard(
                     title: "16c ANE h15g",
-                    subtitle: state.activeModel == .muse15 ? "107-Model INT8 FFN+Gate • Zero-Copy" : "44-Model Fleet • Zero-Copy Event",
+                    subtitle: state.activeModel == .nemotron3
+                        ? "46-Model SRAM INT8 Shared+Gate"
+                        : (state.activeModel == .muse15 ? "107-Model INT8 FFN+Gate • Zero-Copy" : "44-Model Fleet • Zero-Copy Event"),
                     utilPct: state.aneUtil,
                     primaryMetric: String(format: "%.1f TF", state.aneTflops),
                     secondaryMetric: "\(state.aneEvals) evals (\(String(format: "%.0f", state.aneEvalsSec))/s)",
@@ -398,15 +402,19 @@ struct CyberpunkHUDView: View {
                     subtitle: "1 KiB RG16F Texture Dequantizer",
                     utilPct: state.tmuUtil,
                     primaryMetric: String(format: "%.1f GLut/s", state.tmuGops),
-                    secondaryMetric: state.activeModel == .muse15 ? "FQ4 gs=256 + ViT I4A" : "MXFP4 + Q4_0 Zero-ALU",
+                    secondaryMetric: state.activeModel == .nemotron3
+                        ? "oQ4e 4-bit SwitchMLP + 8-bit Dense"
+                        : (state.activeModel == .muse15 ? "FQ4 gs=256 + ViT I4A" : "MXFP4 + Q4_0 Zero-ALU"),
                     badge: "L1-LOCK",
                     accent: Cyber.amber
                 )
                 FabricCard(
                     title: "\(state.hw.amxUnits)x CPU AMX",
-                    subtitle: state.activeModel == .muse15
-                        ? (state.engineAmx ? "Raw FMA16 FFN+O_proj split + DFlash-2" : "Idle: GPU tensor ops outrun AMX here")
-                        : "Layer-1 PLE GEMM Double-Buf",
+                    subtitle: state.activeModel == .nemotron3
+                        ? "Accelerate SharedExpert Prefill"
+                        : (state.activeModel == .muse15
+                            ? (state.engineAmx ? "Raw FMA16 FFN+O_proj split + DFlash-2" : "Idle: GPU tensor ops outrun AMX here")
+                            : "Layer-1 PLE GEMM Double-Buf"),
                     utilPct: state.amxUtil,
                     primaryMetric: String(format: "%.0f GFLOPS", state.amxGflops),
                     secondaryMetric: "\(state.amxCalls) async calls",
@@ -419,7 +427,9 @@ struct CyberpunkHUDView: View {
             HStack(spacing: 8) {
                 FabricCard(
                     title: state.hw.hasHardwareRT ? "HW RT-CORE" : "SW BVH (NO HW RT)",
-                    subtitle: state.activeModel == .muse15 ? "Quest AABB + Soft-FPGA Sparse 8K" : "4-Tree Ortho BVH • 1M Sparse QSA",
+                    subtitle: state.activeModel == .nemotron3
+                        ? "6L Global NoPE BVH • 1M Sparse"
+                        : (state.activeModel == .muse15 ? "Quest AABB + Soft-FPGA Sparse 8K" : "4-Tree Ortho BVH • 1M Sparse QSA"),
                     utilPct: state.rtUtil,
                     primaryMetric: state.rtRaysSec > 0 ? String(format: "%.1f MRays/s", state.rtRaysSec / 1e6) : "\(state.rtQueries) rays",
                     secondaryMetric: String(format: "%.1f MiB BVH • %u blks", state.rtBvhMb, state.rtBvhBlocks),
@@ -436,12 +446,14 @@ struct CyberpunkHUDView: View {
                     accent: Cyber.acidLime
                 )
                 FabricCard(
-                    title: state.activeModel == .muse15 ? "UNIFIED RAM RESIDENT" : "NVMe SSD OFFLOAD",
-                    subtitle: state.activeModel == .muse15 ? "17.8 GB INT4+ViT+DFlash2 → 0 SSD Stall" : "40.96 GB PLE Table → 0 B GPU RAM",
+                    title: state.activeModel == .qwen4 ? "NVMe SSD OFFLOAD" : "UNIFIED RAM RESIDENT",
+                    subtitle: state.activeModel == .nemotron3
+                        ? "17.6 GB oQ4e + FP16 KV + DiskKV"
+                        : (state.activeModel == .muse15 ? "17.8 GB INT4+ViT+DFlash2 → 0 SSD Stall" : "40.96 GB PLE Table → 0 B GPU RAM"),
                     utilPct: min(100.0, state.ssdReadsSec / 250.0),
-                    primaryMetric: state.activeModel == .muse15 ? "0.00 GB OFF" : String(format: "%.2f GB OFF", state.ssdOffloadGb),
-                    secondaryMetric: state.activeModel == .muse15 ? "100% Zero-Copy MMap" : String(format: "%.1f MB • %.0fµs wait", state.ssdMbRead, state.ssdWaitUs),
-                    badge: state.activeModel == .muse15 ? "0 STALL" : (state.ssdWaitUs < 25.0 && state.ssdReads > 0 ? "0µs HIDE" : "0B RAM"),
+                    primaryMetric: state.activeModel == .qwen4 ? String(format: "%.2f GB OFF", state.ssdOffloadGb) : "0.00 GB OFF",
+                    secondaryMetric: state.activeModel == .qwen4 ? String(format: "%.1f MB • %.0fµs wait", state.ssdMbRead, state.ssdWaitUs) : "100% Zero-Copy MMap",
+                    badge: state.activeModel == .qwen4 ? (state.ssdWaitUs < 25.0 && state.ssdReads > 0 ? "0µs HIDE" : "0B RAM") : "0 STALL",
                     accent: Cyber.laserOrange
                 )
             }
@@ -489,11 +501,11 @@ struct CyberpunkHUDView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 30)
 
-            // Active Model Hot-Swap Pill (QWEN4 | MUSE 1.5)
+            // Active Model Hot-Swap Pill (QWEN4 | MUSE 1.5 | CASCADE 3)
             HStack(spacing: 2) {
                 ForEach(FrankensteinModel.allCases, id: \.self) { m in
                     let sel = state.activeModel == m
-                    let c = (m == .muse15) ? Cyber.magenta : Cyber.cyan
+                    let c: Color = (m == .muse15) ? Cyber.magenta : (m == .nemotron3 ? Cyber.acidLime : Cyber.cyan)
                     Button {
                         if !sel { onSelectModel(m) }
                     } label: {
@@ -646,7 +658,7 @@ struct CyberpunkHUDView: View {
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundColor(Cyber.cyan.opacity(0.75))
                     Spacer()
-                    Text(state.activeModel == .muse15 ? "3-WAY GPU+ANE+AMX" : "44-ANE+FLAT64")
+                    Text(state.activeModel == .nemotron3 ? "23M+23E+6A • ANE46" : (state.activeModel == .muse15 ? "3-WAY GPU+ANE+AMX" : "44-ANE+FLAT64"))
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
                         .foregroundColor(Cyber.magenta)
                 }
@@ -694,44 +706,57 @@ struct CyberpunkHUDView: View {
                 lineWidth: (state.phase == "DECODE" || state.phase == "FUSED") ? 1.4 : 0.9
             ))
 
-            // Speculator Pod (Qwen4 Adaptive MTP-K3 vs Muse 1.5 DFlash-2 B16!)
+            // Speculator / Hybrid-SSM Pod
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text(state.activeModel == .muse15
-                         ? "DFLASH-2 B16 SPECULATOR"
-                         : (state.phase == "FUSED" && state.activeSlots == 2 ? "FUSED S=2 • MTP-K1" : "ADAPTIVE MTP-K\(state.mtpK)"))
+                    Text(state.activeModel == .nemotron3
+                         ? (state.mtpK > 0 ? "EAGLE-3 + 4G SPECULATOR" : "HYBRID MAMBA-2 + MoE")
+                         : (state.activeModel == .muse15
+                            ? "DFLASH-2 B16 SPECULATOR"
+                            : (state.phase == "FUSED" && state.activeSlots == 2 ? "FUSED S=2 • MTP-K1" : "ADAPTIVE MTP-K\(state.mtpK)")))
                         .font(.system(size: 9.5, weight: .black, design: .monospaced))
-                        .foregroundColor(state.phase == "FUSED" && state.activeSlots == 2 ? Cyber.magenta : Cyber.amber)
+                        .foregroundColor((state.activeModel == .nemotron3 && state.mtpK == 0) ? Cyber.acidLime : (state.phase == "FUSED" && state.activeSlots == 2 ? Cyber.magenta : Cyber.amber))
                     Spacer()
-                    Text(String(format: "%.0f%% ACC", state.mtpAcceptPct))
+                    Text((state.activeModel == .nemotron3 && state.mtpK == 0) ? "3.2B ACT" : String(format: "%.0f%% ACC", state.mtpAcceptPct))
                         .font(.system(size: 9, weight: .black, design: .monospaced))
                         .foregroundColor(Cyber.bg)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(RoundedRectangle(cornerRadius: 2).fill(Cyber.amber))
+                        .background(RoundedRectangle(cornerRadius: 2).fill((state.activeModel == .nemotron3 && state.mtpK == 0) ? Cyber.acidLime : Cyber.amber))
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(String(format: "%.2f", state.mtpTokPerStep))
+                    Text((state.activeModel == .nemotron3 && state.mtpK == 0) ? "6/128" : String(format: "%.2f", state.mtpTokPerStep))
                         .font(.system(size: 30, weight: .black, design: .monospaced))
-                        .foregroundColor(Cyber.amber)
-                        .shadow(color: Cyber.amber.opacity(0.45), radius: 8)
+                        .foregroundColor((state.activeModel == .nemotron3 && state.mtpK == 0) ? Cyber.acidLime : Cyber.amber)
+                        .shadow(color: ((state.activeModel == .nemotron3 && state.mtpK == 0) ? Cyber.acidLime : Cyber.amber).opacity(0.45), radius: 8)
                         .monospacedDigit()
-                    Text(state.phase == "FUSED" && state.activeSlots == 2 ? "tok/agent" : "tok/step")
+                    Text((state.activeModel == .nemotron3 && state.mtpK == 0) ? "experts + 1 sh" : (state.phase == "FUSED" && state.activeSlots == 2 ? "tok/agent" : "tok/step"))
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(Cyber.amber.opacity(0.75))
+                        .foregroundColor(((state.activeModel == .nemotron3 && state.mtpK == 0) ? Cyber.acidLime : Cyber.amber).opacity(0.75))
                     Spacer()
                 }
-                // Dynamic speculative pipeline indicator [TGT][D1]..[D{K}]
+                // Dynamic pipeline indicator
                 HStack(spacing: 3) {
-                    mtpSlot("TGT", lit: true, color: Cyber.cyan)
-                    ForEach(1...max(2, min(6, state.mtpK)), id: \.self) { idx in
-                        mtpSlot("D\(idx)", lit: state.mtpTokPerStep >= Double(idx) + 0.35, color: state.phase == "FUSED" && state.activeSlots == 2 ? Cyber.magenta : Cyber.amber)
+                    if state.activeModel == .nemotron3 && state.mtpK == 0 {
+                        mtpSlot("23M", lit: true, color: Cyber.acidLime)
+                        mtpSlot("23E", lit: true, color: Cyber.cyan)
+                        mtpSlot("6A", lit: true, color: Cyber.magenta)
+                        mtpSlot("FP16", lit: true, color: Cyber.amber)
+                        Spacer(minLength: 2)
+                        Text("1M CTX")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Cyber.dimText)
+                    } else {
+                        mtpSlot("TGT", lit: true, color: Cyber.cyan)
+                        ForEach(1...(state.activeModel == .nemotron3 ? 6 : max(2, min(6, state.mtpK))), id: \.self) { idx in
+                            mtpSlot("D\(idx)", lit: state.mtpTokPerStep >= Double(idx) + 0.35, color: state.phase == "FUSED" && state.activeSlots == 2 ? Cyber.magenta : Cyber.amber)
+                        }
+                        Spacer(minLength: 2)
+                        Text("\(state.mtpAccepted)/\(state.mtpDrafted)")
+                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Cyber.dimText)
+                            .monospacedDigit()
                     }
-                    Spacer(minLength: 2)
-                    Text("\(state.mtpAccepted)/\(state.mtpDrafted)")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(Cyber.dimText)
-                        .monospacedDigit()
                 }
                 .frame(height: 24)
             }

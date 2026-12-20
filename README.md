@@ -10,10 +10,11 @@ Frankenstein Engine bypasses standard ML runtimes to drive **every compute fabri
 
 | Model | Engine | Hugging Face Weights | Footprint (RAM / Disk) | Key Capabilities |
 | :--- | :--- | :--- | :--- | :--- |
+| **Nemotron-Labs Cascade-3-30B-A3B (`oQ4e` Hybrid)** | `nemotron_engine` | `dsif2012/Nemotron-Labs-Cascade-3-30B-A3B-oQ4e` + `chankhavu/Nemotron-Cascade2-30B-A3B-Eagle3-Long-Context` | ~17.6 GB weights + ~122 MB INT4 EAGLE-3 + ~7.1 GB KV/SSM (4×256K) / ~19.5 GB disk | 52L `nemotron_h` hybrid (**23 Mamba-2 SSM + 23 MoE 128E top-6 + 6 Global NoPE Attn**), **Adaptive EAGLE-3 + O(1) Full-256K 5-Gram Speculative Decoding** (`B=2..8` weight-reusing GEMV + deduplicated MoE verify + No-Clobber Mamba-2 deferred-tape rollback + Split-K EAGLE-3 attn), **Hardware 8×8 MMA FlashAttention + MMA Split-K FlashDecoding**, **46-model SRAM-resident static INT8 ANE fleet** (`23 SharedExperts + 23 MambaGates`), lossless FP16 KV (1M ctx), parallel bitonic Soft-FPGA `bitop10` >8K sparse attention, Mamba-2 checkpoint ring + NVMe DiskKV |
 | **Muse Glimmer 1.5 (30B Dense INT4)** | `muse_engine` | `meta-models/Muse-Glimmer-1.5-30B-INT4` + `-assistant` | ~21 GB RAM / ~18.5 GB disk | 52L Dense INT4 (`gs=256`), native **50L ViT-G/14 Vision**, **5L DFlash-2** speculative decoding (exact rejection sampling), Quest + Soft-FPGA block-sparse long-context attention (zero token pruning), multimodal prefix caching |
 | **Qwen4-35B-A3B (MXFP4×FP8 MoE)** | `qwen4_engine` | `RedHatAI/Qwen4-35B-A3B-MXFP4xFP8` | ~25–31 GB RAM / ~61 GB disk | **40.96 GB PLE N-gram table 100% NVMe SSD-offloaded** (`0 B` GPU RAM), 44-model ANE fleet, **MTP-K2/K3** speculative decoding, M3 hardware RT-Core 4-tree BVH 1M sparse QSA |
 
-Both models can be **hot-swapped live** from the HUD pill bar or automatically on incoming OpenAI requests (strictly one resident engine in unified memory at a time).
+All three models can be **hot-swapped live** from the HUD pill bar or automatically on incoming OpenAI requests (strictly one resident engine in unified memory at a time).
 
 ---
 
@@ -21,8 +22,9 @@ Both models can be **hot-swapped live** from the HUD pill bar or automatically o
 
 Frankenstein dispatches heterogeneous matrix slices across six distinct hardware units concurrently within each transformer layer:
 
-1. **Metal GPU (`simdgroup_matrix`)** — Primary INT4 / MXFP4 GEMM, quantized KV cache (`Q4`), Flash/SWA attention, 50-layer ViT-G/14 vision encoder, and DFlash-2 / MTP verification.
+1. **Metal GPU (`simdgroup_matrix`)** — Primary INT4 / MXFP4 / affine `oQ4e` GEMM (`packed_uchar4` alignment-safe + `simdgroup_load` transpose), fused register-resident FP32 Mamba-2 SSM recurrence scan, GPU CSR MoE bucketing + indirect tiled MoE GEMM, Split-K FlashDecoding, `BQ=8` Lazy-Rescale `log2` FlashAttention, 50-layer ViT-G/14 vision encoder, and DFlash-2 / MTP verification.
 2. **16-Core Apple Neural Engine (ANE)** — Direct private `AppleNeuralEngine.framework` (`_ANEInMemoryModel` / `IOSurface` zero-copy) execution:
+   - *Nemotron Cascade-3:* 46-model SRAM-resident static INT8 fleet (`23 SharedExperts [2688→3712 relu²→2688]` + `23 MambaGates [2688→4096]`, `S = 512`), overlapped concurrently against GPU routed MoE and Mamba-2 SSM (`0.8s` warm reload).
    - *Muse:* 4-tile SRAM-resident static INT8 FFN offload (`D = 6,144` = 4 × 1,536 channels) + dynamic Gate/LM-Head paths.
    - *Qwen4:* 44-model ANE fleet running asynchronously with GPU command buffers.
 3. **CPU AMX Coprocessor (Raw `AMX_FMA16` + Accelerate)** —
@@ -38,6 +40,19 @@ Frankenstein dispatches heterogeneous matrix slices across six distinct hardware
 ## Measured Benchmarks (Apple M3 Max, 48 GB Unified Memory)
 
 All figures below were measured directly on a 40-core GPU / 16-core CPU (12P + 4E) / 16-core ANE M3 Max with 48 GB unified memory:
+
+### Nemotron-Labs Cascade-3-30B-A3B (`oQ4e` Hybrid: 23 Mamba-2 + 23 MoE + 6 NoPE Attn + 46-ANE + EAGLE-3)
+| Benchmark | Measured Result | Notes |
+| :--- | :--- | :--- |
+| Hybrid EAGLE-3 + 4-Gram Decode (Code Refactor, `temp=0`) | **190.6–201.7 tok/s** | `75.1–76.1%` accept (`4.18–4.60 tok/step`), `100%` bit-exact parity (`240/240`), zero-TG-mem `B=2..8` verify (`361 GB/s` LM head, `336 GB/s` deduplicated MoE), No-Clobber Mamba-2 rollback hidden behind draft (`post=0.00 ms`) |
+| Hybrid EAGLE-3 + 4-Gram Decode (Code Refactor, `temp=1.0`) | **145.6 tok/s** | `54.5%` accept (`2.99 tok/step`), 100% mathematically lossless Leviathan et al. rejection sampling |
+| EAGLE-3 Speculative Decode (Math Reasoning, `temp=0`) | **135.7–149.0 tok/s** | `70.7%` accept (`2.41 tok/step`) with `chankhavu/Nemotron-Cascade2-30B-A3B-Eagle3-Long-Context` (`[2, 26, 48]`), `200/200` bit-exact parity |
+| Pure `B = 1` Decode Baseline (`--no-eagle`, `pos < 2K`) | **93.4–94.1 tok/s** | `10.63 ms/step`; zero-TG-mem 1-row/4-row affine GEMV + `MTLDispatchTypeConcurrent` waves + Split-K FlashDecoding (up from `83.1 tok/s`) |
+| Warm `B = 512` Prefill Peak (GPU + 46-ANE) | **824.3 tok/s** | `621.1 ms` / 512-tok chunk (`+13.3%` over `727.6 tok/s` pure GPU; `0.8s` warm ANE reload) |
+| 5K Long-Context Hybrid Decode (`temp=0`) | **89.4–105.8 tok/s** | Split-K EAGLE-3 attention (`12×` faster at 4K+ ctx: `0.789 ms → 0.066 ms`), `160/160` bit-exact parity |
+| Multi-Turn Prefix-Cache Hit (`24,975` tok live HTTP) | **2.29 s TTFT** (`10,909` eff tok/s) | 4-tier Mamba-2 checkpointing (`preDec` + `turnEnd[2]` + `mid[4]` + `sysSnap`): `99.6–100%` hit (`64–213 ms` TTFT) across normal turns, abort+steer, and `/thinking` toggles |
+| 15K–25K Long-Context Code Refactor (`temp=0`, live HTTP) | **178.7–241.1 tok/s** (`216.3` 1s live peak) | Hardware `simdgroup_matrix` 8×8 MMA FlashAttention + MMA Split-K FlashDecoding (`-7.5 ms/step`), O(1) full-256K 5-gram (`K=7`, up to 8 tok/step) + Long-Context 4K-SWA EAGLE-3 (`24,975` tok ctx, `1,200` toks in `6.71s`) |
+| 23.8K–25K Long-Context `<think>` Reasoning (`temp=0` / `1.0`) | **92.4 tok/s** (`126.9` 1s peak) / **84.4 tok/s** (`111.8` 1s peak) | Cold `23,786`-tok prefill in `37.96s` (`627 tok/s`, `+49%` via 8×8 MMA FlashAttention + 46-ANE), `1,000–1,400` generated toks, exact Leviathan rejection sampling at `temp=1.0` |
 
 ### Muse Glimmer 1.5 (30B Dense INT4 + ViT-G/14 + DFlash-2)
 | Benchmark | Measured Result | Notes |
@@ -71,7 +86,7 @@ tokens is 2.6× faster. See [docs/HW_PROFILES.md](docs/HW_PROFILES.md).
 
 - **Hardware:** Apple Silicon Mac (`arm64`) — **M3 Max / M4 Max / Ultra with 48 GB+ unified memory strongly recommended** (M3/M4 Pro with 36 GB works at `--ctx 128k` for Muse).
 - **OS & Toolchain:** macOS 14+ (Sonoma / Sequoia), Xcode (or Xcode Command Line Tools + Apple Metal Toolchain), Python 3.10+.
-- **Disk Space:** ~22 GB free for Muse Glimmer 1.5, ~65 GB free for Qwen4-35B-A3B, or ~85 GB for both.
+- **Disk Space:** ~19 GB free for Nemotron Cascade-3, ~22 GB free for Muse Glimmer 1.5, ~65 GB free for Qwen4-35B-A3B, or ~105 GB for all three.
 
 ---
 
@@ -82,13 +97,14 @@ tokens is 2.6× faster. See [docs/HW_PROFILES.md](docs/HW_PROFILES.md).
 ```bash
 git clone <repo-url> frankenstein-engine
 cd frankenstein-engine
-./setup.sh --model muse
+./setup.sh --model nemotron
 ```
 
 Options for `./setup.sh`:
-- `--model muse` — Download Muse Glimmer 1.5 30B + DFlash-2 assistant (~18.5 GB, recommended starting point)
+- `--model nemotron` — Download Nemotron-Labs Cascade-3-30B-A3B `oQ4e` (~18.9 GB, fastest 30B-A3B hybrid reasoning & coding model)
+- `--model muse` — Download Muse Glimmer 1.5 30B + DFlash-2 assistant (~18.5 GB, native vision)
 - `--model qwen4` — Download Qwen4-35B-A3B MXFP4×FP8 (~61 GB)
-- `--model all` — Download both (~80 GB)
+- `--model all` — Download all three (~99 GB)
 - `--model none` — Build binaries & virtualenv only (use if you already have weights elsewhere)
 - `--models-dir /path/to/models` — Download into a custom directory
 
@@ -102,6 +118,7 @@ This opens the always-on-top **Frankenstein HUD** and starts the OpenAI-complian
 
 Useful flags for `./run.sh`:
 ```bash
+./run.sh --model nemotron --ctx 256k --port 8420
 ./run.sh --model muse --ctx 256k --port 8420
 ./run.sh --model qwen4 --ctx 128k
 ./run.sh --models-dir /Volumes/FastSSD/models
@@ -143,12 +160,16 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 ```
 
 ### Additional Endpoints
-- `GET /v1/models` — Lists available models (`muse-glimmer-1.5-frankenstein`, `muse-wonder-1.5-frankenstein`, `qwen4-35b-a3b-frankenstein`)
+- `GET /v1/models` — Lists available models (`nemotron-cascade-3-frankenstein`, `muse-glimmer-1.5-frankenstein`, `muse-wonder-1.5-frankenstein`, `qwen4-35b-a3b-frankenstein`)
 - `GET /health` — Server and active engine readiness status
 - `POST /reset_stats` — Resets HUD telemetry counters and peak speedometers live (also wired to the HUD `↻RST` button)
 
 ### Pi Coding Agent Integration
 Merge [configs/pi-models.example.json](configs/pi-models.example.json) into `~/.pi/agent/models.json`, then switch models inside Pi with:
+```text
+/model nemotron-cascade-3-frankenstein
+```
+or:
 ```text
 /model muse-glimmer-1.5-frankenstein
 ```
@@ -173,6 +194,10 @@ frankenstein-engine/
 │   ├── build.sh                     # Compiles Metal shaders, C++20 engines, and Swift HUD
 │   └── download_models.sh           # Hugging Face snapshot downloader
 ├── engines/
+│   ├── nemotron/
+│   │   ├── nemotron_engine.mm       # Nemotron Cascade-3 C++20/ObjC++/Metal/46-ANE/Mamba-2/MoE engine
+│   │   ├── nemotron_kernels.metal   # Metal kernels (oQ4e, Mamba-2 SSM, CSR MoE, Split-K, bitonic bitop10)
+│   │   └── nemotron_tok_bridge.py   # Persistent Jinja chat, multi-turn guard & XML tool-call bridge
 │   ├── muse/
 │   │   ├── muse_engine.mm           # Muse Glimmer 1.5 C++20/ObjC++/Metal/ANE/AMX engine
 │   │   ├── muse_kernels.metal       # Metal kernels (FQ4, ViT-G/14, Quest, Soft-FPGA, DFlash-2)
