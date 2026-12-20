@@ -46,6 +46,8 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Smallest chunk that uses ANE/AMX | 320 | 320 | `MUSE_FABRIC_MIN_B` |
 | AMX worker threads | 12 | 6 | `AMX_WORKERS` |
 | Muse Metal 4 tensor-op GEMMs | off | **on** | `MUSE_TENSOR_OPS` |
+| Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
+| Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
@@ -175,6 +177,197 @@ Qwen4 keeps the upstream kernels. Its decode is close to memory-bandwidth-bound:
 spends 7.3 ms in MoE GEMMs, against about 5.7 ms needed just to read the weights. Its prefill does
 about 6 GFLOP per token, so it is not limited by matmul throughput either. Porting its MXFP4 MoE
 kernels to tensor ops is left for later.
+
+## Muse decode: where one speculative step goes
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a per-step breakdown to stderr when a
+decode finishes. It is off by default; when off, each hook is a single branch and the command
+buffers are unchanged.
+In the daemon, only DFlash-2 (model-draft) steps are profiled; steps that the adaptive
+controller routes to prompt-suffix copy drafts or plain B=1 decode are not counted.
+
+- Level 1: GPU time of each command buffer (`GPUStartTime`/`GPUEndTime`) for the draft, verify
+  and inject passes, CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, CPU time in
+  the draft lattice walk and in acceptance/sampling, and an accepted-drafts histogram.
+- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`). The draft
+  and verify command buffers are split into one encoder per section (attention projections,
+  attention core, o_proj, FFN gate+up, FFN down, LM head), which costs about 2% of the step.
+
+### Breakdown on M5 Pro (greedy, 186-token coding prompt, 256 tokens)
+
+One step = draft 15 tokens (DFlash-2, 5 layers + LM head), verify 16 tokens (B=16 forward of the
+52-layer target), accept, then inject the accepted tokens' features into the draft KV cache.
+Level-2 runs, ms per step (wall 142.2 → 131.4 ms at level 2; 139.3 → 130.6 ms at level 1). The
+unchanged o_proj / gate+up kernels show the run-to-run noise of about ±3%:
+
+| Phase | Before | % | After (`MUSE_B16_SPLITK`) |
+|---|---|---|---|
+| Draft (GPU) | 19.3 | 13.6 | 17.9 |
+| &nbsp;&nbsp;attention, 5 layers | 4.3 | 3.0 | 4.1 |
+| &nbsp;&nbsp;FFN, 5 layers | 10.6 | 7.5 | 9.3 |
+| &nbsp;&nbsp;LM head (GPU rows; ANE tail rows in parallel) | 4.2 | 2.9 | 4.2 |
+| Verify (GPU) | 119.6 | 84.1 | 110.7 |
+| &nbsp;&nbsp;q/k/v/gate projections | 18.4 | 13.0 | 15.3 |
+| &nbsp;&nbsp;attention core (QK-norm, RoPE, KV store, FlashAttention, gating) | 4.4 | 3.1 | 4.7 |
+| &nbsp;&nbsp;o_proj (unchanged kernel) | 6.4 | 4.5 | 6.9 |
+| &nbsp;&nbsp;FFN gate + up (+ SwiGLU, norm; unchanged kernel) | 50.5 | 35.5 | 52.0 |
+| &nbsp;&nbsp;FFN down | 34.7 | 24.4 | 26.5 |
+| &nbsp;&nbsp;LM head (GPU rows; ANE tail rows in parallel) | 3.9 | 2.7 | 3.9 |
+| Inject (GPU) | 1.5 | 1.1 | 1.2 |
+| CPU encode + submit + wake-up, all 3 passes | 1.5 | 1.1 | 1.6 |
+| Draft lattice walk (CPU, Accelerate) + accept | 0.2 | 0.1 | 0.1 |
+| GPU idle | 1.8 | 1.2 | 1.7 |
+
+The GPU is busy 99% of the step. CPU work, command-buffer submit/wait and synchronisation are
+about 1.5 ms per step together, so merging command buffers or overlapping draft and verify on
+the CPU side cannot save much. The ANE (LM-head tail rows) never stalls the GPU (under 0.05 ms of
+waits), and AMX is not used during decode on `m5-pro` (the lattice walk is about 0.1 ms).
+
+The verify pass reads about 13.6 GB of FQ4 weights, which takes about 45 ms at 300 GB/s. It takes
+110–120 ms because the B=16 GEMMs stream weights at only 100–160 GB/s, while the B=1 GEMV
+reaches 260–285 GB/s on the same matrices. A microbenchmark with a weight pool larger than the SLC
+shows the limit is the stage loop (load → dequantise → threadgroup store → barrier), not the
+tensor units: the same kernel with the matmul removed still runs at only 163 GB/s.
+
+### Split-K B ≤ 16 GEMMs (`MUSE_B16_SPLITK`)
+
+At B=16 the stock tensor-op kernel launches rows/64 threadgroups, which is 64–104 for
+q/gate/o/down and 4 for the K/V projections. `k_muse_fq4_gemm_b16_tops_sk` splits K across
+`grid.y`, and a second dispatch sums the FP32 partials in a fixed order. The shape plan in
+`b16SplitKPlan()` keeps the stock kernel where it was already best (gate/up, o_proj, LM head):
+
+| GEMM (B=16) | Plan | Microbenchmark, ms | Engine, ms per verify (52 layers) |
+|---|---|---|---|
+| down 6656 × K19968 | KT 32, split 4 | 0.675 → 0.424 | 34.7 → 26.5 |
+| q/gate 4096 × K6656 | KT 64, split 4 | 0.110 → 0.097 | } 18.4 → 15.3 |
+| k/v 256 × K6656 | KT 32, split 8 | 0.038 → 0.016 | } |
+
+The draft model and the DFlash context injection (including its 6656 × K33280 `fc`) use the same
+plan. `FRANKENSTEIN_MUSE_B16_PLAN="gu:32:2,down:32:8,o:0:1,qg:64:4,kv:32:8"` overrides it
+(KT 0 = stock kernel). `gu:32:2,down:32:8` saves another ~3 ms per verify, but it flips a
+near-tie argmax in the reference prompt (token 79), so the default keeps output token-identical.
+
+| Greedy decode, 256 tokens | Before | After |
+|---|---|---|
+| CLI, 186-token coding prompt | 26.1–26.4 tok/s (139–140 ms/step) | 27.8–28.1 tok/s (129–130 ms/step) |
+| Daemon, same prompt (two runs) | 25.5 / 25.4 tok/s (145.2 ms/step, 3.70 tok/step) | 28.2 / 28.3 tok/s (139.4 ms/step, 3.92 tok/step) |
+| Daemon, `dbench.py` decode request (two runs) | 22.3 / 22.5 tok/s (146.9 ms/step, 3.27 tok/step) | 29.4 / 29.3 tok/s (138.3 ms/step, 4.05 tok/step) |
+| Greedy output, CLI | | identical (256/256 tokens) |
+| `PARITY_LM_TOP5` (m5-pro / forced m3-max) | | unchanged |
+
+In the daemon, part of the gain is a change in acceptance, because the greedy text changes after
+about 76–81 tokens. That stretch of the reference prompt contains near-ties that flip whenever
+the FP32 summation order changes anywhere: with split-K off, the daemon's output already differs
+from the CLI's at token 76 (the daemon prefills with the two-step B=1024 path, the CLI in B=512
+chunks). With split-K on, the daemon matches the CLI up to token 126. The step-time change
+(4–6% in the daemon, 7% in the CLI) is the part that does not depend on the prompt.
+
+### GEMV-style B ≤ 16 GEMMs (`MUSE_B16_COOP`)
+
+`k_muse_fq4_gemm_b16_coop_<MR>_<KT>_<SGS>` (`muse_tensor_kernels.metal`) drops the threadgroup
+stage loop. Each SIMD group owns MR = 16 or 32 weight rows and streams them straight from device
+memory into a cooperative-tensor `matmul2d` operand (W as the left M×32 operand, the 16 activation
+rows as the right 32×16 operand, FP32 accumulator), with no threadgroup memory and no barriers,
+like the B=1 GEMV. The trick that makes the loads contiguous: in the hardware layout each lane
+holds fixed 4-element k-runs of both operands, and the contraction only pairs equal k, so k is
+permuted inside a KT tile identically for W and X. Each lane then reads one KT/8-byte chunk per
+row and step. Apple does not document the layout, so at startup the engine compares every planned
+shape class against the stock kernel on real weights (B=16 and B=5, two layers with different
+file alignment) and disables the path if the mean relative difference reaches 1e-4 (it is 1.4e-6).
+
+Removing the dequantisation entirely does not speed it up, so the remaining limit is the issue
+rate of these small matmuls, not the ALU work. Other layouts were slower: X as the left operand
+(121 GB/s), several row blocks per SIMD group, preloading X, KT 512 (register spills). Per-shape
+plan (`b16CoopPlan` in `muse_engine.mm`), microbenchmark with weights streamed from DRAM, B=16:
+
+| GEMM (B=16) | Variant MR/KT/SIMD groups, split | Stock, ms (GB/s) | Split-K, ms | Coop, ms (GB/s) |
+|---|---|---|---|---|
+| gate / up 19968 × K6656 | 32/256/4, 1 | 0.442 (155) | stock | 0.313 (219) |
+| down 6656 × K19968 | 32/256/2, 2 | 0.669 (103) | 0.424 | 0.333 (206) |
+| o_proj 6656 × K4096 | 32/128/4, 1 | 0.098 (143) | stock | 0.067 (211) |
+| q / gate 4096 × K6656 | 32/64/4, 4 | 0.108 (130) | 0.097 | 0.068 (207) |
+| k / v 256 × K6656 (also the draft's small projections) | 16/256/4, 4 | 0.086 (10) | 0.016 | 0.016 (57) |
+| LM head GPU rows 169280 × K6656 | 16/256/4, 1 | 3.28 (177) | stock | 2.58 (225) |
+
+Down with split 4 or 8 is faster (0.304–0.308 ms), but split 4 flips a near-tie in the
+reference coding prompt: at generated token 74 the top two logits differ by 0.009 (15.1155 against
+15.1069), and every single shape class moved to the new kernel flips it on its own, except
+the LM head. Split 8 keeps token 74 but flips token 81. With split 2, greedy output stays identical
+to the stock path. The split sets the FP32 summation order; the variant does not (16/256/4 and
+32/256/2 at split 2 give bit-identical logits). `FRANKENSTEIN_MUSE_B16_COOP_PLAN=
+"gu:0:1,down:6:2,o:2:1,qg:3:4,kv:1:4,lm:1:1"` overrides the plan (variant index into `b16CoopVar`,
+-1 falls back to the split-K / stock kernels).
+
+Level-2 profile, greedy coding prompt, 256 tokens (same text before and after), ms per step:
+
+| Phase | Split-K | Coop |
+|---|---|---|
+| Draft (GPU) | 17.9 | 15.3 |
+| &nbsp;&nbsp;attention, 5 layers | 4.1 | 3.8 |
+| &nbsp;&nbsp;FFN, 5 layers | 9.3 | 7.5 |
+| &nbsp;&nbsp;LM head | 4.2 | 3.7 |
+| Verify (GPU) | 110.7 | 90.1 |
+| &nbsp;&nbsp;q/k/v/gate projections | 15.3 | 12.7 |
+| &nbsp;&nbsp;attention core | 4.7 | 4.4 |
+| &nbsp;&nbsp;o_proj | 6.9 | 5.9 |
+| &nbsp;&nbsp;FFN gate + up (+ SwiGLU, norm) | 52.0 | 40.6 |
+| &nbsp;&nbsp;FFN down | 26.5 | 21.9 |
+| &nbsp;&nbsp;LM head | 3.9 | 3.4 |
+| Inject (GPU) | 1.2 | 1.0 |
+| Step (wall) | 131.4 | 108.0 |
+
+Verify now streams its 13.6 GB of weights at about 150 GB/s, including the non-GEMM work
+(about 170 GB/s over the gate+up and down sections).
+
+| Greedy decode, 256 tokens (two runs each) | Split-K (`MUSE_B16_COOP=0`) | Coop |
+|---|---|---|
+| CLI, coding prompt | 28.6 / 28.3 tok/s (126 / 127 ms/step) | 34.6 / 34.7 tok/s (105.6 / 105.4 ms/step) |
+| CLI, copy prompt (1,092 tokens) | 87.6 / 88.7 tok/s (139 / 137 ms/step) | 105.6 / 106.0 tok/s (115 / 115 ms/step) |
+| Daemon, coding prompt (two runs) | 27.2 / 29.5 tok/s (134–145 ms/step, 3.92 tok/step) | 36.8 / 35.8 tok/s (109–112 ms/step, 3.98 tok/step) |
+| Daemon, `dbench.py` decode request | 30.5 / 30.8 tok/s (132–133 ms/step, 4.05 tok/step) | 31.5 / 29.8 tok/s (108–115 ms/step, 3.40 tok/step) |
+| Daemon, copy prompt | 54.1 / 57.3 tok/s (144–153 ms/step, 8.2 tok/step) | 69.3 / 70.5 tok/s (121–123 ms/step, 8.5 tok/step) |
+| Greedy output, CLI (coding and copy prompts) | | identical (256/256 tokens) |
+| `PARITY_LM_TOP5` (m5-pro / forced m3-max) | | unchanged |
+
+The step is 17–20% shorter everywhere. Daemon tokens per second also move with acceptance, because
+the daemon prefills with the two-step B=1024 path and lands on the other side of the same
+near-ties: with coop on, its coding-prompt text leaves the CLI's at token 74 (with it off, at 126),
+and the `dbench.py` request changes at token 81, which costs that request 16% of its accepted
+tokens. The daemon's copy-prompt text is the same with coop on and off (it differs from the CLI's
+from token 27 either way, which is why the daemon accepts fewer drafts on it).
+
+### Acceptance
+
+With greedy decoding on the coding prompt, 2.6 of 15 drafts are accepted per step (17%), for
+3.6 tokens per step. About a third of the steps accept no draft at all. The step costs the same
+whatever is accepted, so decode speed is proportional to tokens per step. The README's 90 tok/s at
+temperature 0 is quoted with "up to 11.43 tok/step greedy". A copy-heavy prompt (1,092 tokens:
+"copy this C++ code exactly") reproduces it on the M5 Pro with the same build and settings:
+
+| Greedy, 256 tokens, CLI | Accepted drafts / step | Tokens / step | Step | Decode |
+|---|---|---|---|---|
+| Coding prompt ("write a Python function…", 186 tokens) | 2.6 / 15 (17%) | 3.6 | 130 ms | 27.8–28.1 tok/s |
+| Copy prompt (1,092 tokens) | 11.7 / 15 (78%); 14 of 21 steps accept all 15 | 12.2 | 135 ms | 90.2 tok/s |
+
+So the gap to the README is the prompt (how predictable the continuation is), not the hardware or
+the settings.
+
+The daemon decodes more slowly than the CLI for two reasons, both visible in
+`FRANKENSTEIN_DECODE_PROFILE=1` (before split-K, greedy, 256 tokens):
+
+| | Prompt | Tokens / step | Step | Decode |
+|---|---|---|---|---|
+| CLI | coding prompt | 3.66 | 139.6 ms | 26.1 tok/s |
+| Daemon | same prompt | 3.70 | 145.2 ms | 25.5 tok/s |
+| Daemon, `bench/dbench.py` request | coding prompt with token 2 replaced | 3.27 | 146.9 ms | 22.3 tok/s |
+
+`dbench.py` changes token 2 of every prompt so that the prefix cache cannot be reused. That changes
+the decoded text (it differs from the CLI's after about 75 tokens) and lowers acceptance by 11%.
+The rest is a step about 4% slower in the daemon (verify 122–124 ms against 118 ms), with the same
+CPU overhead (about 1 ms) and GPU busy 99% of the time. Compare daemon and CLI decode speeds only
+on the same prompt.
 
 ## End-to-end results (M5 Pro, 64 GB)
 
