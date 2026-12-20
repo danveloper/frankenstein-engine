@@ -243,6 +243,8 @@ final class EngineBridge: @unchecked Sendable {
     private var activeReqs: [String: ActiveReq] = [:]
     private var readySem = DispatchSemaphore(value: 0)
     private var isEngineReady = false
+    private var isStoppingEngine = false
+    private var lastEngineStderr = ""
 
     init(state: FrankensteinState) {
         self.state = state
@@ -437,6 +439,8 @@ final class EngineBridge: @unchecked Sendable {
         }
         engLock.lock()
         isEngineReady = false
+        isStoppingEngine = false
+        lastEngineStderr = ""
         readySem = DispatchSemaphore(value: 0)
         let p = Process()
         switch model {
@@ -477,17 +481,28 @@ final class EngineBridge: @unchecked Sendable {
         }
         let inPipe = Pipe()
         let outPipe = Pipe()
+        let errPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
-        p.standardError = FileHandle.nullDevice
+        p.standardError = errPipe
 
         do {
             try p.run()
             self.engProc = p
             self.engIn = inPipe.fileHandleForWriting
             let outFH = outPipe.fileHandleForReading
+            let errFH = errPipe.fileHandleForReading
+            let errDone = DispatchSemaphore(value: 0)
+            let errThr = Thread { [weak self] in
+                defer { errDone.signal() }
+                self?.engineStderrLoop(errFH, proc: p, model: model)
+            }
+            errThr.name = "FrankensteinEngineStderr-\(model.shortName)"
+            errThr.qualityOfService = .utility
+            errThr.start()
+
             let thr = Thread { [weak self] in
-                self?.engineReadLoop(outFH)
+                self?.engineReadLoop(outFH, proc: p, model: model, errDone: errDone)
             }
             thr.name = "FrankensteinEngineReader-\(model.shortName)"
             thr.qualityOfService = .userInteractive
@@ -495,12 +510,20 @@ final class EngineBridge: @unchecked Sendable {
             thr.start()
         } catch {
             NSLog("FrankensteinHUD: failed to launch %@ engine: %@", model.shortName, "\(error)")
+            let msg = "LAUNCH FAILED (\(model.shortName)): \(error.localizedDescription)"
+            Task { @MainActor in
+                self.state.isReady = false
+                self.state.phase = "ERROR"
+                self.state.bootStage = msg
+            }
+            self.readySem.signal()
         }
         engLock.unlock()
     }
 
     private func stopEngine() {
         engLock.lock()
+        isStoppingEngine = true
         if let fh = engIn {
             try? fh.write(contentsOf: Data("QUIT\n".utf8))
         }
@@ -538,7 +561,40 @@ final class EngineBridge: @unchecked Sendable {
         }
     }
 
-    private func engineReadLoop(_ fh: FileHandle) {
+    private func engineStderrLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel) {
+        var buf = Data()
+        while true {
+            let chunk = fh.availableData
+            if chunk.isEmpty { break }
+            buf.append(chunk)
+            while let nl = buf.firstIndex(of: 0x0A) {
+                let lineData = buf.subdata(in: buf.startIndex..<nl)
+                buf.removeSubrange(buf.startIndex...nl)
+                guard let raw = String(data: lineData, encoding: .utf8) else { continue }
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                NSLog("[%@ stderr] %@", model.shortName, line)
+                engLock.lock()
+                if self.engProc === proc {
+                    self.lastEngineStderr = line
+                }
+                engLock.unlock()
+            }
+        }
+        if !buf.isEmpty, let raw = String(data: buf, encoding: .utf8) {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty {
+                NSLog("[%@ stderr] %@", model.shortName, line)
+                engLock.lock()
+                if self.engProc === proc {
+                    self.lastEngineStderr = line
+                }
+                engLock.unlock()
+            }
+        }
+    }
+
+    private func engineReadLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel, errDone: DispatchSemaphore) {
         var buf = Data()
         let decoder = JSONDecoder()
         while true {
@@ -550,6 +606,33 @@ final class EngineBridge: @unchecked Sendable {
                 buf.removeSubrange(buf.startIndex...nl)
                 guard let line = String(data: lineData, encoding: .utf8), !line.isEmpty else { continue }
                 handleEngineLine(line, decoder: decoder)
+            }
+        }
+        // If this process exited unexpectedly (not via stopEngine), unblock waiters and surface stderr in the HUD.
+        proc.waitUntilExit()
+        _ = errDone.wait(timeout: .now() + 0.25)
+        engLock.lock()
+        let unexpected = (self.engProc === proc && !self.isStoppingEngine)
+        let wasReady = self.isEngineReady
+        let errSnippet = self.lastEngineStderr
+        let rs = self.readySem
+        if unexpected {
+            self.isEngineReady = false
+            self.engProc = nil
+            self.engIn = nil
+        }
+        engLock.unlock()
+        if unexpected {
+            if !wasReady { rs.signal() }
+            let code = proc.terminationStatus
+            let detail = errSnippet.isEmpty ? "EXITED WITH STATUS \(code)" : errSnippet
+            let phase = wasReady ? "CRASH" : "ERROR"
+            let stage = "\(model.shortName) \(wasReady ? "EXITED" : "BOOT FAILED"): \(detail)"
+            NSLog("FrankensteinHUD: %@", stage)
+            Task { @MainActor in
+                self.state.isReady = false
+                self.state.phase = phase
+                self.state.bootStage = stage
             }
         }
         activeLock.lock()

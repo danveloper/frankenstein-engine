@@ -618,20 +618,26 @@ struct CyberpunkHUDView: View {
 
     // MARK: - Boot Sequence Bar
     private var bootBanner: some View {
-        HStack(spacing: 10) {
-            Text("BOOT \(Int(state.bootPct))%")
+        let isErr = (state.phase == "ERROR" || state.phase == "CRASH" || state.phase == "NO WEIGHTS")
+        let tint = isErr ? Cyber.magenta : Cyber.amber
+        return HStack(spacing: 10) {
+            Text(isErr ? state.phase : "BOOT \(Int(state.bootPct))%")
                 .font(.system(size: 10, weight: .black, design: .monospaced))
-                .foregroundColor(Cyber.amber)
-            SegmentedBar(fraction: state.bootPct / 100.0, color: Cyber.amber, segments: 28)
+                .foregroundColor(tint)
+            if !isErr {
+                SegmentedBar(fraction: state.bootPct / 100.0, color: tint, segments: 28)
+            }
             Text(state.bootStage)
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                 .foregroundColor(Cyber.brightText)
                 .lineLimit(1)
+                .truncationMode(.tail)
+            if isErr { Spacer() }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(ChamferRect(cut: 6).fill(Cyber.amber.opacity(0.10)))
-        .overlay(ChamferRect(cut: 6).stroke(Cyber.amber.opacity(0.65), lineWidth: 1))
+        .background(ChamferRect(cut: 6).fill(tint.opacity(0.10)))
+        .overlay(ChamferRect(cut: 6).stroke(tint.opacity(0.65), lineWidth: 1))
     }
 
     // MARK: - Hero Speedometer Triad (Prefill / Decode / MTP)
