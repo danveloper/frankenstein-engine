@@ -866,8 +866,9 @@ final class OpenAIServer: @unchecked Sendable {
 
         switch (req.method, req.path) {
         case ("GET", "/health"), ("GET", "/"):
-            let (ready, aneM, activeM) = DispatchQueue.main.sync {
-                (self.bridge.state.isReady, self.bridge.state.aneModels, self.bridge.state.activeModel)
+            let (ready, aneM, activeM, profile, amx, tops) = DispatchQueue.main.sync {
+                (self.bridge.state.isReady, self.bridge.state.aneModels, self.bridge.state.activeModel, self.bridge.state.hwProfile,
+                 self.bridge.state.engineAmx, self.bridge.state.engineTensorOps)
             }
             sendJSONObj(fd, obj: [
                 "status": ready ? "ok" : "booting",
@@ -875,9 +876,11 @@ final class OpenAIServer: @unchecked Sendable {
                 "model": activeM.rawValue,
                 "supported_models": ["qwen4-35b-a3b-frankenstein", "muse-glimmer-1.5-frankenstein", "muse-wonder-1.5-frankenstein"],
                 "ane_models": aneM,
-                "fabrics": activeM == .muse15
-                    ? ["40c-Metal-GPU-FQ4", "16c-ANE-107-4Tile-Fleet", "2x-AMX-FMA16-D4608+O2560", "Quest-SoftFPGA-Sparse8K", "Cross-Slot-KV-Blit", "50L-ViT-G14-Vision", "5L-DFlash2-B16", "HW-TMU-LUT"]
-                    : ["40c-Metal-GPU", "16c-ANE-44-Fleet", "HW-TMU-LUT", "2x-CPU-AMX", "M3-RT-Core-BVH", "Soft-FPGA-bitop10", "NVMe-SSD-40.96GB-PLE"]
+                "hw_chip": HardwareInfo.current.chip,
+                "hw_profile": profile,
+                "fabrics": HardwareInfo.current.fabrics(muse: activeM == .muse15, profile: profile,
+                                                        amx: activeM == .muse15 ? amx : true,
+                                                        tensorOps: activeM == .muse15 ? tops : false)
             ])
 
         case ("GET", "/telemetry"):

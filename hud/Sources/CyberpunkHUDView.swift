@@ -375,8 +375,9 @@ struct CyberpunkHUDView: View {
             // Row 1 of Silicon Fabrics (4 primary compute accelerators)
             HStack(spacing: 8) {
                 FabricCard(
-                    title: "40c METAL GPU",
-                    subtitle: state.activeModel == .muse15 ? "52L FQ4 + 50L ViT-G/14 Vision" : "Apple \(state.chipName) • simdgroup_matrix",
+                    title: "\(state.hw.gpuCores)c METAL GPU",
+                    subtitle: (state.activeModel == .muse15 ? "52L FQ4 + ViT-G/14" : "Apple \(state.chipName)")
+                        + (state.engineTensorOps ? " • Neural Accel" : " • simdgroup") + " • \(state.hwProfile)",
                     utilPct: state.gpuUtil,
                     primaryMetric: String(format: "%.0f GB/s", state.gpuBwGbs),
                     secondaryMetric: String(format: "%.1f ms/step", state.gpuMs),
@@ -402,12 +403,14 @@ struct CyberpunkHUDView: View {
                     accent: Cyber.amber
                 )
                 FabricCard(
-                    title: "2x CPU AMX",
-                    subtitle: state.activeModel == .muse15 ? "Raw FMA16 D4608+O2560 + DFlash-2" : "Layer-1 PLE GEMM Double-Buf",
+                    title: "\(state.hw.amxUnits)x CPU AMX",
+                    subtitle: state.activeModel == .muse15
+                        ? (state.engineAmx ? "Raw FMA16 FFN+O_proj split + DFlash-2" : "Idle: GPU tensor ops outrun AMX here")
+                        : "Layer-1 PLE GEMM Double-Buf",
                     utilPct: state.amxUtil,
                     primaryMetric: String(format: "%.0f GFLOPS", state.amxGflops),
                     secondaryMetric: "\(state.amxCalls) async calls",
-                    badge: "AMX×2",
+                    badge: "AMX×\(state.hw.amxUnits)",
                     accent: Cyber.emerald
                 )
             }
@@ -415,7 +418,7 @@ struct CyberpunkHUDView: View {
             // Row 2 of Silicon Fabrics (RT-Core + Soft-FPGA + NVMe SSD)
             HStack(spacing: 8) {
                 FabricCard(
-                    title: "M3 HW RT-CORE",
+                    title: state.hw.hasHardwareRT ? "HW RT-CORE" : "SW BVH (NO HW RT)",
                     subtitle: state.activeModel == .muse15 ? "Quest AABB + Soft-FPGA Sparse 8K" : "4-Tree Ortho BVH • 1M Sparse QSA",
                     utilPct: state.rtUtil,
                     primaryMetric: state.rtRaysSec > 0 ? String(format: "%.1f MRays/s", state.rtRaysSec / 1e6) : "\(state.rtQueries) rays",

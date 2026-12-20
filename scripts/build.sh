@@ -9,6 +9,7 @@ mkdir -p "$BUILD_DIR"
 
 cyan()  { printf "\033[1;36m%s\033[0m\n" "$*"; }
 green() { printf "\033[1;32m%s\033[0m\n" "$*"; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
 red()   { printf "\033[1;31m%s\033[0m\n" "$*" >&2; }
 
 check_metal() {
@@ -23,13 +24,23 @@ build_muse() {
     cyan "[1/3] Compiling Muse Glimmer 1.5 Metal shaders + C++20/ObjC++ engine..."
     check_metal
     xcrun -sdk macosx metal -O3 -c "$ROOT/engines/muse/muse_kernels.metal" -o "$BUILD_DIR/muse_kernels.air"
-    xcrun -sdk macosx metallib "$BUILD_DIR/muse_kernels.air" -o "$BUILD_DIR/muse_kernels.metallib"
-    rm -f "$BUILD_DIR/muse_kernels.air"
+    # Metal 4 tensor-op GEMMs (used on M5+ when the hardware profile enables them).
+    # Optional: older toolchains without -std=metal4.0 / MetalPerformancePrimitives skip them.
+    local airs=("$BUILD_DIR/muse_kernels.air")
+    if xcrun -sdk macosx metal -std=metal4.0 -O3 -c "$ROOT/engines/muse/muse_tensor_kernels.metal" \
+            -o "$BUILD_DIR/muse_tensor_kernels.air" 2>"$BUILD_DIR/muse_tensor_kernels.log"; then
+        airs+=("$BUILD_DIR/muse_tensor_kernels.air")
+        rm -f "$BUILD_DIR/muse_tensor_kernels.log"
+    else
+        yellow "  ! Metal 4 tensor-op kernels skipped (see $BUILD_DIR/muse_tensor_kernels.log)"
+    fi
+    xcrun -sdk macosx metallib "${airs[@]}" -o "$BUILD_DIR/muse_kernels.metallib"
+    rm -f "${airs[@]}"
 
     clang++ -std=c++20 -O3 -fobjc-arc \
         "$ROOT/engines/muse/muse_engine.mm" \
         -o "$BUILD_DIR/muse_engine" \
-        -framework Foundation -framework Metal -framework IOSurface -framework Accelerate
+        -framework Foundation -framework Metal -framework IOSurface -framework Accelerate -framework IOKit
 
     green "  ✓ Built $BUILD_DIR/muse_engine + muse_kernels.metallib"
 }
@@ -44,7 +55,7 @@ build_qwen4() {
     clang++ -std=c++20 -O3 -fobjc-arc \
         "$ROOT/engines/qwen4/qwen4_engine.mm" \
         -o "$BUILD_DIR/qwen4_engine" \
-        -framework Metal -framework Foundation -framework Accelerate -framework IOSurface -framework CoreML
+        -framework Metal -framework Foundation -framework Accelerate -framework IOSurface -framework CoreML -framework IOKit
 
     green "  ✓ Built $BUILD_DIR/qwen4_engine + qwen4_kernels.metallib"
 }

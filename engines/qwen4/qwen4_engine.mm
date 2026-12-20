@@ -30,10 +30,11 @@
 #include <mach-o/dyld.h>
 #include <deque>
 #include <functional>
+#include "../common/hw_profile.h"
 
 // ============================================================================
 // Pure C++ / Objective-C++ / Metal Inference Engine for
-// RedHatAI/Qwen4-35B-A3B-MXFP4xFP8 on Apple Silicon (M3 Max)
+// RedHatAI/Qwen4-35B-A3B-MXFP4xFP8 on Apple Silicon (stock tuning: M3 Max; per-chip profiles in engines/common/hw_profile.h)
 //
 // - Zero-copy mmap -> MTLBuffer for model-00002 (18.6 GiB) & model-00003 (1.4 GiB)
 // - 40.96 GiB PLE N-gram table (model-00001) kept 100% on SSD, fetched via
@@ -1193,6 +1194,8 @@ public:
     // Frankenstein Multi-Fabric Flags & Engines (Fabric #2 ANE, #3 CPU AMX, #4 M3 RT/BVH)
     bool useAne       = false;
     bool useAmx       = false;
+    std::string hwChip, hwProfileName; // reported in the daemon READY packet
+    uint32_t hwGpuCores = 0;
     bool useRtQsa     = false;
     bool useRtIndexer = false;
     static constexpr uint32_t RT_MAX_CANDS = 1024;
@@ -2194,7 +2197,7 @@ public:
         totalRtBuildMs += ms;
         rtBuiltBlocks = nBlocks;
         if (verbose) {
-            std::cerr << "[RT-INDEXER] Built 40 M3 Hardware BVHs (10L x 4 ortho trees, " << nBlocks
+            std::cerr << "[RT-INDEXER] Built 40 Hardware BVHs (10L x 4 ortho trees, " << nBlocks
                       << " blocks = " << seqLen << " tokens) in " << std::fixed << std::setprecision(2) << ms
                       << " ms (" << std::setprecision(1) << (totalBvhBytes / (1024.0 * 1024.0)) << " MiB BVH RAM)\n";
         }
@@ -6231,8 +6234,8 @@ public:
             }
         }
 
-        std::cerr << "\n=== LIVE 4-TREE M3 HARDWARE RT-CORE 1M QSA INDEXER vs EXACT Q8_0 SCAN (10 QSA LAYERS) ===\n";
-        std::cerr << "  Context   | Groups  | BVH Build | Exact 10L | M3 RT 10L | Speedup | Cands | Top-512 Rec | Needle Hit\n";
+        std::cerr << "\n=== LIVE 4-TREE HW RT-CORE 1M QSA INDEXER vs EXACT Q8_0 SCAN (10 QSA LAYERS) ===\n";
+        std::cerr << "  Context   | Groups  | BVH Build | Exact 10L | HW RT 10L | Speedup | Cands | Top-512 Rec | Needle Hit\n";
         std::cerr << "------------+---------+-----------+-----------+-----------+---------+-------+-------------+-----------\n";
 
         std::vector<uint32_t> testSeqs = { 32768u, 131072u, 262144u, 524288u, 1048576u };
@@ -7020,7 +7023,7 @@ public:
             //   MTP-K1: ~88% draft accept -> 1.88 tok/step per session!
             const double k2TokPerStep = 2.60;
             const double k1TokPerStep = 1.88;
-            std::cerr << "\n=== FRANKENSTEIN V2 6-FABRIC GRID (44-Model ANE Fleet + Fused B=1..16 + M3-RT + 2xAMX + SSD | Q4_0 KV 11L) ===\n";
+            std::cerr << "\n=== FRANKENSTEIN V2 6-FABRIC GRID (44-Model ANE Fleet + Fused B=1..16 + HW-RT + 2xAMX + SSD | Q4_0 KV 11L) ===\n";
             for (int ci = 0; ci < 9; ci++) {
                 uint32_t L = ctxList[ci];
                 double pfMs = prefillChunkMs[ci] + mtpPfMs;
@@ -7224,10 +7227,10 @@ public:
 
         std::cerr << "\n=== REAL 1,048,448-TOKEN (1M CONTEXT) AUTOREGRESSIVE DECODE BENCHMARK (" << genToks << " tokens each) ===\n";
         runDec("B=1  Exact Q8_0 Indexer @1M", false, false);
-        if (rtBuiltBlocks >= 128u) runDec("B=1  M3 RT-Core 4-Tree BVH @1M", true, false);
+        if (rtBuiltBlocks >= 128u) runDec("B=1  HW RT-Core 4-Tree BVH @1M", true, false);
         if (useMtp) {
             runDec("MTP-K2 + ANE + AMX + Exact Q8_0 @1M", false, true);
-            if (rtBuiltBlocks >= 128u) runDec("MTP-K2 + ANE + AMX + M3 RT-Core @1M", true, true);
+            if (rtBuiltBlocks >= 128u) runDec("MTP-K2 + ANE + AMX + HW RT-Core @1M", true, true);
         }
     }
 
@@ -7328,7 +7331,7 @@ public:
         totalRtQueries += 16u * nRays;
         totalRtBuildMs += bvhMs;
         if (!daemonMode) {
-            std::cerr << "[FRANKENSTEIN] M3 Hardware RT/BVH QSA probe on live KV-cache (" << N << " live tokens -> "
+            std::cerr << "[FRANKENSTEIN] Hardware RT/BVH QSA probe on live KV-cache (" << N << " live tokens -> "
                       << nPages << " BVH pages): build=" << std::fixed << std::setprecision(3) << bvhMs
                       << " ms | 4,096 hardware rays=" << rtMs << " ms | hits=" << hits << "/4096\n";
         }
@@ -9684,6 +9687,9 @@ public:
                       << ",\"mem_kv_gb\":" << kvAllocGiB
                       << ",\"ssd_offload_gb\":" << (useNgramSSD ? 40.96 : 0.0)
                       << ",\"fpga_peak_tbitops\":" << lastFpgaTBitOps
+                      << ",\"hw_chip\":\"" << hwChip << "\",\"hw_profile\":\"" << hwProfileName
+                      << "\",\"gpu_cores\":" << hwGpuCores << ",\"tensor_ops\":false"
+                      << ",\"amx\":" << (useAmx ? "true" : "false")
                       << "}\n" << std::flush;
         }
         emitTelem("IDLE", 1000.0, 0.0, 0.0, 0.0, 0.0, true);
@@ -10432,6 +10438,9 @@ int main(int argc, char **argv) {
         bool daemonFlag = false;
         std::string saveCtxPath, loadCtxPath;
         uint32_t mtpK = 3;
+        bool mtpKGiven = false;
+        bool frankensteinFlag = false;
+        std::string hwProfileName;
         uint32_t reqMaxCtx = 0;
         uint32_t reqChunkSize = 256;
         int reqKvQuant = -1; // -1 = auto
@@ -10458,7 +10467,8 @@ int main(int argc, char **argv) {
             else if (a == "--bench-grid") { benchGridFlag = true; useRtIndexer = true; }
             else if (a == "--save-ctx" && i + 1 < argc) saveCtxPath = argv[++i];
             else if (a == "--load-ctx" && i + 1 < argc) loadCtxPath = argv[++i];
-            else if (a == "--frankenstein") { useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
+            else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
+            else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
             else if (a == "--daemon") { daemonFlag = true; }
             else if (a == "--test-batch") testBatch = true;
             else if (a == "--test-chunk-parity") testChunk = true;
@@ -10466,7 +10476,7 @@ int main(int argc, char **argv) {
             else if (a == "--bench-mtp-k") benchMtpKFlag = true;
             else if (a == "--no-chunk-prefill") noChunkPrefill = true;
             else if (a == "--chunk-size" && i + 1 < argc) reqChunkSize = (uint32_t)std::stoul(argv[++i]);
-            else if (a == "--mtp-k" && i + 1 < argc) mtpK = std::max(1u, std::min(6u, (uint32_t)std::stoul(argv[++i])));
+            else if (a == "--mtp-k" && i + 1 < argc) { mtpK = std::max(1u, std::min(6u, (uint32_t)std::stoul(argv[++i]))); mtpKGiven = true; }
             else if (a == "--max-ctx" && i + 1 < argc) reqMaxCtx = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--kv-quant" && i + 1 < argc) {
                 std::string q = argv[++i];
@@ -10531,7 +10541,19 @@ int main(int argc, char **argv) {
             temp = 0.0f;
         }
 
+        // Hardware profile: chip detection + per-chip fabric choices (engines/common/hw_profile.h)
+        frank::ProfileChoice hwc = frank::selectProfile(nil, hwProfileName);
+        frank::logProfile(hwc, "Qwen4");
+        if (!mtpKGiven) mtpK = std::max(1u, std::min(6u, hwc.profile.qwenMtpK));
+        if (frankensteinFlag) {
+            // --frankenstein turns every fabric on; the profile can veto the ones that do not pay off on this chip.
+            if (!hwc.profile.qwenAne) useAne = false;
+            if (!hwc.profile.qwenAmx) useAmx = false;
+        }
+        std::cerr << "[Qwen4 HW] fabrics: ANE=" << (useAne ? "on" : "off") << " AMX=" << (useAmx ? "on" : "off")
+                  << " MTP-K=" << mtpK << (mtpKGiven ? " (cli)" : " (profile)") << "\n";
         Qwen4MetalEngine eng;
+        eng.hwChip = hwc.hw.chip; eng.hwProfileName = hwc.profile.name; eng.hwGpuCores = hwc.hw.gpuCores;
         eng.daemonMode = daemonFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
         if (!eng.init(weightsDir, metallib, fastQ8, fastQ4, useNgram, useMtp, useAmx, useAne, useRtQsa, reqMaxCtx, (uint32_t)reqKvQuant, reqChunkSize, useRtIndexer)) return 1;
@@ -10748,14 +10770,15 @@ int main(int argc, char **argv) {
         }
         if (eng.useRtQsa) eng.runLiveRtQsaCheck(pos);
         if (eng.useAmx || eng.useAne || eng.useRtQsa || eng.useRtIndexer) {
-            std::cerr << "[FRANKENSTEIN] Active Silicon Fabrics: 40-core Metal GPU + Hardware TMU (1 KiB RG16F LUT)"
+            std::cerr << "[FRANKENSTEIN] Active Silicon Fabrics (" << hwc.hw.chip << ", profile " << hwc.profile.name << "): "
+                      << hwc.hw.gpuCores << "-core Metal GPU + Hardware TMU (1 KiB RG16F LUT)"
                       << (eng.useNgramSSD ? " + NVMe SSD (40.96 GB PLE)" : "")
-                      << (eng.useAmx ? (" + 2x CPU AMX (" + std::to_string(eng.totalAmxCalls.load()) + " PLE calls, avg " +
+                      << (eng.useAmx ? (" + " + std::to_string(hwc.hw.bigClusters()) + "x CPU AMX (" + std::to_string(eng.totalAmxCalls.load()) + " PLE calls, avg " +
                                         std::to_string(eng.totalAmxCalls.load() ? eng.totalAmxMs / eng.totalAmxCalls.load() : 0.0).substr(0, 5) + " ms)") : "")
                       << (eng.useAne ? (" + 16-core ANE h15g (" + std::to_string(eng.totalAneCalls.load()) + " MTP shared-expert evals, avg " +
                                         std::to_string(eng.totalAneCalls.load() ? eng.totalAneMs / eng.totalAneCalls.load() : 0.0).substr(0, 5) + " ms)") : "")
-                      << (eng.useRtIndexer ? (" + M3 RT-Core 4-Tree BVH Indexer (" + std::to_string(eng.totalRtQueries) + " live queries, build " +
-                                              std::to_string(eng.totalRtBuildMs).substr(0, 5) + " ms)") : (eng.useRtQsa ? " + M3 Hardware RT/BVH" : "")) << "\n";
+                      << (eng.useRtIndexer ? (" + HW RT-Core 4-Tree BVH Indexer (" + std::to_string(eng.totalRtQueries) + " live queries, build " +
+                                              std::to_string(eng.totalRtBuildMs).substr(0, 5) + " ms)") : (eng.useRtQsa ? " + Hardware RT/BVH" : "")) << "\n";
         }
         if (doProfile) eng.runProfile(pos);
     }

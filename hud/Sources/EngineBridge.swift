@@ -705,9 +705,10 @@ final class EngineBridge: @unchecked Sendable {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("FrankensteinHUD/DemoPulse", forHTTPHeaderField: "User-Agent")
+            let hw = HardwareInfo.current
             let sysMsg = isMuse
-                ? "You are Muse Glimmer 1.5 (30B Dense + 50L ViT-G/14 Vision + 5L DFlash-2 16-token parallel speculator) running on a 6-fabric Apple M3 Max Frankenstein engine."
-                : "You are Qwen4 running on a 6-fabric Apple M3 Max Frankenstein engine (40c Metal GPU, 16c ANE 44-model fleet, HW TMU LUT, 2x AMX, M3 RT-Core BVH, Soft-FPGA bitop10, 40.96GB NVMe SSD PLE)."
+                ? "You are Muse Glimmer 1.5 (30B Dense + 50L ViT-G/14 Vision + 5L DFlash-2 16-token parallel speculator) running on a 6-fabric \(hw.chip) Frankenstein engine."
+                : "You are Qwen4 running on a 6-fabric \(hw.chip) Frankenstein engine (\(hw.gpuCores)c Metal GPU, 16c ANE 44-model fleet, HW TMU LUT, \(hw.amxUnits)x AMX, \(hw.hasHardwareRT ? "HW RT-Core" : "software") BVH, Soft-FPGA bitop10, 40.96GB NVMe SSD PLE)."
             let body: [String: Any] = [
                 "model": modelId,
                 "stream": true,
@@ -716,7 +717,7 @@ final class EngineBridge: @unchecked Sendable {
                 "reasoning_effort": "low",
                 "messages": [
                     ["role": "system", "content": sysMsg],
-                    ["role": "user", "content": "Give a punchy 4-bullet cyberpunk system status report describing how your silicon fabrics collaborate on this M3 Max MacBook Pro."]
+                    ["role": "user", "content": "Give a punchy 4-bullet cyberpunk system status report describing how your silicon fabrics collaborate on this \(hw.shortChip) Mac."]
                 ]
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)

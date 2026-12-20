@@ -55,6 +55,15 @@ All figures below were measured directly on a 40-core GPU / 16-core CPU (12P + 4
 | MTP Speculative Decode (`K = 2..3`) | **87–144 tok/s** | Zero-copy `mmap` weights + 40.96 GB PLE 100% on NVMe SSD (`0 B` RAM) |
 | Concurrent Agent Slots | **4 slots @ 256K** | Auto-clamped to 2 slots at 512K–1M context; dual-checkpoint prefix cache |
 
+### Other chips: hardware profiles
+
+The numbers above use the stock `m3-max` tuning. At startup the engines detect the chip and choose a
+per-chip profile for the GPU/ANE/AMX split, AMX threads and M5 Metal 4 tensor ops. You can force one
+with `--hw-profile <name>` or `FRANKENSTEIN_HW_PROFILE`, and override single knobs with
+`FRANKENSTEIN_*` variables. On an M5 Pro (20-core GPU), the `m5-pro` profile runs Muse's GEMMs on the
+GPU Neural Accelerators. That makes 61K-token prefill 1.9× faster than the stock tuning on the same
+machine (323–341 vs 176 tok/s), and 2K-token prefill 2.5× faster. See [docs/HW_PROFILES.md](docs/HW_PROFILES.md).
+
 ---
 
 ## Requirements
