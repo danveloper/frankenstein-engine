@@ -80,6 +80,13 @@ GPU Neural Accelerators. On the same machine, that makes the server's prefill 1.
 the stock tuning (16K tokens: 318–352 vs 187–195 tok/s) and decode 1.2× faster. CLI prefill of 2K
 tokens is 2.6× faster. See [docs/HW_PROFILES.md](docs/HW_PROFILES.md).
 
+On a chip without a hand-tuned profile, `./run.sh --calibrate --quick` (about 10–15 minutes for
+Muse) sweeps those knobs on your Mac, checks the winner's prefill output against the baseline (decode
+kernels are guarded by their own startup self-test), and saves it as a
+local calibrated profile (`~/.config/frankenstein-engine/hw_profile.conf`) that both engines then load
+automatically. `./run.sh --calibrate-reset` removes it, and `--hw-profile builtin` ignores it.
+`scripts/bench.py` is the daemon-mode benchmark the calibrator uses; you can run it on its own.
+
 ---
 
 ## Requirements

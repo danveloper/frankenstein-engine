@@ -1117,7 +1117,7 @@ final class OpenAIServer: @unchecked Sendable {
             temp: temp,
             topP: topP,
             topK: topK,
-            mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
+            mtpK: resolvedModel == .muse15 ? 15 : 0,  // Qwen4 / Nemotron: 0 = engine default (hardware profile)
             clientLabel: clientLabel,
             promptPreview: preview
         ) { [weak self] tid, src in
@@ -1514,7 +1514,7 @@ final class OpenAIServer: @unchecked Sendable {
             temp: temp,
             topP: topP,
             topK: topK,
-            mtpK: resolvedModel == .muse15 ? 15 : (resolvedModel == .nemotron3 ? 0 : 3),
+            mtpK: resolvedModel == .muse15 ? 15 : 0,  // Qwen4 / Nemotron: 0 = engine default (hardware profile)
             clientLabel: detectClient(req.headers, bodyObj: bodyObj),
             promptPreview: String(prompt.replacingOccurrences(of: "\n", with: " ").prefix(120))
         ) { [weak self] tid, src in

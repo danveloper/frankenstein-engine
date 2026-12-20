@@ -453,8 +453,7 @@ final class EngineBridge: @unchecked Sendable {
                 "--metallib", Self.qwenMetallib,
                 "--daemon",
                 "--fast-q4",
-                "--frankenstein",
-                "--mtp-k", "3",
+                "--frankenstein",   // MTP draft depth comes from the hardware profile (qwenMtpK, default 3)
                 "--max-ctx", "\(maxCtx)",
                 "--kv-quant", "q4",
                 "--chunk-size", "1024"
@@ -753,7 +752,7 @@ final class EngineBridge: @unchecked Sendable {
                        temp: Double,
                        topP: Double = 0.95,
                        topK: Int,
-                       mtpK: Int = 3,
+                       mtpK: Int = 0,  // Qwen4: 0 = engine default (hardware profile qwenMtpK)
                        clientLabel: String,
                        promptPreview: String,
                        onToken: @escaping (UInt32, TokenSource) -> Void) -> GenerationResult {
