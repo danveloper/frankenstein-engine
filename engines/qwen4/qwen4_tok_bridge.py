@@ -4,6 +4,8 @@ Persistent Qwen4 Official Tokenizer + ChatML + XML Tool-Call Bridge for Frankens
 Runs warm on stdin/stdout JSON-lines (<0.3 ms latency) using weights/encoding_qwen4.py + tiktoken.
 """
 import base64
+from collections import OrderedDict
+import hashlib
 import io
 import json
 import math
@@ -110,9 +112,39 @@ def write_q4v_file(path: str, image_entries):
     """Writes Q4V1 binary: u32 magic, u32 nImg, per image: u32 gt,gh,gw,patchDim + fp16 patches."""
     with open(path, "wb") as f:
         f.write(struct.pack("<II", Q4V_MAGIC, len(image_entries)))
-        for patches, (gt, gh, gw, pdim) in image_entries:
+        for patch_bytes, (gt, gh, gw, pdim) in image_entries:
             f.write(struct.pack("<IIII", gt, gh, gw, pdim))
-            f.write(patches.tobytes())
+            f.write(patch_bytes)
+
+
+# Content-addressed LRU cache for preprocessed data: URL screenshots (avoids re-decoding & BICUBIC resizing
+# 30-50 historical screenshots on every turn of a computer-use agent session!).
+_PATCH_CACHE: "OrderedDict[tuple[int, bytes], tuple[bytes, tuple[int, int, int, int], int]]" = OrderedDict()
+_PATCH_CACHE_BYTES = 0
+_MAX_PATCH_CACHE_BYTES = 512 * 1024 * 1024  # 512 MiB (~50 full-res screenshots)
+
+
+def preprocess_image_src_cached(src: str):
+    global _PATCH_CACHE_BYTES
+    is_data = src.startswith("data:")
+    key = None
+    if is_data:
+        key = (len(src), hashlib.blake2b(src.encode("utf-8"), digest_size=16).digest())
+        hit = _PATCH_CACHE.get(key)
+        if hit is not None:
+            _PATCH_CACHE.move_to_end(key)
+            return hit
+    pil_img = load_pil_image(src)
+    patches, grid, n_llm = preprocess_image_to_patches(pil_img)
+    patch_bytes = patches.tobytes()
+    val = (patch_bytes, grid, n_llm)
+    if key is not None and len(patch_bytes) <= _MAX_PATCH_CACHE_BYTES:
+        while _PATCH_CACHE and _PATCH_CACHE_BYTES + len(patch_bytes) > _MAX_PATCH_CACHE_BYTES:
+            _, evicted = _PATCH_CACHE.popitem(last=False)
+            _PATCH_CACHE_BYTES -= len(evicted[0])
+        _PATCH_CACHE[key] = val
+        _PATCH_CACHE_BYTES += len(patch_bytes)
+    return val
 
 
 def _extract_image_src(part: dict):
@@ -355,9 +387,8 @@ def main():
                 image_entries = []
                 per_image_counts = []
                 for src in img_srcs:
-                    pil_img = load_pil_image(src)
-                    patches, grid, n_llm = preprocess_image_to_patches(pil_img)
-                    image_entries.append((patches, grid))
+                    patch_bytes, grid, n_llm = preprocess_image_src_cached(src)
+                    image_entries.append((patch_bytes, grid))
                     per_image_counts.append(n_llm)
                 try:
                     ids = chat_enc.render_tokens(

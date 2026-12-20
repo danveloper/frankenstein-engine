@@ -1271,6 +1271,8 @@ public:
     id<MTLComputePipelineState> pQ4GemvShort, pQ4GemvBShort, pArgmax2Short, pArgmax2BShort;
     id<MTLComputePipelineState> pDnStepBDef, pDnStepSpecB8Def, pDnTapeFlush;
     // Section 24: Qwen4-VL 27-Layer ViT + Interleaved 3D M-RoPE pipelines & weights
+    static constexpr uint32_t IM_START_ID    = 248045u;
+    static constexpr uint32_t IM_END_ID      = 248046u;
     static constexpr uint32_t IMAGE_PAD_ID   = 248056u;
     static constexpr uint32_t Q4V_MAGIC      = 0x51345631u;
     static constexpr uint32_t VIS_DEPTH      = 27u;
@@ -1282,6 +1284,16 @@ public:
     static constexpr uint32_t VIS_MERGE_DIM  = 4608u; // 4 * 1152
     static constexpr float    VIS_LN_EPS     = 1e-6f;
     static constexpr float    VIS_ROPE_THETA = 10000.0f;
+    static constexpr size_t   MAX_VIS_CACHE_BYTES = 256ULL * 1024ULL * 1024ULL; // ~65-100 screenshots in RAM!
+
+    struct CachedVisEmb {
+        uint32_t gt = 0, gh = 0, gw = 0, nOut = 0;
+        uint64_t lruTick = 0;
+        std::vector<__fp16> data; // [nOut * HIDDEN] FP16 -> 4 KiB/tok
+    };
+    std::unordered_map<uint64_t, CachedVisEmb> visEmbCache;
+    size_t   visCacheBytes = 0;
+    uint64_t visCacheTick  = 0;
 
     struct VisBlockWeights {
         TensorRef norm1W, norm1B, norm2W, norm2B;
@@ -4979,7 +4991,7 @@ public:
         [enc setBuffer:xBuf offset:0 atIndex:1];
         [enc setBuffer:yBuf offset:yByteOff atIndex:2];
         [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (N + 31u) / 32u, 1)
+        [enc dispatchThreadgroups:MTLSizeMake((M + 31u) / 32u, (N + 63u) / 64u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
@@ -4995,9 +5007,13 @@ public:
     }
 
     bool encodeVisionQ4V(const std::string &q4vPath, size_t skipFirstImages,
-                         __strong id<MTLBuffer> &outVisBuf, uint32_t &outTotalToks, double *outMs = nullptr) {
+                         __strong id<MTLBuffer> &outVisBuf, uint32_t &outTotalToks, double *outMs = nullptr,
+                         std::function<void(size_t doneImgs, size_t totalImgs, double imgMs)> onImageDone = nullptr,
+                         std::function<bool()> shouldCancel = nullptr,
+                         bool *outCancelled = nullptr) {
         outVisBuf = nil;
         outTotalToks = 0;
+        if (outCancelled) *outCancelled = false;
         if (q4vPath.empty() || !vis.ready) return false;
         auto vt0 = std::chrono::high_resolution_clock::now();
 
@@ -5008,7 +5024,7 @@ public:
         f.read((char *)&nImg, 4);
         if (!f || magic != Q4V_MAGIC || nImg == 0 || nImg > 64u) return false;
 
-        struct ImgItem { uint32_t gt, gh, gw, pdim; std::vector<uint8_t> bytes; };
+        struct ImgItem { uint32_t gt, gh, gw, pdim; uint64_t hash; std::vector<uint8_t> bytes; };
         std::vector<ImgItem> items;
         uint32_t totalOut = 0;
         for (uint32_t idx = 0; idx < nImg; ++idx) {
@@ -5022,10 +5038,13 @@ public:
                 if (!f) return false;
                 continue;
             }
-            ImgItem it{ gt, gh, gw, pdim, {} };
+            ImgItem it{ gt, gh, gw, pdim, 0ULL, {} };
             it.bytes.resize(patchBytes);
             f.read((char *)it.bytes.data(), (std::streamsize)patchBytes);
             if (!f) return false;
+            uint32_t hdr[4] = { gt, gh, gw, pdim };
+            uint64_t h = hashBytesFnv64(hdr, sizeof(hdr));
+            it.hash = hashBytesFnv64(it.bytes.data(), it.bytes.size(), h);
             totalOut += gt * (gh / 2u) * (gw / 2u);
             items.push_back(std::move(it));
         }
@@ -5038,10 +5057,37 @@ public:
         outTotalToks = totalOut;
 
         uint32_t outOff = 0;
-        for (const auto &it : items) {
+        size_t ramHits = 0, gpuRan = 0;
+        float *outPtrBase = (float *)outVisBuf.contents;
+
+        for (size_t ii = 0; ii < items.size(); ++ii) {
+            if (shouldCancel && shouldCancel()) {
+                outVisBuf = nil;
+                outTotalToks = 0;
+                if (outCancelled) *outCancelled = true;
+                std::cerr << "[Qwen4 Vision] Aborted mid-encode after " << ii << "/" << items.size() << " image(s) (cancelled)\n";
+                return false;
+            }
+            const auto &it = items[ii];
+            uint32_t N = it.gt * it.gh * it.gw;
+            uint32_t nOut = N / 4u;
+
+            // Fast-path: In-RAM LRU Vision Embedding Cache (~0.05ms vs ~1-3s ViT!)
+            auto cit = visEmbCache.find(it.hash);
+            if (cit != visEmbCache.end() && cit->second.gt == it.gt && cit->second.gh == it.gh &&
+                cit->second.gw == it.gw && cit->second.nOut == nOut) {
+                cit->second.lruTick = ++visCacheTick;
+                const __fp16 *srcH = cit->second.data.data();
+                float *dstF = outPtrBase + (size_t)outOff * HIDDEN;
+                size_t cnt = (size_t)nOut * HIDDEN;
+                for (size_t k = 0; k < cnt; ++k) dstF[k] = (float)srcH[k];
+                outOff += nOut;
+                ramHits++;
+                continue;
+            }
+
+            auto imgT0 = std::chrono::high_resolution_clock::now();
             @autoreleasepool {
-                uint32_t N = it.gt * it.gh * it.gw;
-                uint32_t nOut = N / 4u;
                 id<MTLBuffer> bPatchF16 = [dev newBufferWithLength:it.bytes.size() options:MTLResourceStorageModeShared];
                 memcpy(bPatchF16.contents, it.bytes.data(), it.bytes.size());
                 id<MTLBuffer> bPatchF32 = [dev newBufferWithLength:(size_t)N * VIS_PATCH_DIM * 4 options:MTLResourceStorageModePrivate];
@@ -5103,7 +5149,7 @@ public:
                     [enc setBuffer:bV offset:0 atIndex:2];
                     [enc setBuffer:bAttnOut offset:0 atIndex:3];
                     [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, (N + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, (N + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     memBarrier(enc);
 
                     encodeVisGemm(enc, blk.projW, blk.projB, bAttnOut, bHidden, 0, N, VIS_HIDDEN, VIS_HIDDEN, 0u, true);
@@ -5128,14 +5174,41 @@ public:
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                outOff += nOut;
             }
+
+            // Store compact FP16 copy in bounded LRU RAM cache (256 MiB -> ~65-100 screenshots!)
+            size_t entryBytes = (size_t)nOut * HIDDEN * sizeof(__fp16);
+            if (entryBytes <= MAX_VIS_CACHE_BYTES / 2) {
+                while (!visEmbCache.empty() && visCacheBytes + entryBytes > MAX_VIS_CACHE_BYTES) {
+                    auto oldestIt = visEmbCache.begin();
+                    for (auto itC = visEmbCache.begin(); itC != visEmbCache.end(); ++itC) {
+                        if (itC->second.lruTick < oldestIt->second.lruTick) oldestIt = itC;
+                    }
+                    visCacheBytes -= oldestIt->second.data.size() * sizeof(__fp16);
+                    visEmbCache.erase(oldestIt);
+                }
+                CachedVisEmb ce;
+                ce.gt = it.gt; ce.gh = it.gh; ce.gw = it.gw; ce.nOut = nOut;
+                ce.lruTick = ++visCacheTick;
+                size_t cnt = (size_t)nOut * HIDDEN;
+                ce.data.resize(cnt);
+                const float *srcF = outPtrBase + (size_t)outOff * HIDDEN;
+                for (size_t k = 0; k < cnt; ++k) ce.data[k] = (__fp16)srcF[k];
+                visCacheBytes += entryBytes;
+                visEmbCache[it.hash] = std::move(ce);
+            }
+
+            outOff += nOut;
+            gpuRan++;
+            double imgMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - imgT0).count();
+            if (onImageDone) onImageDone(ii + 1, items.size(), imgMs);
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - vt0).count();
         lastVisMs = ms;
         if (outMs) *outMs = ms;
-        std::cerr << "[Qwen4 Vision] Encoded " << items.size() << " image(s) (skipped " << skipFirstImages
-                  << " cached) -> " << totalOut << " LLM tokens in " << std::fixed << std::setprecision(1) << ms << " ms\n";
+        std::cerr << "[Qwen4 Vision] Encoded " << gpuRan << " GPU + " << ramHits << " RAM-cached image(s) (skipped "
+                  << skipFirstImages << " KV-cached) -> " << totalOut << " LLM tokens in "
+                  << std::fixed << std::setprecision(1) << ms << " ms\n";
         return true;
     }
 
@@ -8094,7 +8167,6 @@ public:
         bool active = false;        // currently prefilling or decoding
         bool isPrefilling = false;  // true while prefillOffset < pendingPrompt.size()
         bool hasWarmState = false;  // has valid cached KV + DeltaNet state at pos
-        bool hasSnap = false;       // has valid pre-decode snapshot at snapPos
         bool mtpSynced = false;     // true when bMtpKCache is valid through pos-1
         uint64_t lastUsedTick = 0;
         std::string reqId;
@@ -8102,14 +8174,13 @@ public:
 
         // Token & generation tracking
         std::vector<uint32_t> tokens;        // exact tokens committed in KV+DeltaNet [0..pos-1]
-        std::vector<uint32_t> snapTokens;    // exact tokens at snapPos
         std::vector<uint32_t> pendingPrompt; // delta tokens left to prefill
         size_t prefillOffset = 0;
+        size_t genPromptBoundary = 0;        // exact token index right before trailing <|im_start|>assistant... (Escape-proof preGenSnap!)
         bool needMtpBridge = false;          // true if appending onto warm pos > 0 before first delta tok
         bool hasMtpBridgeToken = false;      // true if mid-prefill cancel left MTP KV[pos-1] already populated with mtpBridgeTok
         uint32_t mtpBridgeTok = 0;
         uint32_t pos = 0;
-        uint32_t snapPos = 0;
         uint32_t activeStateSlot = 0;
         uint32_t nextTok = 0;
         int maxGen = 2048;
@@ -8124,7 +8195,6 @@ public:
         bool cancelled = false;
         // MTP-K2..K6 & Adaptive K rolling state
         uint32_t mtpPos = 0;
-        uint32_t snapMtpPos = 0;
         uint32_t prevAcceptedToks[8] = {0};
         uint32_t prevNumAccept = 0;
         uint32_t prevRefreshPos = 0;
@@ -8153,21 +8223,32 @@ public:
         int64_t ngramHist0 = EOS_ID, ngramHist1 = EOS_ID;
         int ngramSegPos = 0;
 
-        // Lightweight Pre-Decode Snapshot (~63 MiB/slot -> 0.15ms GPU blit rewind!)
-        id<MTLBuffer> snapPleConv = nil;
-        id<MTLBuffer> snapDnConv[30] = {nil};
-        id<MTLBuffer> snapDnRec[30]  = {nil};
-        id<MTLBuffer> snapQsaTail[10] = {nil};
-        id<MTLBuffer> snapMtpQsaTail = nil;
-        id<MTLBuffer> snapHyper0 = nil;
-        int64_t snapNgH0 = EOS_ID, snapNgH1 = EOS_ID;
-        int snapNgSeg = 0;
+        // 2-Snapshot Ring (~63 MiB each -> 0.15ms GPU blit rewind!):
+        //   snaps[0] = preGenSnap    (right before trailing <|im_start|>assistant... -> Escape-proof!)
+        //   snaps[1] = preDecodeSnap (end of prompt prefill -> standard retry/rewrite rewind)
+        struct SlotSnapshot {
+            bool hasSnap = false;
+            uint32_t pos = 0;
+            uint32_t mtpPos = 0;
+            bool hasMtpBridgeToken = false;
+            uint32_t mtpBridgeTok = 0;
+            std::vector<uint32_t> tokens;
+            id<MTLBuffer> pleConv = nil;
+            id<MTLBuffer> dnConv[30] = {nil};
+            id<MTLBuffer> dnRec[30]  = {nil};
+            id<MTLBuffer> qsaTail[10] = {nil};
+            id<MTLBuffer> mtpQsaTail = nil;
+            id<MTLBuffer> hyper0 = nil;
+            int64_t ngH0 = EOS_ID, ngH1 = EOS_ID;
+            int ngSeg = 0;
+            int32_t mropeDelta = 0;
+            std::vector<VisImgSpan> imgSpans;
+        };
+        SlotSnapshot snaps[2];
 
         // Section 24: Per-slot Multimodal Vision + 3D M-RoPE + Prefix Cache state
         int32_t mropeDelta = 0;
-        int32_t snapMropeDelta = 0;
         std::vector<VisImgSpan> imgSpans;
-        std::vector<VisImgSpan> snapImgSpans;
         id<MTLBuffer> visEmbBuf = nil;
         uint32_t nVisToks = 0;
         std::vector<int32_t> promptVisSlot;
@@ -8184,6 +8265,7 @@ public:
         uint32_t nextLayer = 0;
         uint32_t T = 0;
         bool isLast = false;
+        bool stopForSnap = false;
         bool useMrope = false;
         uint32_t inSlot = 0;
         uint32_t outSlot = 0;
@@ -8242,14 +8324,17 @@ public:
             sl.slotIdx = (int)s;
             sl.bSavedHyper0     = mkPriv(HC_HIDDEN * 4);
             sl.bPrevAcceptHyper = mkPriv(HC_HIDDEN * 4);
-            sl.snapHyper0       = mkPriv(HC_HIDDEN * 4);
-            sl.snapPleConv  = mkPriv(9 * HC_HIDDEN * 4);
-            for (int i = 0; i < 30; i++) {
-                sl.snapDnConv[i] = mkPriv(3 * 8192 * 4);
-                sl.snapDnRec[i]  = mkPriv(32 * 128 * 128 * 4);
+            for (int k = 0; k < 2; k++) {
+                auto &sp = sl.snaps[k];
+                sp.hyper0  = mkPriv(HC_HIDDEN * 4);
+                sp.pleConv = mkPriv(9 * HC_HIDDEN * 4);
+                for (int i = 0; i < 30; i++) {
+                    sp.dnConv[i] = mkPriv(3 * 8192 * 4);
+                    sp.dnRec[i]  = mkPriv(32 * 128 * 128 * 4);
+                }
+                for (int i = 0; i < 10; i++) sp.qsaTail[i] = mkPriv(4 * 128 * 4);
+                if (useMtp) sp.mtpQsaTail = mkPriv(4 * 128 * 4);
             }
-            for (int i = 0; i < 10; i++) sl.snapQsaTail[i] = mkPriv(4 * 128 * 4);
-            if (useMtp) sl.snapMtpQsaTail = mkPriv(4 * 128 * 4);
 
             if (s == 0) {
                 sl.bPleConvHist = bPleConvHist;
@@ -8376,82 +8461,95 @@ public:
         [cb waitUntilCompleted];
     }
 
-    // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` as pre-decode rewind snapshot!
-    void saveSlotSnapshot(int idx) {
+    // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` into snaps[snapIdx]!
+    // snapIdx=0: preGenSnap (right before trailing <|im_start|>assistant...), snapIdx=1: preDecodeSnap (end of prefill)
+    void saveSlotSnapshot(int idx, int snapIdx = 1) {
         bindSlot(idx);
         workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
+        auto &sp = sl.snaps[snapIdx & 1];
         uint32_t s = sl.activeStateSlot;
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:sl.bPleConvHist sourceOffset:(size_t)s * 9 * HC_HIDDEN * 4
-                  toBuffer:sl.snapPleConv destinationOffset:0 size:9 * HC_HIDDEN * 4];
+                  toBuffer:sp.pleConv destinationOffset:0 size:9 * HC_HIDDEN * 4];
         for (int i = 0; i < 30; i++) {
             [bl copyFromBuffer:sl.bDnConvStates[i] sourceOffset:(size_t)s * 3 * 8192 * 4
-                      toBuffer:sl.snapDnConv[i] destinationOffset:0 size:3 * 8192 * 4];
+                      toBuffer:sp.dnConv[i] destinationOffset:0 size:3 * 8192 * 4];
             [bl copyFromBuffer:sl.bDnRecStates[i] sourceOffset:(size_t)s * 32 * 128 * 128 * 4
-                      toBuffer:sl.snapDnRec[i] destinationOffset:0 size:32 * 128 * 128 * 4];
+                      toBuffer:sp.dnRec[i] destinationOffset:0 size:32 * 128 * 128 * 4];
         }
         for (int i = 0; i < 10; i++) {
             [bl copyFromBuffer:sl.bQsaTail[i] sourceOffset:(size_t)s * 4 * 128 * 4
-                      toBuffer:sl.snapQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
+                      toBuffer:sp.qsaTail[i] destinationOffset:0 size:4 * 128 * 4];
         }
-        if (useMtp && sl.snapMtpQsaTail) {
-            [bl copyFromBuffer:sl.bMtpQsaTail sourceOffset:0 toBuffer:sl.snapMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
+        if (useMtp && sp.mtpQsaTail) {
+            [bl copyFromBuffer:sl.bMtpQsaTail sourceOffset:0 toBuffer:sp.mtpQsaTail destinationOffset:0 size:4 * 128 * 4];
         }
-        [bl copyFromBuffer:sl.bSavedHyper0 sourceOffset:0 toBuffer:sl.snapHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
+        [bl copyFromBuffer:sl.bSavedHyper0 sourceOffset:0 toBuffer:sp.hyper0 destinationOffset:0 size:HC_HIDDEN * 4];
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
-        sl.snapPos        = sl.pos;
-        sl.snapMtpPos     = sl.mtpPos;
-        sl.snapTokens     = sl.tokens;
-        sl.snapNgH0       = sl.ngramHist0;
-        sl.snapNgH1       = sl.ngramHist1;
-        sl.snapNgSeg      = sl.ngramSegPos;
-        sl.snapMropeDelta = sl.mropeDelta;
-        sl.snapImgSpans   = sl.imgSpans;
-        sl.hasSnap        = true;
+        sp.pos               = sl.pos;
+        sp.mtpPos            = sl.mtpPos;
+        sp.hasMtpBridgeToken = sl.hasMtpBridgeToken;
+        sp.mtpBridgeTok      = sl.mtpBridgeTok;
+        sp.tokens            = sl.tokens;
+        sp.ngH0              = sl.ngramHist0;
+        sp.ngH1              = sl.ngramHist1;
+        sp.ngSeg             = sl.ngramSegPos;
+        if (!sl.promptPosTHW.empty() && sl.pos > 0 && (size_t)(sl.pos - 1u) < sl.promptPosTHW.size()) {
+            sp.mropeDelta = sl.promptPosTHW[sl.pos - 1u].t - (int32_t)(sl.pos - 1u);
+        } else {
+            sp.mropeDelta = sl.mropeDelta;
+        }
+        sp.imgSpans.clear();
+        for (const auto &is : sl.imgSpans) {
+            if (is.lastTok < sl.pos) sp.imgSpans.push_back(is);
+        }
+        sp.hasSnap           = true;
     }
 
-    // 0.15ms GPU blit: bit-exact restore of pre-decode snapshot (QSA KV/CompK [0..snapPos-1] already intact!)
-    void restoreSlotSnapshot(int idx) {
+    // 0.15ms GPU blit: bit-exact restore of snaps[snapIdx] (QSA KV/CompK [0..sp.pos-1] already intact!)
+    void restoreSlotSnapshot(int idx, int snapIdx = 1) {
         bindSlot(idx);
         auto &sl = daemonSlots[idx];
+        const auto &sp = sl.snaps[snapIdx & 1];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:sl.snapPleConv sourceOffset:0 toBuffer:sl.bPleConvHist destinationOffset:0 size:9 * HC_HIDDEN * 4];
+        [bl copyFromBuffer:sp.pleConv sourceOffset:0 toBuffer:sl.bPleConvHist destinationOffset:0 size:9 * HC_HIDDEN * 4];
         for (int i = 0; i < 30; i++) {
-            [bl copyFromBuffer:sl.snapDnConv[i] sourceOffset:0 toBuffer:sl.bDnConvStates[i] destinationOffset:0 size:3 * 8192 * 4];
-            [bl copyFromBuffer:sl.snapDnRec[i]  sourceOffset:0 toBuffer:sl.bDnRecStates[i]  destinationOffset:0 size:32 * 128 * 128 * 4];
+            [bl copyFromBuffer:sp.dnConv[i] sourceOffset:0 toBuffer:sl.bDnConvStates[i] destinationOffset:0 size:3 * 8192 * 4];
+            [bl copyFromBuffer:sp.dnRec[i]  sourceOffset:0 toBuffer:sl.bDnRecStates[i]  destinationOffset:0 size:32 * 128 * 128 * 4];
         }
         for (int i = 0; i < 10; i++) {
-            [bl copyFromBuffer:sl.snapQsaTail[i] sourceOffset:0 toBuffer:sl.bQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
+            [bl copyFromBuffer:sp.qsaTail[i] sourceOffset:0 toBuffer:sl.bQsaTail[i] destinationOffset:0 size:4 * 128 * 4];
         }
-        if (useMtp && sl.snapMtpQsaTail) {
-            [bl copyFromBuffer:sl.snapMtpQsaTail sourceOffset:0 toBuffer:sl.bMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
+        if (useMtp && sp.mtpQsaTail) {
+            [bl copyFromBuffer:sp.mtpQsaTail sourceOffset:0 toBuffer:sl.bMtpQsaTail destinationOffset:0 size:4 * 128 * 4];
         }
-        [bl copyFromBuffer:sl.snapHyper0 sourceOffset:0 toBuffer:sl.bSavedHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
+        [bl copyFromBuffer:sp.hyper0 sourceOffset:0 toBuffer:sl.bSavedHyper0 destinationOffset:0 size:HC_HIDDEN * 4];
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
 
-        sl.activeStateSlot = 0; activeStateSlot = 0;
-        sl.dnBaseSlot = 0; dnBaseSlot = 0;
-        sl.dnReplayKeep = 0; dnReplayKeep = 0;
-        sl.pos             = sl.snapPos;
-        sl.mtpPos          = sl.snapMtpPos;
-        sl.tokens          = sl.snapTokens;
-        sl.ngramHist0      = sl.snapNgH0;  ngramHist0  = sl.snapNgH0;
-        sl.ngramHist1      = sl.snapNgH1;  ngramHist1  = sl.snapNgH1;
-        sl.ngramSegPos     = sl.snapNgSeg; ngramSegPos = sl.snapNgSeg;
-        sl.mropeDelta      = sl.snapMropeDelta; curRopeDelta = sl.snapMropeDelta;
-        sl.imgSpans        = sl.snapImgSpans;
-        sl.prevNumAccept   = 0;
-        sl.hasMtpBridgeToken = false;
-        sl.mtpSynced       = true;
+        sl.activeStateSlot   = 0; activeStateSlot = 0;
+        sl.dnBaseSlot        = 0; dnBaseSlot = 0;
+        sl.dnReplayKeep      = 0; dnReplayKeep = 0;
+        sl.pos               = sp.pos;
+        sl.mtpPos            = sp.mtpPos;
+        sl.tokens            = sp.tokens;
+        sl.ngramHist0        = sp.ngH0;  ngramHist0  = sp.ngH0;
+        sl.ngramHist1        = sp.ngH1;  ngramHist1  = sp.ngH1;
+        sl.ngramSegPos       = sp.ngSeg; ngramSegPos = sp.ngSeg;
+        sl.mropeDelta        = sp.mropeDelta; curRopeDelta = sp.mropeDelta;
+        sl.imgSpans          = sp.imgSpans;
+        sl.prevNumAccept     = 0;
+        sl.hasMtpBridgeToken = sp.hasMtpBridgeToken;
+        sl.mtpBridgeTok      = sp.mtpBridgeTok;
+        sl.mtpSynced         = true;
     }
 
     // Prefill ONE chunk OR one 10-layer slice of a T=1024 chunk on slot `idx`!
@@ -8514,20 +8612,21 @@ public:
             }
         };
 
-        auto finalizeCompletedChunk = [&](const uint32_t *chunkPtr, uint32_t T, bool isLast, uint32_t outSlot,
-                                          int64_t ngH0, int64_t ngH1, int ngSeg) {
+        auto finalizeCompletedChunk = [&](const uint32_t *chunkPtr, uint32_t T, bool isLast, bool stopForSnap,
+                                          uint32_t outSlot, int64_t ngH0, int64_t ngH1, int ngSeg) {
             activeStateSlot = outSlot;
             ngramHist0 = ngH0; ngramHist1 = ngH1; ngramSegPos = ngSeg;
             if (useMtp) {
-                uint32_t extB = isLast ? (T - 1u) : T;
+                uint32_t extB = (isLast || stopForSnap) ? (T - 1u) : T;
                 if (extB > 0) runMtpPrefillChunk(chunkPtr + 1, extB, sl.pos, sl.visEmbBuf, sl.nVisToks, &sl.promptVisSlot);
-                if (!isLast) {
+                if (!isLast && !stopForSnap) {
                     sl.hasMtpBridgeToken = true;
                     sl.mtpBridgeTok = chunkPtr[T];
                     sl.mtpPos = sl.pos + T;
                 } else {
                     sl.hasMtpBridgeToken = false;
                     sl.mtpPos = (sl.pos + T > 0) ? (sl.pos + T - 1u) : 0u;
+                    if (stopForSnap) sl.needMtpBridge = sl.mtpSynced;
                 }
             }
             curChunkUseMrope = false;
@@ -8545,12 +8644,14 @@ public:
             curChunk.slotIdx = -1;
             curChunk.nextLayer = 0;
             curChunk.useMrope = false;
+            curChunk.stopForSnap = false;
         };
 
         // Case 1: Continue an in-flight layer-sliced chunk (L = 10..19, 20..29, 30..39)!
         if (curChunk.slotIdx == idx && curChunk.nextLayer > 0u) {
             uint32_t T       = curChunk.T;
             bool isLast      = curChunk.isLast;
+            bool stopForSnap = curChunk.stopForSnap;
             uint32_t inSlot  = curChunk.inSlot;
             uint32_t outSlot = curChunk.outSlot;
             uint32_t pleSlot = curChunk.pleSlot;
@@ -8584,7 +8685,7 @@ public:
                 outToksDone = 0;
                 if (outChunkFinished) *outChunkFinished = false;
             } else {
-                finalizeCompletedChunk(chunkPtr, T, isLast, outSlot,
+                finalizeCompletedChunk(chunkPtr, T, isLast, stopForSnap, outSlot,
                                        curChunk.postCurNgH0, curChunk.postCurNgH1, curChunk.postCurNgSeg);
                 outToksDone = T;
                 if (outChunkFinished) *outChunkFinished = true;
@@ -8598,14 +8699,23 @@ public:
         // Bridge MTP for warm prefix continuation (pair h(pos-1) with first new delta token!)
         if (sl.needMtpBridge && useMtp && sl.pos > 0) {
             copyHyperSlot(sl.bSavedHyper0, 0, bHyperState, 0);
-            uint32_t bridgeTok = sl.pendingPrompt[0];
+            uint32_t bridgeTok = sl.pendingPrompt[sl.prefillOffset];
+            int32_t savedDelta = curRopeDelta;
+            if (!sl.promptPosTHW.empty() && (size_t)(sl.pos - 1u) < sl.promptPosTHW.size()) {
+                curRopeDelta = sl.promptPosTHW[sl.pos - 1u].t - (int32_t)(sl.pos - 1u);
+            }
             runMtpPrefillExtend(&bridgeTok, 1, sl.pos - 1u);
+            curRopeDelta = savedDelta;
             sl.needMtpBridge = false;
             sl.hasMtpBridgeToken = false;
         }
 
         uint32_t T = (uint32_t)std::min<size_t>(maxChunkT, rem);
+        if (sl.genPromptBoundary > (size_t)sl.pos && (size_t)sl.pos + T > sl.genPromptBoundary) {
+            T = (uint32_t)(sl.genPromptBoundary - (size_t)sl.pos);
+        }
         bool isLast = (sl.prefillOffset + T == totalDelta);
+        bool stopForSnap = !isLast && (sl.genPromptBoundary > 0) && ((size_t)sl.pos + T == sl.genPromptBoundary);
         const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
         if (outChunkT) *outChunkT = T;
 
@@ -8693,6 +8803,10 @@ public:
                 if (!isLast) {
                     size_t nxtOff = sl.prefillOffset + T;
                     uint32_t nxtT = (uint32_t)std::min<size_t>(maxChunkT, totalDelta - nxtOff);
+                    size_t nxtPos = (size_t)sl.pos + T;
+                    if (sl.genPromptBoundary > nxtPos && nxtPos + nxtT > sl.genPromptBoundary) {
+                        nxtT = (uint32_t)(sl.genPromptBoundary - nxtPos);
+                    }
                     if (nxtT >= 128u) {
                         uint32_t nxtBuf = pleSlot ^ 1u;
                         ngramHist0 = postCurH0; ngramHist1 = postCurH1; ngramSegPos = postCurSeg;
@@ -8720,6 +8834,7 @@ public:
                 curChunk.nextLayer   = endL;
                 curChunk.T           = T;
                 curChunk.isLast      = isLast;
+                curChunk.stopForSnap = stopForSnap;
                 curChunk.useMrope    = chUseMrope;
                 curChunkUseMrope     = false;
                 curChunk.inSlot      = inSlot;
@@ -8734,7 +8849,7 @@ public:
                 outToksDone = 0;
                 if (outChunkFinished) *outChunkFinished = false;
             } else {
-                finalizeCompletedChunk(chunkPtr, T, isLast, outSlot, postCurH0, postCurH1, postCurSeg);
+                finalizeCompletedChunk(chunkPtr, T, isLast, stopForSnap, outSlot, postCurH0, postCurH1, postCurSeg);
                 outToksDone = T;
                 if (outChunkFinished) *outChunkFinished = true;
             }
@@ -8745,25 +8860,35 @@ public:
             for (uint32_t j = 0; j < T; j += 4u) {
                 uint32_t B = std::min<uint32_t>(4u, T - j);
                 bool bLast = isLast && (j + B == T);
+                bool bStop = (isLast || stopForSnap) && (j + B == T);
                 uint32_t argOut[4] = {0}, outS[4] = {0};
                 double gMs = 0.0;
                 forwardBatch(chunkPtr + j, B, sl.pos, false, bLast, argOut, outS, nullptr, &gMs);
                 gSum += gMs;
                 if (useMtp) {
-                    uint32_t extB = bLast ? (B - 1u) : B;
+                    uint32_t extB = bStop ? (B - 1u) : B;
                     if (extB > 0) runMtpPrefillExtend(chunkPtr + j + 1, extB, sl.pos);
                 }
+                lastB = B;
                 if (bLast) {
                     sl.nextTok = argOut[B - 1u];
-                    lastB = B;
                 }
                 sl.tokens.insert(sl.tokens.end(), chunkPtr + j, chunkPtr + j + B);
                 sl.pos += B;
             }
-            if (isLast) {
+            if (isLast || stopForSnap) {
                 copyHyperSlot(bHyperState, lastB - 1u, sl.bSavedHyper0, 0);
-                if (lastB > 1u) copyHyperSlot(bHyperState, lastB - 1u, bHyperState, 0);
+                if (isLast && lastB > 1u) copyHyperSlot(bHyperState, lastB - 1u, bHyperState, 0);
                 sl.hasMtpBridgeToken = false;
+                if (useMtp) {
+                    sl.mtpPos = (sl.pos > 0) ? (sl.pos - 1u) : 0u;
+                    if (stopForSnap) sl.needMtpBridge = sl.mtpSynced;
+                }
+            }
+            if (isLast) {
+                sl.visEmbBuf = nil;
+                sl.nVisToks = 0;
+                sl.promptVisSlot.clear();
             }
             sl.prefillOffset += T;
             outGpuMs = gSum;
@@ -10439,6 +10564,7 @@ public:
                 const auto &sl = daemonSlots[i];
                 std::string stStr;
                 if (!sl.active) stStr = sl.hasWarmState ? "WARM" : "EMPTY";
+                else if (sl.isPrefilling && std::strcmp(phase, "VISION") == 0 && sl.prefillOffset == 0) stStr = "VISION";
                 else if (sl.isPrefilling) stStr = "PREFILL";
                 else if (decCnt == 2 && useMtp && sl.mtpSynced) stStr = "FUSED-K1";
                 else if (decCnt >= 2) stStr = "FUSED";
@@ -10653,9 +10779,28 @@ public:
                     return true;
                 };
 
-                // Find best idle slot by longest exact reusable prefix (Exact Continuation > Snapshot Rewind > Empty > LRU!)
+                // Compute genPromptBoundary: exact index right before trailing <|im_start|>assistant...
+                // Capturing snaps[0] (preGenSnap) here makes KV cache Escape-proof even if the client drops an aborted assistant turn!
+                size_t reqGenBoundary = 0;
+                if (promptIds.size() >= 20) {
+                    size_t scanLo = std::max<size_t>(16, (promptIds.size() > 16) ? (promptIds.size() - 16) : 16);
+                    for (size_t idx = promptIds.size() - 1; idx >= scanLo; --idx) {
+                        if (promptIds[idx] == IM_START_ID) {
+                            bool afterEnd = (idx >= 1 && promptIds[idx - 1] == IM_END_ID) ||
+                                            (idx >= 2 && promptIds[idx - 2] == IM_END_ID);
+                            if (afterEnd) {
+                                reqGenBoundary = idx;
+                                break;
+                            }
+                        }
+                        if (idx == 0) break;
+                    }
+                }
+
+                // Find best idle slot by longest exact reusable prefix (Exact Continuation > preDecodeSnap > preGenSnap > Empty > LRU!)
                 int bestSlot = -1;
                 int bestMode = 0; // 0 = cold, 1 = snap rewind, 2 = exact continuation
+                int bestSnapIdx = 1;
                 size_t bestReuse = 0;
                 for (int s = 0; s < (int)daemonSlots.size(); s++) {
                     const auto &sl = daemonSlots[s];
@@ -10667,10 +10812,13 @@ public:
                             bestSlot = s; bestMode = 2; bestReuse = lFull;
                         }
                     }
-                    if (sl.hasSnap && sl.snapPos > 0 && sl.snapPos <= maxR) {
-                        size_t lSnap = lcpLen(promptIds, sl.snapTokens, sl.snapPos);
-                        if (lSnap == sl.snapPos && lSnap >= 16 && lSnap > bestReuse && imgSpansMatchPrefix(sl.snapImgSpans, lSnap)) {
-                            bestSlot = s; bestMode = 1; bestReuse = lSnap;
+                    for (int k = 1; k >= 0; k--) {
+                        const auto &sp = sl.snaps[k];
+                        if (sp.hasSnap && sp.pos > 0 && sp.pos <= maxR) {
+                            size_t lSnap = lcpLen(promptIds, sp.tokens, sp.pos);
+                            if (lSnap == sp.pos && lSnap >= 16 && lSnap > bestReuse && imgSpansMatchPrefix(sp.imgSpans, lSnap)) {
+                                bestSlot = s; bestMode = 1; bestSnapIdx = k; bestReuse = lSnap;
+                            }
                         }
                     }
                 }
@@ -10707,6 +10855,7 @@ public:
                 sl.mtpAcceptEma = 0.85;
                 sl.generated = 0;
                 sl.totalPromptToks = (int)promptIds.size();
+                sl.genPromptBoundary = reqGenBoundary;
                 sl.reqDrafted = 0; sl.reqAccepted = 0; sl.reqCycles = 0; sl.reqMtpGenToks = 0;
                 sl.prevNumAccept = 0;
                 sl.reqPfMs = 0.0; sl.reqPfTps = 0.0;
@@ -10735,14 +10884,28 @@ public:
                         sl.needMtpBridge = sl.mtpSynced;
                     }
                 } else if (bestMode == 1) {
-                    // PRE-DECODE SNAPSHOT REWIND HIT! (0.15 ms GPU blit!)
+                    // SNAPSHOT REWIND HIT (snaps[1]=preDecodeSnap or snaps[0]=preGenSnap -> 0.15 ms GPU blit!)
                     abortActivePrefillChunkForSlot(bestSlot);
-                    restoreSlotSnapshot(bestSlot);
+                    restoreSlotSnapshot(bestSlot, bestSnapIdx);
                     sl.cachedPrefixToks = (int)bestReuse;
                     cumCachedToks += bestReuse;
                     sl.pendingPrompt.assign(promptIds.begin() + bestReuse, promptIds.end());
                     sl.prefillOffset = 0;
-                    sl.needMtpBridge = true;
+                    if (sl.hasMtpBridgeToken) {
+                        if (!sl.pendingPrompt.empty() && sl.pendingPrompt[0] == sl.mtpBridgeTok) {
+                            sl.needMtpBridge = false;
+                        } else {
+                            sl.mtpSynced = false;
+                            sl.needMtpBridge = false;
+                        }
+                        sl.hasMtpBridgeToken = false;
+                    } else {
+                        sl.needMtpBridge = sl.mtpSynced;
+                    }
+                    std::cerr << "[Qwen4 Cache] Slot " << bestSlot << " rewound via "
+                              << (bestSnapIdx == 0 ? "preGenSnap(Escape-proof)" : "preDecodeSnap")
+                              << " -> reused " << bestReuse << "/" << sl.totalPromptToks << " tokens ("
+                              << std::fixed << std::setprecision(1) << (100.0 * bestReuse / std::max(1, sl.totalPromptToks)) << "%)\n";
                 } else {
                     // Cold start on this slot
                     abortActivePrefillChunkForSlot(bestSlot);
@@ -10752,24 +10915,24 @@ public:
                     sl.pos = 0;
                     sl.mtpPos = 0;
                     sl.activeStateSlot = 0; activeStateSlot = 0;
-        sl.dnBaseSlot = 0; dnBaseSlot = 0;
-        sl.dnReplayKeep = 0; dnReplayKeep = 0;
+                    sl.dnBaseSlot = 0; dnBaseSlot = 0;
+                    sl.dnReplayKeep = 0; dnReplayKeep = 0;
                     sl.ngramHist0 = EOS_ID; sl.ngramHist1 = EOS_ID; sl.ngramSegPos = 0;
                     ngramHist0 = EOS_ID; ngramHist1 = EOS_ID; ngramSegPos = 0;
                     sl.hasWarmState = false;
-                    sl.hasSnap = false;
+                    sl.snaps[0].hasSnap = false; sl.snaps[0].imgSpans.clear();
+                    sl.snaps[1].hasSnap = false; sl.snaps[1].imgSpans.clear();
                     sl.hasMtpBridgeToken = false;
                     sl.mtpSynced = true;
                     sl.cachedPrefixToks = 0;
                     sl.mropeDelta = 0; curRopeDelta = 0;
                     sl.imgSpans.clear();
-                    sl.snapImgSpans.clear();
                     sl.pendingPrompt = std::move(promptIds);
                     sl.prefillOffset = 0;
                     sl.needMtpBridge = false;
                 }
 
-                // Wire multimodal 3D M-RoPE + 27L ViT encoding for any uncached images in this request!
+                // Wire multimodal 3D M-RoPE + 27L ViT encoding (with RAM LRU cache, live VISION HUD telem & per-image CANCEL!)
                 sl.visEmbBuf = nil;
                 sl.nVisToks = 0;
                 sl.promptVisSlot.clear();
@@ -10784,18 +10947,33 @@ public:
                         fullIds.insert(fullIds.end(), sl.tokens.begin(), sl.tokens.end());
                         fullIds.insert(fullIds.end(), sl.pendingPrompt.begin(), sl.pendingPrompt.end());
                     }
-                    computePromptMrope(fullIds, reqImgSpans, sl.promptPosTHW, sl.mropeDelta);
-                    sl.imgSpans = reqImgSpans;
-                    if (boundSlotIdx == bestSlot) curRopeDelta = sl.mropeDelta;
+                    std::vector<Int4Pos> reqPosTHW;
+                    int32_t reqMropeDelta = 0;
+                    computePromptMrope(fullIds, reqImgSpans, reqPosTHW, reqMropeDelta);
 
                     size_t skipFirstImgs = 0;
                     for (const auto &sp : reqImgSpans) {
                         if (sp.lastTok < (size_t)sl.cachedPrefixToks) skipFirstImgs++;
                         else break;
                     }
+                    bool visCancelled = false;
                     if (skipFirstImgs < reqImgSpans.size()) {
+                        emitTelem("VISION", 5.0, 5.0, 320.0, 0.0, 0.0, false);
                         double vMs = 0.0;
-                        if (encodeVisionQ4V(req.imgFile, skipFirstImgs, sl.visEmbBuf, sl.nVisToks, &vMs)) {
+                        auto onImgDone = [&](size_t doneImgs, size_t totalImgs, double imgMs) {
+                            (void)doneImgs; (void)totalImgs;
+                            emitTelem("VISION", std::max(imgMs, 1.0), imgMs, 320.0, 0.0, 0.0, false);
+                        };
+                        auto checkVisCancel = [&]() -> bool {
+                            if (quitFlag.load(std::memory_order_relaxed)) return true;
+                            std::lock_guard<std::mutex> lk(qMtx);
+                            for (const auto &cid : cancelIds) {
+                                if (cid == "*" || cid == req.id) return true;
+                            }
+                            return false;
+                        };
+                        if (encodeVisionQ4V(req.imgFile, skipFirstImgs, sl.visEmbBuf, sl.nVisToks, &vMs,
+                                            onImgDone, checkVisCancel, &visCancelled)) {
                             sl.promptVisSlot.assign(fullIds.size(), -1);
                             int32_t curVisIdx = 0;
                             for (size_t ii = skipFirstImgs; ii < reqImgSpans.size(); ++ii) {
@@ -10803,8 +10981,20 @@ public:
                                     if (fullIds[tp] == IMAGE_PAD_ID) sl.promptVisSlot[tp] = curVisIdx++;
                                 }
                             }
+                        } else if (visCancelled) {
+                            {
+                                std::lock_guard<std::mutex> lk(qMtx);
+                                cancelIds.erase(std::remove(cancelIds.begin(), cancelIds.end(), req.id), cancelIds.end());
+                            }
+                            sl.cancelled = true;
+                            finishSlot(bestSlot, "cancelled");
+                            continue;
                         }
                     }
+                    sl.promptPosTHW = std::move(reqPosTHW);
+                    sl.mropeDelta = reqMropeDelta;
+                    sl.imgSpans = reqImgSpans;
+                    if (boundSlotIdx == bestSlot) curRopeDelta = sl.mropeDelta;
                 } else if (bestMode == 0) {
                     sl.mropeDelta = 0;
                     if (boundSlotIdx == bestSlot) curRopeDelta = 0;
@@ -10917,6 +11107,11 @@ public:
                 double tmuGops = (chWallMs > 0.1) ? (((fullChunkT >= 128u ? 4.0 : 90.0) * lFrac) / (chWallMs * 1e-3)) : 0.0;
                 emitTelem(nDec > 0 ? "FUSED" : "PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
 
+                if (chunkFinished && sl.genPromptBoundary > 0 && (size_t)sl.pos == sl.genPromptBoundary && sl.prefillOffset < sl.pendingPrompt.size()) {
+                    // Landed cleanly right before trailing <|im_start|>assistant... -> capture Escape-proof preGenSnap (0.15ms)!
+                    saveSlotSnapshot(activePrefillSlot, 0);
+                }
+
                 if (chunkFinished && sl.prefillOffset >= sl.pendingPrompt.size()) {
                     // Prefill COMPLETE for this slot!
                     sl.isPrefilling = false;
@@ -10924,7 +11119,7 @@ public:
                     sl.reqPfTps = (sl.reqPfMs > 0.05) ? ((double)sl.pendingPrompt.size() * 1000.0 / sl.reqPfMs) : aggRawTps;
                     sl.pendingPrompt.clear();
                     sl.prefillOffset = 0;
-                    saveSlotSnapshot(activePrefillSlot);
+                    saveSlotSnapshot(activePrefillSlot, 1);
 
                     // Run live M3 RT-Core BVH probe once per prefill
                     if (useRtQsa && sl.pos >= 16u && nDec == 0) {

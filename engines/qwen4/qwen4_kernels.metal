@@ -8289,8 +8289,9 @@ kernel void k_vis_fp16_to_f32(device const half* src [[buffer(0)]],
     if (gid < n) dst[gid] = float(src[gid]);
 }
 
-// Tiled simdgroup_float8x8 BF16 GEMM: Y[N, M] = act(X[N, K] @ W_bf16[M, K]^T + b_bf16[M]) (+ Y if addResidual)
-// Grid: (ceil(M/32), ceil(N/32)) x 128 threads (4 simdgroups, each computes 16x16)
+// Fast Tiled 64x32x32 simdgroup_half8x8 -> FP32 BF16 GEMM:
+//   Y[N, M] = act(X[N, K] @ W_bf16[M, K]^T + b_bf16[M]) (+ Y if addResidual)
+// Grid: (ceil(M/32), ceil(N/64)) x 128 threads (4 simdgroups, each computes 32x16 in FP32 accumulators!)
 kernel void k_vis_bf16_gemm(device const uchar* shard  [[buffer(0)]],
                             device const float* X      [[buffer(1)]],
                             device float*       Y      [[buffer(2)]],
@@ -8298,58 +8299,75 @@ kernel void k_vis_bf16_gemm(device const uchar* shard  [[buffer(0)]],
                             uint  tid  [[thread_index_in_threadgroup]],
                             uint  sg   [[simdgroup_index_in_threadgroup]],
                             uint2 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup float sA[32][17];
-    threadgroup float sB[16][33];
-    threadgroup float sOut[32][33];
+    threadgroup half  sA[64][36];
+    threadgroup half  sB[32][36];
+    threadgroup float sOut[64][32];
 
-    uint rowBase = tgid.y * 32u;
+    uint rowBase = tgid.y * 64u;
     uint colBase = tgid.x * 32u;
-    uint sgRow = (sg >> 1u) * 16u;
+    uint sgRow = (sg >> 1u) * 32u;
     uint sgCol = (sg & 1u) * 16u;
 
     device const ushort* W = (device const ushort*)(shard + p.wOff);
     device const ushort* B = (device const ushort*)(shard + p.bOff);
 
-    simdgroup_float8x8 acc00 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 acc01 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 acc10 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 acc11 = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 acc00 = simdgroup_float8x8(0.0f), acc01 = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 acc10 = simdgroup_float8x8(0.0f), acc11 = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 acc20 = simdgroup_float8x8(0.0f), acc21 = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 acc30 = simdgroup_float8x8(0.0f), acc31 = simdgroup_float8x8(0.0f);
 
-    for (uint k0 = 0u; k0 < p.K; k0 += 16u) {
-        for (uint i = 0u; i < 4u; ++i) {
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        // 128 threads load 64x32 tile of X (16 elems/thread, coalesced across k)
+        for (uint i = 0u; i < 16u; ++i) {
             uint idx = tid + i * 128u;
-            uint r = idx >> 4u;
-            uint k = idx & 15u;
+            uint r = idx >> 5u;
+            uint k = idx & 31u;
             uint gr = rowBase + r;
             uint gk = k0 + k;
-            sA[r][k] = (gr < p.N && gk < p.K) ? X[(ulong)gr * p.K + gk] : 0.0f;
-
-            uint gm = colBase + r;
-            sB[k][r] = (gm < p.M && gk < p.K) ? bf16_to_f32(W[(ulong)gm * p.K + gk]) : 0.0f;
+            sA[r][k] = (gr < p.N && gk < p.K) ? half(X[(ulong)gr * p.K + gk]) : half(0.0h);
+        }
+        // 128 threads load 32x32 tile of W_bf16 transposed into sB[k][m] (8 elems/thread, coalesced across k)
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = tid + i * 128u;
+            uint m = idx >> 5u;
+            uint k = idx & 31u;
+            uint gm = colBase + m;
+            uint gk = k0 + k;
+            sB[k][m] = (gm < p.M && gk < p.K) ? half(bf16_to_f32(W[(ulong)gm * p.K + gk])) : half(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint kk = 0u; kk < 16u; kk += 8u) {
-            simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &sA[sgRow + 0u][kk], 17);
-            simdgroup_load(a1, &sA[sgRow + 8u][kk], 17);
-            simdgroup_load(b0, &sB[kk][sgCol + 0u], 33);
-            simdgroup_load(b1, &sB[kk][sgCol + 8u], 33);
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, a2, a3, b0, b1;
+            simdgroup_load(a0, &sA[sgRow +  0u][kk], 36);
+            simdgroup_load(a1, &sA[sgRow +  8u][kk], 36);
+            simdgroup_load(a2, &sA[sgRow + 16u][kk], 36);
+            simdgroup_load(a3, &sA[sgRow + 24u][kk], 36);
+            simdgroup_load(b0, &sB[kk][sgCol + 0u], 36);
+            simdgroup_load(b1, &sB[kk][sgCol + 8u], 36);
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
             simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
             simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            simdgroup_multiply_accumulate(acc20, a2, b0, acc20);
+            simdgroup_multiply_accumulate(acc21, a2, b1, acc21);
+            simdgroup_multiply_accumulate(acc30, a3, b0, acc30);
+            simdgroup_multiply_accumulate(acc31, a3, b1, acc31);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(acc00, &sOut[sgRow + 0u][sgCol + 0u], 33);
-    simdgroup_store(acc01, &sOut[sgRow + 0u][sgCol + 8u], 33);
-    simdgroup_store(acc10, &sOut[sgRow + 8u][sgCol + 0u], 33);
-    simdgroup_store(acc11, &sOut[sgRow + 8u][sgCol + 8u], 33);
+    simdgroup_store(acc00, &sOut[sgRow +  0u][sgCol + 0u], 32);
+    simdgroup_store(acc01, &sOut[sgRow +  0u][sgCol + 8u], 32);
+    simdgroup_store(acc10, &sOut[sgRow +  8u][sgCol + 0u], 32);
+    simdgroup_store(acc11, &sOut[sgRow +  8u][sgCol + 8u], 32);
+    simdgroup_store(acc20, &sOut[sgRow + 16u][sgCol + 0u], 32);
+    simdgroup_store(acc21, &sOut[sgRow + 16u][sgCol + 8u], 32);
+    simdgroup_store(acc30, &sOut[sgRow + 24u][sgCol + 0u], 32);
+    simdgroup_store(acc31, &sOut[sgRow + 24u][sgCol + 8u], 32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = 0u; i < 8u; ++i) {
+    for (uint i = 0u; i < 16u; ++i) {
         uint idx = tid + i * 128u;
         uint r = idx >> 5u;
         uint c = idx & 31u;
@@ -8505,8 +8523,8 @@ kernel void k_vis_qkv_rope(device const float* qkv       [[buffer(0)]],
     vOut[dstIdx] = half(vv);
 }
 
-// Non-causal Vision FlashAttention: Q/K/V [16, N, 72] fp16 -> O [N, 1152] fp32
-// Grid: (16, ceil(N/4)) x 128 threads (4 simdgroups, 1 simdgroup per query, D=72 in 3 regs/lane!)
+// Tiled simdgroup_half8x8 FlashAttention-2 for Qwen4-VL 27L ViT (headDim=72=9*8, BQ=32, BK=32, 4 simdgroups=128t)
+// Grid: (16, ceil(N/32)) x 128 threads — 8x less K/V DRAM traffic + Apple9 hardware FP16 MMA for QK^T and PV!
 kernel void k_vis_flash_attn(device const half* Q       [[buffer(0)]],
                              device const half* K       [[buffer(1)]],
                              device const half* V       [[buffer(2)]],
@@ -8516,72 +8534,158 @@ kernel void k_vis_flash_attn(device const half* Q       [[buffer(0)]],
                              uint  lane [[thread_index_in_simdgroup]],
                              uint  sg   [[simdgroup_index_in_threadgroup]],
                              uint2 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup half sK[32][72];
-    threadgroup half sV[32][72];
+    threadgroup half  sKt[72][36]; // 5,184 B (transposed K tile [D][BK], stride 36 avoids bank conflicts)
+    threadgroup half  sV[32][76];  // 4,864 B (also Q staging before loop!)
+    threadgroup float sO[32][76];  // 9,728 B (per-sg 8x72 FP32 output accumulator)
+    threadgroup float sS[32][36];  // 4,608 B (per-sg 8x32 FP32 QK^T scores)
+    threadgroup half  sP[32][36];  // 2,304 B (per-sg 8x32 FP16 softmax weights)
 
     uint h = tgid.x;
-    uint qBase = tgid.y * 4u;
-    uint qIdx = qBase + sg;
-    bool qValid = (qIdx < p.N);
+    uint qBase = tgid.y * 32u;
+    if (qBase >= p.N) return;
 
-    uint frameIdx   = qValid ? (qIdx / p.frameLen) : (qBase / p.frameLen);
-    uint frameStart = frameIdx * p.frameLen;
-    uint frameEnd   = min(p.N, frameStart + p.frameLen);
     uint tgFrameStart = (qBase / p.frameLen) * p.frameLen;
-    uint tgFrameEnd   = min(p.N, ((min(p.N - 1u, qBase + 3u) / p.frameLen) + 1u) * p.frameLen);
+    uint tgFrameEnd   = min(p.N, ((min(p.N - 1u, qBase + 31u) / p.frameLen) + 1u) * p.frameLen);
 
     device const half* headQ = Q + (ulong)h * p.N * 72ul;
     device const half* headK = K + (ulong)h * p.N * 72ul;
     device const half* headV = V + (ulong)h * p.N * 72ul;
 
-    float q0 = (qValid) ? float(headQ[(ulong)qIdx * 72ul + lane]) : 0.0f;
-    float q1 = (qValid) ? float(headQ[(ulong)qIdx * 72ul + lane + 32u]) : 0.0f;
-    float q2 = (qValid && lane < 8u) ? float(headQ[(ulong)qIdx * 72ul + lane + 64u]) : 0.0f;
+    // 1. Cooperative load 32x72 Q tile into sV staging & zero sO
+    for (uint idx = tid; idx < 32u * 72u; idx += 128u) {
+        uint qr = idx / 72u;
+        uint qd = idx % 72u;
+        uint gq = qBase + qr;
+        sV[qr][qd] = (gq < p.N) ? headQ[(ulong)gq * 72ul + qd] : half(0.0h);
+        sO[qr][qd] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float mMax = -1e30f;
-    float lSum = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    // 2. Load this simdgroup's 8x72 Q tile into 9 simdgroup_half8x8 register tiles
+    uint sgRow = sg * 8u;
+    simdgroup_half8x8 mQ[9];
+    for (uint d = 0u; d < 9u; ++d) {
+        simdgroup_load(mQ[d], &sV[sgRow][d * 8u], 76ul);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    float mMax[8];
+    float lSum[8];
+    uint  qFrameStart[8];
+    uint  qFrameEnd[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        mMax[r] = -1e30f;
+        lSum[r] = 0.0f;
+        uint gq = qBase + sgRow + r;
+        if (gq < p.N) {
+            uint f = gq / p.frameLen;
+            qFrameStart[r] = f * p.frameLen;
+            qFrameEnd[r]   = min(p.N, qFrameStart[r] + p.frameLen);
+        } else {
+            qFrameStart[r] = 1u;
+            qFrameEnd[r]   = 0u;
+        }
+    }
+
+    // 3. FlashAttention-2 main K/V tile loop (BK = 32)
     for (uint k0 = tgFrameStart; k0 < tgFrameEnd; k0 += 32u) {
         uint bk = min(32u, tgFrameEnd - k0);
-        uint totalEl = bk * 72u;
-        for (uint idx = tid; idx < totalEl; idx += 128u) {
+        for (uint idx = tid; idx < 32u * 72u; idx += 128u) {
             uint kr = idx / 72u;
             uint kd = idx % 72u;
-            ulong gOff = (ulong)(k0 + kr) * 72ul + kd;
-            sK[kr][kd] = headK[gOff];
-            sV[kr][kd] = headV[gOff];
+            if (kr < bk) {
+                ulong gOff = (ulong)(k0 + kr) * 72ul + kd;
+                sKt[kd][kr] = headK[gOff];
+                sV[kr][kd]  = headV[gOff];
+            } else {
+                sKt[kd][kr] = half(0.0h);
+                sV[kr][kd]  = half(0.0h);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (qValid) {
-            for (uint kr = 0u; kr < bk; ++kr) {
-                uint kPos = k0 + kr;
-                if (kPos < frameStart || kPos >= frameEnd) continue;
-                float d0 = q0 * float(sK[kr][lane]);
-                float d1 = q1 * float(sK[kr][lane + 32u]);
-                float d2 = (lane < 8u) ? (q2 * float(sK[kr][lane + 64u])) : 0.0f;
-                float score = simd_sum(d0 + d1 + d2) * p.scale;
+        // 3a. Hardware FP16 MMA: S[8x32] = Q[8x72] @ K^T[72x32]
+        simdgroup_float8x8 mS0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 mS1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 mS2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 mS3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0u; d < 9u; ++d) {
+            simdgroup_half8x8 k0m, k1m, k2m, k3m;
+            simdgroup_load(k0m, &sKt[d * 8u][ 0u], 36ul);
+            simdgroup_load(k1m, &sKt[d * 8u][ 8u], 36ul);
+            simdgroup_load(k2m, &sKt[d * 8u][16u], 36ul);
+            simdgroup_load(k3m, &sKt[d * 8u][24u], 36ul);
+            simdgroup_multiply_accumulate(mS0, mQ[d], k0m, mS0);
+            simdgroup_multiply_accumulate(mS1, mQ[d], k1m, mS1);
+            simdgroup_multiply_accumulate(mS2, mQ[d], k2m, mS2);
+            simdgroup_multiply_accumulate(mS3, mQ[d], k3m, mS3);
+        }
+        simdgroup_store(mS0, &sS[sgRow][ 0u], 36ul);
+        simdgroup_store(mS1, &sS[sgRow][ 8u], 36ul);
+        simdgroup_store(mS2, &sS[sgRow][16u], 36ul);
+        simdgroup_store(mS3, &sS[sgRow][24u], 36ul);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
-                float mNew = (lSum > 0.0f) ? max(mMax, score) : score;
-                float alpha = (lSum > 0.0f) ? exp(mMax - mNew) : 0.0f;
-                float w = exp(score - mNew);
-                lSum = lSum * alpha + w;
-                o0 = o0 * alpha + w * float(sV[kr][lane]);
-                o1 = o1 * alpha + w * float(sV[kr][lane + 32u]);
-                if (lane < 8u) o2 = o2 * alpha + w * float(sV[kr][lane + 64u]);
-                mMax = mNew;
+        // 3b. Online tile softmax (32 lanes = 32 keys!) + rescale sO[8x72]
+        uint kPos = k0 + lane;
+        for (uint r = 0u; r < 8u; ++r) {
+            bool valid = (lane < bk) && (kPos >= qFrameStart[r]) && (kPos < qFrameEnd[r]);
+            float sVal = valid ? (sS[sgRow + r][lane] * p.scale) : -1e30f;
+            float rowMax = simd_max(sVal);
+            if (rowMax > -1e20f) {
+                float mPrev = mMax[r];
+                float lPrev = lSum[r];
+                float mNew  = (lPrev > 0.0f) ? max(mPrev, rowMax) : rowMax;
+                float alpha = (lPrev > 0.0f) ? exp(mPrev - mNew) : 0.0f;
+                float pVal  = valid ? exp(sVal - mNew) : 0.0f;
+                float rowSum = simd_sum(pVal);
+                sP[sgRow + r][lane] = half(pVal);
+                if (lPrev > 0.0f && alpha != 1.0f) {
+                    sO[sgRow + r][lane]       *= alpha;
+                    sO[sgRow + r][lane + 32u] *= alpha;
+                    if (lane < 8u) sO[sgRow + r][lane + 64u] *= alpha;
+                }
+                mMax[r] = mNew;
+                lSum[r] = lPrev * alpha + rowSum;
+            } else {
+                sP[sgRow + r][lane] = half(0.0h);
             }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3c. Hardware FP16 MMA: O[8x72] += P[8x32] @ V[32x72]
+        simdgroup_half8x8 mP0, mP1, mP2, mP3;
+        simdgroup_load(mP0, &sP[sgRow][ 0u], 36ul);
+        simdgroup_load(mP1, &sP[sgRow][ 8u], 36ul);
+        simdgroup_load(mP2, &sP[sgRow][16u], 36ul);
+        simdgroup_load(mP3, &sP[sgRow][24u], 36ul);
+        for (uint d = 0u; d < 9u; ++d) {
+            simdgroup_float8x8 acc;
+            simdgroup_load(acc, &sO[sgRow][d * 8u], 76ul);
+            simdgroup_half8x8 v0, v1, v2, v3;
+            simdgroup_load(v0, &sV[ 0u][d * 8u], 76ul);
+            simdgroup_load(v1, &sV[ 8u][d * 8u], 76ul);
+            simdgroup_load(v2, &sV[16u][d * 8u], 76ul);
+            simdgroup_load(v3, &sV[24u][d * 8u], 76ul);
+            simdgroup_multiply_accumulate(acc, mP0, v0, acc);
+            simdgroup_multiply_accumulate(acc, mP1, v1, acc);
+            simdgroup_multiply_accumulate(acc, mP2, v2, acc);
+            simdgroup_multiply_accumulate(acc, mP3, v3, acc);
+            simdgroup_store(acc, &sO[sgRow][d * 8u], 76ul);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (qValid) {
-        float invL = (lSum > 0.0f) ? (1.0f / lSum) : 0.0f;
-        device float* outRow = O + (ulong)qIdx * 1152ul + h * 72u;
-        outRow[lane] = o0 * invL;
-        outRow[lane + 32u] = o1 * invL;
-        if (lane < 8u) outRow[lane + 64u] = o2 * invL;
+    // 4. Final normalization & writeback to O[N, 1152]
+    for (uint r = 0u; r < 8u; ++r) {
+        uint gq = qBase + sgRow + r;
+        if (gq < p.N) {
+            float invL = (lSum[r] > 0.0f) ? (1.0f / lSum[r]) : 0.0f;
+            device float* outRow = O + (ulong)gq * 1152ul + h * 72u;
+            outRow[lane]       = sO[sgRow + r][lane]       * invL;
+            outRow[lane + 32u] = sO[sgRow + r][lane + 32u] * invL;
+            if (lane < 8u) outRow[lane + 64u] = sO[sgRow + r][lane + 64u] * invL;
+        }
     }
 }
 

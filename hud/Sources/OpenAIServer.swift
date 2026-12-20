@@ -225,8 +225,10 @@ final class OpenAIServer: @unchecked Sendable {
         private let isSSE: Bool
         private let lock = NSLock()
         private var closed = false
+        private var disconnectNotified = false
         private var lastWrite = Date()
         private var timer: DispatchSourceTimer?
+        private var disconnectHandler: (@Sendable () -> Void)?
 
         init(fd: Int32, isSSE: Bool) {
             self.fd = fd
@@ -241,9 +243,12 @@ final class OpenAIServer: @unchecked Sendable {
 
         @discardableResult
         func write(_ data: Data) -> Bool {
+            var notify: (@Sendable () -> Void)? = nil
             lock.lock()
-            defer { lock.unlock() }
-            if closed { return false }
+            if closed {
+                lock.unlock()
+                return false
+            }
             let ok = data.withUnsafeBytes { ptr -> Bool in
                 guard let base = ptr.baseAddress else { return true }
                 var sent = 0
@@ -258,26 +263,36 @@ final class OpenAIServer: @unchecked Sendable {
                 lastWrite = Date()
             } else {
                 closed = true
+                if !disconnectNotified {
+                    disconnectNotified = true
+                    notify = disconnectHandler
+                }
             }
+            lock.unlock()
+            notify?()
             return ok
         }
 
         func startWatchdog(onDisconnect: @escaping @Sendable () -> Void) {
             let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            t.schedule(deadline: .now() + 3.0, repeating: 3.0)
+            // Poll TCP FIN every 250ms so Escape/Ctrl+C cancels in-flight prefill/ViT/decode immediately!
+            t.schedule(deadline: .now() + 0.25, repeating: 0.25)
             t.setEventHandler { [weak self] in
                 guard let self = self else { return }
-                var disconnected = false
+                var notify: (@Sendable () -> Void)? = nil
                 self.lock.lock()
                 if !self.closed {
-                    // 1. Non-blocking peek detects graceful TCP FIN (Ctrl+C / abort) immediately!
+                    // 1. Non-blocking peek detects graceful TCP FIN (Escape / Ctrl+C / abort) immediately!
                     var peekByte: UInt8 = 0
                     let r = Darwin.recv(self.fd, &peekByte, 1, MSG_PEEK | MSG_DONTWAIT)
                     if r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                         self.closed = true
-                        disconnected = true
+                        if !self.disconnectNotified {
+                            self.disconnectNotified = true
+                            notify = self.disconnectHandler
+                        }
                     } else if self.isSSE && Date().timeIntervalSince(self.lastWrite) >= 2.8 {
-                        // 2. Valid SSE comment keeps Node/undici/OpenAI SDK streams alive during 90K-256K cold resumes!
+                        // 2. Valid SSE comment keeps Node/undici/OpenAI SDK streams alive during long cold resumes!
                         let ping = Data(": keepalive\n\n".utf8)
                         let ok = ping.withUnsafeBytes { ptr -> Bool in
                             guard let base = ptr.baseAddress else { return true }
@@ -293,16 +308,18 @@ final class OpenAIServer: @unchecked Sendable {
                             self.lastWrite = Date()
                         } else {
                             self.closed = true
-                            disconnected = true
+                            if !self.disconnectNotified {
+                                self.disconnectNotified = true
+                                notify = self.disconnectHandler
+                            }
                         }
                     }
                 }
                 self.lock.unlock()
-                if disconnected {
-                    onDisconnect()
-                }
+                notify?()
             }
             lock.lock()
+            disconnectHandler = onDisconnect
             timer = t
             lock.unlock()
             t.resume()
@@ -312,6 +329,7 @@ final class OpenAIServer: @unchecked Sendable {
             lock.lock()
             let t = timer
             timer = nil
+            disconnectHandler = nil
             lock.unlock()
             t?.cancel()
         }

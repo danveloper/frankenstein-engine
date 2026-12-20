@@ -18,6 +18,7 @@ enum Cyber {
     static func phaseColor(_ phase: String) -> Color {
         switch phase {
         case "PREFILL": return cyan
+        case "VISION":  return violet
         case "DECODE":  return emerald
         case "FUSED":   return magenta
         case "RT_BVH":  return violet
@@ -830,11 +831,12 @@ struct CyberpunkHUDView: View {
         let color: Color = {
             if sl.state.hasPrefix("FUSED") { return Cyber.magenta }
             if sl.state.hasPrefix("MTP-")  { return Cyber.emerald }
+            if sl.state == "VISION"        { return Cyber.violet }
             if sl.state == "PREFILL"       { return Cyber.cyan }
             if sl.state == "WARM"          { return Cyber.violet }
             return Cyber.dimText
         }()
-        let isHot = sl.state.hasPrefix("FUSED") || sl.state.hasPrefix("MTP-") || sl.state == "PREFILL"
+        let isHot = sl.state.hasPrefix("FUSED") || sl.state.hasPrefix("MTP-") || sl.state == "PREFILL" || sl.state == "VISION"
         let isWarm = sl.state == "WARM"
         let hitPct = sl.prompt > 0 ? Int((Double(sl.cached) * 100.0 / Double(sl.prompt)).rounded()) : 0
         let posStr = sl.pos >= 1000 ? String(format: "%.1fK", Double(sl.pos) / 1000.0) : "\(sl.pos)"
