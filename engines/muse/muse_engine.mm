@@ -6705,7 +6705,7 @@ int main(int argc, char **argv) {
         std::string draftDir   = (envDraftDir && envDraftDir[0]) ? std::string(envDraftDir) : (modelDir + "-assistant");
         std::string metallib   = exeDir + "/muse_kernels.metallib";
         std::string promptFile, imgBinFile;
-        bool daemonMode = false, dumpParity = false, cloneTest = false;
+        bool daemonMode = false, dumpParity = false, cloneTest = false, printHwProfile = false;
         uint32_t maxGen = 64;
         float cliTemp = 0.0f;
 
@@ -6726,6 +6726,7 @@ int main(int argc, char **argv) {
             else if (a == "--no-amx") eng.useAmx = false;
             else if (a == "--no-sparse-attn") eng.useSparseAttn = false;
             else if (a == "--hw-profile" && i + 1 < argc) eng.hwProfileName = argv[++i];
+            else if (a == "--print-hw-profile") printHwProfile = true;
             else if (a == "--no-last-layer-tail") eng.useLastLayerTail = false;
             else if (a == "--test-parity") dumpParity = true;
             else if (a == "--test-clone") cloneTest = true;
@@ -6739,6 +6740,11 @@ int main(int argc, char **argv) {
             else if (a == "--image-file"  && i + 1 < argc) imgBinFile = argv[++i];
             else if (a == "--max-tokens"  && i + 1 < argc) maxGen = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--temp"        && i + 1 < argc) cliTemp = std::stof(argv[++i]);
+        }
+        if (printHwProfile) {
+            // Resolved hardware profile as key = value lines (no weights loaded). Used by scripts/calibrate.py.
+            frank::printProfile(frank::selectProfile(nil, eng.hwProfileName));
+            return 0;
         }
         // Automatically clamp slots to 2 at 1M context so KV stays <= 7.5 GiB on 48 GB unified RAM!
         if (eng.maxCtx >= 524288u && eng.maxSlots > 2u) eng.maxSlots = 2u;

@@ -11872,6 +11872,7 @@ int main(int argc, char **argv) {
         bool mtpKGiven = false;
         bool frankensteinFlag = false;
         std::string hwProfileName;
+        bool printHwProfile = false;
         uint32_t reqMaxCtx = 0;
         uint32_t reqChunkSize = 256;
         int reqKvQuant = -1; // -1 = auto
@@ -11902,6 +11903,7 @@ int main(int argc, char **argv) {
             else if (a == "--dump-vis-out" && i + 1 < argc) dumpVisOutPath = argv[++i];
             else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
+            else if (a == "--print-hw-profile") printHwProfile = true;
             else if (a == "--daemon") { daemonFlag = true; }
             else if (a == "--test-batch") testBatch = true;
             else if (a == "--test-chunk-parity") testChunk = true;
@@ -11952,6 +11954,11 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+        }
+        if (printHwProfile) {
+            // Resolved hardware profile as key = value lines (no weights loaded). Used by scripts/calibrate.py.
+            frank::printProfile(frank::selectProfile(nil, hwProfileName));
+            return 0;
         }
         if (promptIds.empty() && imgBinPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
             std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein]\n";

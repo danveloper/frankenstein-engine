@@ -9,15 +9,23 @@ The code is in `engines/common/hw_profile.h` (header-only, shared by both engine
 
 ## How a profile is chosen
 
-1. `--hw-profile <name>` on the engine command line, or `FRANKENSTEIN_HW_PROFILE=<name>`.
-2. Otherwise the detected chip name and GPU core count are matched against the built-in profiles
+1. `--hw-profile <name>` on the engine command line, or `FRANKENSTEIN_HW_PROFILE=<name>`, with a
+   built-in profile name. Two special names: `builtin` ignores the local calibrated profile below,
+   and `local` (or the file's own name, e.g. `calibrated-m5-pro`) forces it even if it was made on
+   another chip.
+2. Otherwise a **local calibrated profile** (written by `./run.sh --calibrate`, see
+   [Adding a profile for another chip](#adding-a-profile-for-another-chip)) is used if its chip name
+   and GPU core count match this machine. Its knobs are applied on top of the profile that steps
+   3 and 4 would pick, so a knob missing from the file keeps its built-in value.
+3. Otherwise the detected chip name and GPU core count are matched against the built-in profiles
    ("Apple M5 Pro" with a 20-core GPU matches `m5-pro`).
-3. Otherwise a profile is derived from the closest tuned profile of the same GPU generation:
+4. Otherwise a profile is derived from the closest tuned profile of the same GPU generation:
    M5-family chips (Metal GPU family Apple10, which has tensor ops) start from `m5-pro`, and older
    chips start from `m3-max`. The derived profile scales the GPU peak by core count and sets the
    AMX worker count to the number of performance cores. It is marked "untuned".
-4. `FRANKENSTEIN_*` environment variables then override single knobs (see below).
-5. Tensor ops are forced off on GPUs that do not support them.
+5. `FRANKENSTEIN_*` environment variables then override single knobs (see below), whatever the
+   source.
+6. Tensor ops are forced off on GPUs that do not support them.
 
 Detection uses `machdep.cpu.brand_string` and `hw.perflevelN.*` from sysctl, the IOKit
 `AGXAccelerator` `gpu-core-count`, and `MTLDevice supportsFamily`.
@@ -31,6 +39,16 @@ Both engines log what they picked:
 [Muse HW] Metal 4 tensor-op prefill attention: ENABLED (GPU Neural Accelerators)
 [Qwen4 HW] fabrics: ANE=on AMX=on MTP-K=3 (profile)
 ```
+
+With a calibrated profile the first line names it, its date and the file:
+
+```
+[Muse HW] Apple M5 Pro | 20-core GPU (Apple10) | CPU 6S+12P (3 big clusters) | 64 GB -> profile 'calibrated-m5-pro' (calibrated 2026-12-20, 7 knobs over m5-pro [matched], /Users/you/.config/frankenstein-engine/hw_profile.conf)
+```
+
+A calibrated file that does not match the chip is reported (`ignoring calibrated profile ...`) and
+skipped. `muse_engine --print-hw-profile` and `qwen4_engine --print-hw-profile` print the resolved
+profile as `key = value` lines without loading any weights.
 
 The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chip`, `hw_profile`,
 `gpu_cores`, `tensor_ops` and `amx`.
@@ -54,7 +72,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
 | Telemetry GPU peak (TFLOP/s) | 14.3 | 22.0 | `GPU_PEAK_TFLOPS` |
-| Telemetry memory bandwidth (GB/s) | 380 | 300 | — |
+| Telemetry memory bandwidth (GB/s) | 380 | 300 | `MEM_BW_GBS` |
 
 If either AMX dimension is 0, Muse skips the AMX prefill path entirely, and does not allocate its
 FP16 weight copies.
@@ -532,11 +550,189 @@ acceptance pattern on this prompt (4.49 vs 3.66 tokens per step).
 
 ## Adding a profile for another chip
 
+### Automatic: `./run.sh --calibrate`
+
+The calibrator automates the manual tuning above. It needs the built binaries, the model weights
+and the Python virtualenv from `./setup.sh` (for the tokenizer):
+
+```bash
+./run.sh --calibrate --quick                 # Muse, about 10-15 minutes
+./run.sh --calibrate                         # Muse, full sweep (about an hour)
+./run.sh --calibrate --model qwen4 --quick   # Qwen4 knobs (needs ~59 GB of RAM free)
+./run.sh --calibrate --model all             # both, one after the other
+./run.sh --calibrate -- --show               # print the saved profile and what the engines resolve
+./run.sh --calibrate-reset                   # delete the saved profile
+```
+
+Options after `--` go to `scripts/calibrate.py` (`--help` lists them): `--out FILE`, `--no-save`,
+`--weights`, `--min-gain`, `--decode-guard`, `--reps`, `--long`, `--lock`, `--log-dir`.
+
+**What it measures.** Every configuration is a set of `FRANKENSTEIN_*` overrides, so nothing is
+rebuilt. For each one, `scripts/bench.py` starts a fresh Muse (or Qwen4) daemon, the same process
+the HUD and the OpenAI server use (Muse with `--no-disk-cache --wait-ane`, so the ANE models are
+loaded before timing starts), and sends it requests over stdin:
+
+- prefill speed = prompt tokens / time to first token, on a ~2K-token prompt and a long prompt
+  (~6K in quick mode, ~16K in full mode). The daemon's own `DONE` prefill figure only covers the
+  last chunk, so it is not used;
+- decode speed, greedy, from the timestamps of the streamed tokens (128 tokens quick, 256 full).
+
+Each request uses a different variant of its prompt, so no prefix or KV cache can hit. The prompt
+token files are generated from this repository's own source text with the model's tokenizer
+bridge, and cached under `build/bench/<model>/`.
+
+**How it searches.** Coordinate descent from the profile the engine would pick without
+calibration (built-in or derived), one knob group at a time, coarse first:
+
+| Stage | Quick | Full |
+|---|---|---|
+| Muse tensor-op GEMMs (only on chips that have them) | toggle | toggle |
+| Muse tensor-op prefill attention (only on chips that have tensor ops) | toggle | toggle |
+| Muse decode B ≤ 16 GEMMs (when tensor-op GEMMs are on) | – | GEMV-style + split-K, split-K only, stock tensor-op |
+| Muse AMX split (FFN / o_proj / two-step FFN channels) | off, or 3072/2560/3072 if the baseline has AMX off | off, 2S-only 3072, 3072/2560/3072, 4608/2560/6144 |
+| AMX worker threads (when AMX is on) | – | first CPU cluster, all big cores, profile value |
+| Muse two-step B=1024 daemon prefill | toggle | toggle |
+| Muse ANE tiles | ±2, then ±1 around a better one | 2, 4, 6, 8, then ±1 around the best |
+| Qwen4 ANE fleet, AMX PLE offload | toggle each | toggle each |
+| Qwen4 MTP draft depth | ±1 | ±1, ±2 |
+
+Then the best configurations (two in quick mode, three in full) and the baseline are measured
+again in fresh daemons, in interleaved order, and the decision is made again on all the samples.
+
+**How it scores.** For each configuration, using medians over all repetitions:
+
+```
+score = 0.35 * prefill_short / baseline + 0.45 * prefill_long / baseline + 0.20 * decode / baseline
+```
+
+Prefill dominates and decode acts as a tie-break. Change the weights with
+`--weights pf_short=0.2,pf_long=0.6,decode=0.2` (normalised to sum to 1). A configuration whose
+decode is more than 8% below the baseline is rejected whatever its prefill (`--decode-guard`).
+
+**Noise.** Run-to-run variation on the M5 Pro is about ±5–10%. A configuration must beat the
+current choice by `--min-gain` (5% of the baseline score) to replace it. Among all configurations
+within that margin of the best, the calibrator keeps the one with the fewest changes from the
+baseline, then the one without AMX, and only then the highest score. A configuration that is not
+clearly better therefore never replaces a simpler one.
+
+**Correctness.** For Muse, the winner and the baseline each run the CLI
+`--prompt-file <2K prompt> --test-parity` prefill. The winner must give the same top-1 token and
+the same set of top-5 tokens (`PARITY_LM_TOP5`); `--parity top1` relaxes this to the top-1 token.
+The check is strict on purpose: on the M5 Pro, 7 ANE tiles instead of 5 keeps the top 4 tokens of
+the 2K parity prompt but swaps the 5th (logits within 0.4 of each other), so the calibrator would
+reject 7 tiles even if it were faster. Tensor ops off and the `m3-max` split both keep the same
+top-5 set. Qwen4 has no top-5 dump; since its MTP decode is lossless greedy, the first 16 greedy
+decode tokens of the benchmark's decode request must equal the baseline's. A configuration that
+changes the output is rejected and the next-best one is checked. The report also shows, for
+information only, how many greedy decode tokens and how many first tokens of the prefill-only
+requests match the baseline: any change of numerics, such as moving work between the GPU and the
+ANE, can flip a near-tie.
+
+**The profile file.** The result goes to `~/.config/frankenstein-engine/hw_profile.conf`
+(`$XDG_CONFIG_HOME` is honoured; `FRANKENSTEIN_HW_PROFILE_FILE=<path>` or `--out` moves it). It is a
+flat `key = value` file; `#` starts a comment:
+
+```
+format = 1
+name = calibrated-m5-pro
+chip = Apple M5 Pro
+gpu_cores = 20
+cpu = 6S+12P
+mem_gb = 64
+date = 2026-12-20T14:03:11
+engine_git = 558d036
+base_profile = m5-pro
+models = muse
+
+muse_tensor_ops = 1
+muse_amx_ffn_dim = 0
+...
+muse_ane_ffn_tiles = 5
+measured.muse.baseline.pf_long = 351.4
+measured.muse.chosen.pf_long = 352.0
+measured.muse.parity = baseline (unchanged)
+```
+
+The knob keys are the `FRANKENSTEIN_*` names in lower case. The engines read only `chip`,
+`gpu_cores`, `name`, `date` and the knob keys, and skip everything else, including the
+`measured.*` results, so the file can be edited by hand. Calibrating one model keeps the other
+model's keys from an earlier calibration of the same chip.
+
+Precedence, highest first: `--hw-profile <built-in name>` / `FRANKENSTEIN_HW_PROFILE` > the
+calibrated file (when chip and GPU core count match) > the built-in profile for the chip > the
+derived fallback; single `FRANKENSTEIN_<KNOB>` variables apply on top of all of them. To ignore the
+file for one run use `--hw-profile builtin` or `FRANKENSTEIN_HW_PROFILE_FILE=none`.
+
+**Sharing the machine.** Set `FRANKENSTEIN_BENCH_LOCK=<path>` (or `--lock`) and every engine run
+of the benchmark or the calibrator takes an exclusive `flock` on that file for one configuration at
+a time (a few minutes at most), then releases it. It is compatible with `/usr/bin/lockf -k <path>`,
+so other jobs can wait their turn on the same file.
+
+**Busy GPU.** Another app that renders continuously (a Unity-based 3D editor, a game, another
+local LLM server) can halve the measured numbers without any sign in the engine logs. Before each
+engine launch, the benchmark and the calibrator sample the GPU's utilization from the IORegistry.
+Above 20% they name the busiest GPU clients and wait up to 120 s for the GPU to go idle, then
+measure anyway with a warning, which is also recorded in the result (`gpu_busy_pct`).
+`FRANKENSTEIN_BENCH_GPU_MAX` (0 disables) and `FRANKENSTEIN_BENCH_GPU_WAIT`, or `--gpu-max` and
+`--gpu-wait` on `scripts/bench.py`, change this.
+
+**Benchmarks on their own.** `scripts/bench.py` runs the same measurement for any configuration:
+
+```bash
+scripts/bench.py --model muse                                      # the profile the engine picks
+scripts/bench.py --model muse --set MUSE_ANE_FFN_TILES=6 --reps 3 --long 16k
+scripts/bench.py --model muse --configs '[{}, {"MUSE_TWO_STEP": 0}]' --clean-env --hw-profile-file none
+scripts/bench.py --model muse --parity --set MUSE_TENSOR_OPS=0      # plus the --test-parity top-5
+```
+
+It prints one JSON line per configuration and a summary table.
+
+**Result on the M5 Pro.** A quick Muse calibration on the 64 GB M5 Pro (8 engine launches, 13.5
+minutes including about 3 minutes waiting for the machine lock) chose exactly the hand-tuned `m5-pro`
+settings. Medians in tok/s, 2,056- and 6,311-token prompts, 128-token greedy decode; the baseline and
+the runner-up were each measured in two separate launches:
+
+| Configuration | Prefill 2K | Prefill 6K | Decode | Score | |
+|---|---|---|---|---|---|
+| `m5-pro` (baseline) | 406 | 373 | 26.6 | 1.000 | chosen |
+| two-step off | 389 | 372 | 26.3 | 0.983 | within noise |
+| ANE 7 tiles | 345 | 364 | 26.8 | 0.938 | |
+| ANE 3 tiles | 368 | 330 | 26.5 | 0.915 | |
+| AMX 3072 / o_proj 2560 / two-step 3072 | 331 | 328 | 25.5 | 0.872 | |
+| tensor ops off | 186 | 165 | 21.0 | 0.518 | rejected by the decode guard |
+
+This agrees with the manual sweeps above: AMX slices only slow the M5 down, two-step on and off are
+about the same, and 5 ANE tiles is at least as good as its neighbours. A second quick run an hour
+later, with the machine busier (other jobs between launches), measured everything about 10% lower
+(baseline 362 / 331 / 25.8) and again chose the `m5-pro` settings; two-step off (1.008) and 7 ANE
+tiles (0.986) were again within noise of the baseline.
+
+A quick Qwen4 calibration (7 launches; about 36 s each, plus waiting for the lock) also kept the
+`m5-pro` settings:
+
+| Configuration | Prefill 2K | Prefill 6K | Decode | Score | |
+|---|---|---|---|---|---|
+| `m5-pro` (ANE on, AMX on, MTP K=3) | 801 | 683 | 112 | 1.000 | chosen |
+| AMX off | 831 | 707 | 113 | 1.029 | within the 5% margin, so the simpler baseline is kept |
+| MTP K=4 | 786 | 672 | 108 | 0.979 | |
+| MTP K=2 | 769 | 692 | 110 | 0.988 | rejected: greedy output differs from token 7 |
+| ANE off | 674 | 576 | 103 | 0.858 | |
+
+**Limits.** The calibrator tunes the daemon path (HUD and OpenAI server). The CLI's one-step
+B=512 prefill uses the same ANE tile count and tensor-op setting, but its AMX split
+(`MUSE_AMX_FFN_DIM`, `MUSE_AMX_OPROJ_DIM`) is only probed through the daemon's sub-1024 chunks.
+`MUSE_FABRIC_MIN_B` and the telemetry peaks are not swept. The first launch with a new ANE tile count
+compiles that tile's ANE models (cached afterwards), which only makes that launch's load slower.
+
+### By hand
+
 1. Run with a forced base profile and override knobs one at a time, for example
    `FRANKENSTEIN_MUSE_ANE_FFN_TILES=5 FRANKENSTEIN_MUSE_AMX_FFN_DIM=0 ./run.sh --headless --model muse -- --prompt-file p.tok --max-tokens 1 --chunk-size 512 --test-parity`.
    Compare the steady `[Prof] chunk ... B=512` lines, and check that `PARITY_LM_TOP5` stays close.
-2. Add a block to `builtinProfiles()` in `engines/common/hw_profile.h`. Its `name` must be the chip
-   slug (lower-case, spaces to `-`, without "Apple", e.g. `m4-max`), and `gpuCoresHint` must be the
-   GPU core count.
+   `scripts/bench.py --set KNOB=VALUE` does the daemon-mode equivalent.
+2. To ship it, add a block to `builtinProfiles()` in `engines/common/hw_profile.h`. Its `name` must
+   be the chip slug (lower-case, spaces to `-`, without "Apple", e.g. `m4-max`), and `gpuCoresHint`
+   must be the GPU core count. The knob values of a calibrated profile file can be copied
+   straight across.
 3. Changing the number of ANE tiles makes the first run compile new ANE models; they are cached after
    that.

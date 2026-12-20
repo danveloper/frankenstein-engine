@@ -7,15 +7,23 @@
 // independently.
 //
 // Selection order:
-//   1. FRANKENSTEIN_HW_PROFILE=<name> (or --hw-profile <name>) forces a profile.
-//   2. Otherwise the detected chip name + GPU core count is matched against the
+//   1. FRANKENSTEIN_HW_PROFILE=<name> (or --hw-profile <name>) forces a profile:
+//      a built-in name; "local" or the calibrated file's own name (use that
+//      file even if it was made on another chip); or "builtin" (auto-detect,
+//      but ignore the calibrated file).
+//   2. Otherwise a local calibrated profile (written by scripts/calibrate.py,
+//      default ~/.config/frankenstein-engine/hw_profile.conf, path overridable
+//      with FRANKENSTEIN_HW_PROFILE_FILE, "none" disables it) is used when its
+//      chip name and GPU core count match this machine. Its knobs are applied
+//      on top of the profile that step 3/4 would pick.
+//   3. Otherwise the detected chip name + GPU core count is matched against the
 //      built-in table below.
-//   3. Unknown chips get the closest profile by GPU core count (a "generic"
+//   4. Unknown chips get the closest profile by GPU core count (a "generic"
 //      derivative), with the fabric splits scaled to the GPU size.
 //
 // Any single knob can then be overridden with an environment variable named
 // FRANKENSTEIN_<KNOB> (e.g. FRANKENSTEIN_MUSE_AMX_FFN_DIM=3072). This is how
-// the profiles in the table were tuned.
+// the profiles in the table were tuned, and how the calibrator sweeps them.
 // ============================================================================
 #pragma once
 
@@ -29,7 +37,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace frank {
@@ -230,28 +240,88 @@ inline std::string chipSlug(const std::string &chip) {
     return s;
 }
 
-inline bool envU32(const char *knob, uint32_t &dst) {
-    std::string k = std::string("FRANKENSTEIN_") + knob;
-    const char *v = getenv(k.c_str());
-    if (!v || !*v) return false;
-    dst = (uint32_t)strtoul(v, nullptr, 10);
-    return true;
-}
-inline bool envBool(const char *knob, bool &dst) {
-    std::string k = std::string("FRANKENSTEIN_") + knob;
-    const char *v = getenv(k.c_str());
-    if (!v || !*v) return false;
-    dst = !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
-    return true;
-}
-inline bool envF64(const char *knob, double &dst) {
-    std::string k = std::string("FRANKENSTEIN_") + knob;
-    const char *v = getenv(k.c_str());
-    if (!v || !*v) return false;
-    dst = strtod(v, nullptr);
-    return true;
+// ----------------------------------------------------------------------------
+// Knob table: one place that maps a knob name to a profile field. Used by the
+// FRANKENSTEIN_<KNOB> env overrides, the local calibrated profile file and
+// --print-hw-profile, so all three always agree on names and parsing.
+// ----------------------------------------------------------------------------
+enum class KnobKind { U32, Bool, F64 };
+struct KnobDef {
+    const char *name;   // env suffix and (lower-cased) file key, e.g. "MUSE_ANE_FFN_TILES"
+    KnobKind kind;
+    uint32_t HwProfile::*u32 = nullptr;
+    bool     HwProfile::*b   = nullptr;
+    double   HwProfile::*f64 = nullptr;
+};
+inline const std::vector<KnobDef> &knobTable() {
+    static const std::vector<KnobDef> t = {
+        {"MUSE_ANE_FFN_TILES",  KnobKind::U32,  &HwProfile::museAneFfnTiles},
+        {"MUSE_AMX_FFN_DIM",    KnobKind::U32,  &HwProfile::museAmxFfnDim},
+        {"MUSE_AMX_FFN_DIM_2S", KnobKind::U32,  &HwProfile::museAmxFfnDim2S},
+        {"MUSE_TWO_STEP",       KnobKind::Bool, nullptr, &HwProfile::museTwoStep},
+        {"MUSE_AMX_OPROJ_DIM",  KnobKind::U32,  &HwProfile::museAmxOprojDim},
+        {"MUSE_FABRIC_MIN_B",   KnobKind::U32,  &HwProfile::museFabricMinB},
+        {"AMX_WORKERS",         KnobKind::U32,  &HwProfile::amxWorkers},
+        {"MUSE_TENSOR_OPS",     KnobKind::Bool, nullptr, &HwProfile::museTensorOps},
+        {"MUSE_B16_SPLITK",     KnobKind::Bool, nullptr, &HwProfile::museB16SplitK},
+        {"MUSE_B16_COOP",       KnobKind::Bool, nullptr, &HwProfile::museB16Coop},
+        {"MUSE_TENSOR_ATTN",    KnobKind::Bool, nullptr, &HwProfile::museTensorAttn},
+        {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
+        {"QWEN_ANE",            KnobKind::Bool, nullptr, &HwProfile::qwenAne},
+        {"QWEN_AMX",            KnobKind::Bool, nullptr, &HwProfile::qwenAmx},
+        {"GPU_PEAK_TFLOPS",     KnobKind::F64,  nullptr, nullptr, &HwProfile::gpuPeakTflops},
+        {"MEM_BW_GBS",          KnobKind::F64,  nullptr, nullptr, &HwProfile::memBwGBs},
+    };
+    return t;
 }
 
+inline std::string upperTrim(std::string s) {
+    size_t a = 0, b = s.size();
+    while (a < b && isspace((unsigned char)s[a])) ++a;
+    while (b > a && isspace((unsigned char)s[b - 1])) --b;
+    s = s.substr(a, b - a);
+    for (auto &c : s) c = (char)toupper((unsigned char)c);
+    return s;
+}
+
+// Parse one knob value. Returns false (and leaves the profile alone) on a bad value.
+inline bool setKnob(HwProfile &p, const KnobDef &k, const char *v) {
+    if (!v) return false;
+    while (*v && isspace((unsigned char)*v)) ++v;
+    if (!*v) return false;
+    char *end = nullptr;
+    switch (k.kind) {
+        case KnobKind::U32: {
+            unsigned long x = strtoul(v, &end, 10);
+            if (end == v || x > 0xFFFFFFFFul) return false;
+            p.*(k.u32) = (uint32_t)x;
+            return true;
+        }
+        case KnobKind::Bool: {
+            std::string s = upperTrim(v);
+            if (s == "1" || s == "ON" || s == "TRUE" || s == "YES" || s == "Y") { p.*(k.b) = true; return true; }
+            if (s == "0" || s == "OFF" || s == "FALSE" || s == "NO" || s == "N") { p.*(k.b) = false; return true; }
+            return false;
+        }
+        case KnobKind::F64: {
+            double x = strtod(v, &end);
+            if (end == v) return false;
+            p.*(k.f64) = x;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::string knobValue(const HwProfile &p, const KnobDef &k) {
+    char buf[64];
+    switch (k.kind) {
+        case KnobKind::U32:  snprintf(buf, sizeof(buf), "%u", p.*(k.u32)); break;
+        case KnobKind::Bool: snprintf(buf, sizeof(buf), "%d", p.*(k.b) ? 1 : 0); break;
+        case KnobKind::F64:  snprintf(buf, sizeof(buf), "%g", p.*(k.f64)); break;
+    }
+    return buf;
+}
 // Scale the stock M3 Max splits to an unknown chip by GPU size: a smaller GPU
 // hands a larger share of the FFN to AMX (the ANE share is fixed-size tiles).
 inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
@@ -269,11 +339,97 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     return p;
 }
 
+// ----------------------------------------------------------------------------
+// Local calibrated profile (scripts/calibrate.py)
+//
+// A flat "key = value" text file, '#' starts a comment. Keys are the knob
+// names from knobTable() (any case) plus metadata. Unknown keys and keys that
+// start with "measured." are ignored, so the calibrator can store its results
+// alongside the knobs. Example:
+//
+//   format = 1
+//   name = calibrated-m5-pro
+//   chip = Apple M5 Pro
+//   gpu_cores = 20
+//   date = 2026-12-20T14:03:11
+//   engine_git = cded6b8
+//   muse_ane_ffn_tiles = 5
+//   muse_two_step = 1
+//   measured.muse.best.prefill_long_tps = 352.1
+// ----------------------------------------------------------------------------
+struct LocalProfile {
+    std::string path;
+    bool exists = false;
+    std::vector<std::pair<std::string, std::string>> kv; // in file order, keys as written
+    std::string get(const char *key) const {
+        std::string want = upperTrim(key);
+        for (const auto &e : kv) if (upperTrim(e.first) == want) return e.second;
+        return "";
+    }
+};
+
+// Default location, overridable with FRANKENSTEIN_HW_PROFILE_FILE ("none"/"off"/"0" disables it).
+inline std::string localProfilePath() {
+    if (const char *e = getenv("FRANKENSTEIN_HW_PROFILE_FILE")) {
+        std::string s = upperTrim(e);
+        if (s == "NONE" || s == "OFF" || s == "0" || s == "FALSE") return "";
+        if (*e) return e;
+    }
+    std::string dir;
+    if (const char *x = getenv("XDG_CONFIG_HOME"); x && *x) dir = x;
+    else if (const char *h = getenv("HOME"); h && *h) dir = std::string(h) + "/.config";
+    else return "";
+    return dir + "/frankenstein-engine/hw_profile.conf";
+}
+
+inline LocalProfile loadLocalProfile(const std::string &path) {
+    LocalProfile lp;
+    lp.path = path;
+    if (path.empty()) return lp;
+    std::ifstream f(path);
+    if (!f) return lp;
+    lp.exists = true;
+    std::string line;
+    while (std::getline(f, line)) {
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            size_t a = 0, b = s.size();
+            while (a < b && isspace((unsigned char)s[a])) ++a;
+            while (b > a && isspace((unsigned char)s[b - 1])) --b;
+            return s.substr(a, b - a);
+        };
+        std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+        if (!k.empty()) lp.kv.emplace_back(k, v);
+    }
+    return lp;
+}
+
+// Apply the knob keys of a local profile on top of p. Returns the number of knobs set.
+inline int applyLocalProfile(HwProfile &p, const LocalProfile &lp, std::vector<std::string> &notes) {
+    int n = 0;
+    for (const auto &e : lp.kv) {
+        // Metadata, measured.* and unknown keys match no knob and are skipped.
+        std::string key = upperTrim(e.first);
+        for (const auto &k : knobTable()) {
+            if (key != k.name) continue;
+            if (setKnob(p, k, e.second.c_str())) ++n;
+            else notes.push_back("calibrated profile: bad value '" + e.second + "' for " + e.first + " (ignored)");
+        }
+    }
+    return n;
+}
+
 struct ProfileChoice {
     HwInfo hw;
     HwProfile profile;
-    std::string how;                    // "matched", "forced", "derived"
+    std::string how;                    // "matched", "forced", "derived from ...", "calibrated ..."
+    std::string source;                 // "forced" | "local" | "builtin" | "derived"
+    std::string localPath;              // calibrated profile file in use (source == "local")
     std::vector<std::string> overrides; // knobs overridden from env
+    std::vector<std::string> notes;     // extra log lines (ignored/mismatched local profile, bad values)
 };
 
 inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &forcedName = "") {
@@ -287,17 +443,24 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
         if (e && *e) want = e;
     }
     want = lowerTrim(want);
+    const bool ignoreLocal = (want == "builtin" || want == "built-in" || want == "no-local");
+    if (ignoreLocal) want.clear();
+    LocalProfile lp = ignoreLocal ? LocalProfile{} : loadLocalProfile(localProfilePath());
+    // "local", "calibrated" or the file's own name (e.g. "calibrated-m5-pro") force the local profile.
+    const bool forceLocal = (want == "local" || want == "calibrated" ||
+                             (lp.exists && !want.empty() && want == lowerTrim(lp.get("name"))));
 
     bool found = false;
-    if (!want.empty() && want != "auto") {
-        for (const auto &p : table) if (p.name == want) { c.profile = p; c.how = "forced"; found = true; break; }
+    if (!want.empty() && want != "auto" && !forceLocal) {
+        for (const auto &p : table) if (p.name == want) { c.profile = p; c.how = "forced"; c.source = "forced"; found = true; break; }
         if (!found) fprintf(stderr, "[HW] Unknown profile '%s' requested; falling back to auto-detect\n", want.c_str());
     }
+    const bool forcedBuiltin = found;
     if (!found) {
         std::string slug = chipSlug(c.hw.chip);
         for (const auto &p : table) {
             if (p.name == slug && (c.hw.gpuCores == 0 || c.hw.gpuCores == p.gpuCoresHint)) {
-                c.profile = p; c.how = "matched"; found = true; break;
+                c.profile = p; c.how = "matched"; c.source = "builtin"; found = true; break;
             }
         }
     }
@@ -313,25 +476,50 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
         if (!best) best = &table[0];
         c.profile = derivedProfile(c.hw, *best);
         c.how = "derived from " + best->name;
+        c.source = "derived";
+    }
+
+    // Local calibrated profile: below an explicit built-in profile, above built-in/derived.
+    if (!forcedBuiltin && !ignoreLocal) {
+        if (forceLocal && !lp.exists) {
+            c.notes.push_back("--hw-profile " + want + " requested but no calibrated profile at '" +
+                              (lp.path.empty() ? std::string("(disabled)") : lp.path) + "'; using " + c.profile.name);
+        }
+        if (lp.exists) {
+            std::string fChip = lp.get("chip");
+            uint32_t fGpu = (uint32_t)strtoul(lp.get("gpu_cores").c_str(), nullptr, 10);
+            bool chipOk = lowerTrim(fChip) == lowerTrim(c.hw.chip);
+            bool gpuOk  = fGpu == 0 || c.hw.gpuCores == 0 || fGpu == c.hw.gpuCores;
+            if ((chipOk && gpuOk) || forceLocal) {
+                if (!(chipOk && gpuOk))
+                    c.notes.push_back("calibrated profile is for '" + fChip + "' (" + std::to_string(fGpu) +
+                                      "-core GPU), forced onto this chip");
+                std::string baseName = c.profile.name, baseHow = c.how;
+                int n = applyLocalProfile(c.profile, lp, c.notes);
+                std::string nm = lp.get("name");
+                c.profile.name = nm.empty() ? "calibrated-" + chipSlug(c.hw.chip) : nm;
+                c.profile.description = "Local calibration of " + (fChip.empty() ? c.hw.chip : fChip);
+                std::string date = lp.get("date");
+                c.how = "calibrated " + (date.empty() ? std::string("(undated)") : date.substr(0, 10)) + ", " +
+                        std::to_string(n) + " knobs over " + baseName + " [" + baseHow + "], " + lp.path;
+                c.source = "local";
+                c.localPath = lp.path;
+            } else {
+                c.notes.push_back("ignoring calibrated profile " + lp.path + ": made on '" + fChip + "' (" +
+                                  std::to_string(fGpu) + "-core GPU), this is '" + c.hw.chip + "' (" +
+                                  std::to_string(c.hw.gpuCores) + "-core GPU)");
+            }
+        }
     }
 
     HwProfile &p = c.profile;
-    auto note = [&](bool hit, const char *k) { if (hit) c.overrides.push_back(k); };
-    note(envU32 ("MUSE_ANE_FFN_TILES", p.museAneFfnTiles), "MUSE_ANE_FFN_TILES");
-    note(envU32 ("MUSE_AMX_FFN_DIM",   p.museAmxFfnDim),   "MUSE_AMX_FFN_DIM");
-    note(envU32 ("MUSE_AMX_FFN_DIM_2S", p.museAmxFfnDim2S), "MUSE_AMX_FFN_DIM_2S");
-    note(envBool("MUSE_TWO_STEP",      p.museTwoStep),     "MUSE_TWO_STEP");
-    note(envU32 ("MUSE_AMX_OPROJ_DIM", p.museAmxOprojDim), "MUSE_AMX_OPROJ_DIM");
-    note(envU32 ("MUSE_FABRIC_MIN_B",  p.museFabricMinB),  "MUSE_FABRIC_MIN_B");
-    note(envU32 ("AMX_WORKERS",        p.amxWorkers),      "AMX_WORKERS");
-    note(envBool("MUSE_TENSOR_OPS",    p.museTensorOps),   "MUSE_TENSOR_OPS");
-    note(envBool("MUSE_B16_SPLITK",    p.museB16SplitK),   "MUSE_B16_SPLITK");
-    note(envBool("MUSE_B16_COOP",      p.museB16Coop),     "MUSE_B16_COOP");
-    note(envBool("MUSE_TENSOR_ATTN",   p.museTensorAttn),  "MUSE_TENSOR_ATTN");
-    note(envU32 ("QWEN_MTP_K",         p.qwenMtpK),        "QWEN_MTP_K");
-    note(envBool("QWEN_ANE",           p.qwenAne),         "QWEN_ANE");
-    note(envBool("QWEN_AMX",           p.qwenAmx),         "QWEN_AMX");
-    note(envF64 ("GPU_PEAK_TFLOPS",    p.gpuPeakTflops),   "GPU_PEAK_TFLOPS");
+    for (const auto &k : knobTable()) {
+        std::string env = std::string("FRANKENSTEIN_") + k.name;
+        const char *v = getenv(env.c_str());
+        if (!v || !*v) continue;
+        if (setKnob(p, k, v)) c.overrides.push_back(k.name);
+        else c.notes.push_back(env + "='" + v + "' is not a valid value (ignored)");
+    }
 
     // Tensor ops need hardware support no matter what the profile says.
     if (!c.hw.hasGpuTensorOps) { p.museTensorOps = false; p.museTensorAttn = false; }
@@ -343,6 +531,7 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
 inline void logProfile(const ProfileChoice &c, const char *tag) {
     const HwInfo &h = c.hw;
     const HwProfile &p = c.profile;
+    for (const auto &n : c.notes) fprintf(stderr, "[%s HW] %s\n", tag, n.c_str());
     fprintf(stderr, "[%s HW] %s | %u-core GPU (Apple%u) | CPU %s (%u big clusters) | %u GB -> profile '%s' (%s)\n",
             tag, h.chip.c_str(), h.gpuCores, h.gpuFamily, h.cpuSummary().c_str(), h.bigClusters(), h.memGb(),
             p.name.c_str(), c.how.c_str());
@@ -353,4 +542,27 @@ inline void logProfile(const ProfileChoice &c, const char *tag) {
     }
 }
 
+// --print-hw-profile: the resolved profile as "key = value" lines (same keys as the
+// calibrated profile file), plus the detected hardware. Used by scripts/calibrate.py.
+inline void printProfile(const ProfileChoice &c, FILE *out = stdout) {
+    const HwInfo &h = c.hw;
+    for (const auto &n : c.notes) fprintf(stderr, "[HW] %s\n", n.c_str());
+    fprintf(out, "chip = %s\n", h.chip.c_str());
+    fprintf(out, "gpu_cores = %u\n", h.gpuCores);
+    fprintf(out, "gpu_family = %u\n", h.gpuFamily);
+    fprintf(out, "tensor_ops_supported = %d\n", h.hasGpuTensorOps ? 1 : 0);
+    fprintf(out, "cpu = %s\n", h.cpuSummary().c_str());
+    fprintf(out, "big_cores = %u\n", h.bigCores());
+    fprintf(out, "big_clusters = %u\n", h.bigClusters());
+    fprintf(out, "mem_gb = %u\n", h.memGb());
+    fprintf(out, "profile = %s\n", c.profile.name.c_str());
+    fprintf(out, "source = %s\n", c.source.c_str());
+    fprintf(out, "how = %s\n", c.how.c_str());
+    fprintf(out, "local_profile_file = %s\n", localProfilePath().c_str());
+    for (const auto &k : knobTable()) {
+        std::string key = k.name;
+        for (auto &ch : key) ch = (char)tolower((unsigned char)ch);
+        fprintf(out, "%s = %s\n", key.c_str(), knobValue(c.profile, k).c_str());
+    }
+}
 } // namespace frank

@@ -9,6 +9,8 @@ CTX="${FRANKENSTEIN_MAX_CTX:-}"
 PORT="${FRANKENSTEIN_PORT:-8420}"
 HEADLESS=0
 BACKGROUND=0
+CALIBRATE=""
+QUICK=0
 EXTRA_ARGS=()
 
 usage() {
@@ -25,6 +27,11 @@ Options:
   --models-dir PATH      Directory containing model folders (default: ./models)
   --bg                   Launch HUD in background (logs to /tmp/frankenstein-hud.log)
   --headless             Run native engine CLI directly instead of HUD
+  --calibrate            Sweep the hardware-profile knobs on this Mac and save the fastest
+                         settings as a local calibrated profile (model: --model muse|qwen4|all,
+                         default muse). Extra options after -- go to scripts/calibrate.py.
+  --quick                With --calibrate: quick sweep (~10-15 min per model)
+  --calibrate-reset      Delete the local calibrated profile (back to built-in profiles)
   -h, --help             Show this help message
 EOF
 }
@@ -37,6 +44,9 @@ while [[ $# -gt 0 ]]; do
         --models-dir|-d) MODELS_DIR="${2:?missing value for --models-dir}"; shift 2 ;;
         --headless)      HEADLESS=1; shift ;;
         --bg)            BACKGROUND=1; shift ;;
+        --calibrate)     CALIBRATE=run; shift ;;
+        --calibrate-reset) CALIBRATE=reset; shift ;;
+        --quick)         QUICK=1; shift ;;
         -h|--help)       usage; exit 0 ;;
         --)              shift; EXTRA_ARGS+=("$@"); break ;;
         *)               echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -57,6 +67,18 @@ export FRANKENSTEIN_PORT="$PORT"
 [[ -n "$CTX" ]]   && export FRANKENSTEIN_MAX_CTX="$CTX"
 if [[ -x "$ROOT/.venv/bin/python3" ]]; then
     export FRANKENSTEIN_PYTHON="$ROOT/.venv/bin/python3"
+fi
+
+if [[ -n "$CALIBRATE" ]]; then
+    PY="${FRANKENSTEIN_PYTHON:-python3}"
+    CAL_ARGS=()
+    if [[ "$CALIBRATE" == reset ]]; then
+        CAL_ARGS+=(--reset)
+    else
+        CAL_ARGS+=(--model "${MODEL:-muse}")
+        [[ "$QUICK" -eq 1 ]] && CAL_ARGS+=(--quick)
+    fi
+    exec "$PY" "$ROOT/scripts/calibrate.py" "${CAL_ARGS[@]}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 fi
 
 if [[ "$HEADLESS" -eq 1 ]]; then
