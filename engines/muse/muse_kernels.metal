@@ -3387,6 +3387,7 @@ kernel void k_muse_attn_swa_gqa16_bq8(device const float* Q      [[buffer(0)]],
     threadgroup float sL[128];        // 512 B
 
     uint hqBase = hk * 16u + hGrp * 8u;
+    const float qScaleLog2 = p.scale * 1.44269504088896f;
     simdgroup_half8x8 qReg[16];
     for (uint wave = 0u; wave < 4u; ++wave) {
         if ((sg >> 2u) == wave) {
@@ -3394,7 +3395,7 @@ kernel void k_muse_attn_swa_gqa16_bq8(device const float* Q      [[buffer(0)]],
             uint lr  = lane >> 2u;
             uint lc  = (lane & 3u) * 32u;
             device const float* qp = Q + ((ulong)bMy * p.nHeadQ + hqBase + lr) * 128ul + lc;
-            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * p.scale);
+            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * qScaleLog2);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint d = 0u; d < 16u; ++d) simdgroup_load(qReg[d], &sKV[wsg * 8u][d * 8u], 136);
         }
@@ -3455,13 +3456,22 @@ kernel void k_muse_attn_swa_gqa16_bq8(device const float* Q      [[buffer(0)]],
             float sc = tkValid ? scReg[r] : -1e30f;
             float mBlk = simd_max(sc);
             float mOld = sM[rowIdx];
-            float mNew = max(mOld, mBlk);
-            float alpha = (mOld > -1e29f) ? exp(mOld - mNew) : 0.0f;
-            float pr = tkValid ? exp(sc - mNew) : 0.0f;
+            float mNew = mOld;
+            float alpha = 1.0f;
+            if (mOld < -1e29f) {
+                if (mBlk > -1e29f) {
+                    mNew = mBlk - 4.0f;
+                    alpha = 0.0f;
+                }
+            } else if (mBlk - mOld > 10.0f) {
+                mNew = mBlk - 4.0f;
+                alpha = fast::exp2(mOld - mNew);
+                needScale = true;
+            }
+            float pr = (tkValid && mNew > -1e29f) ? fast::exp2(sc - mNew) : 0.0f;
             float lBlk = simd_sum(pr);
             sP_sg[r * 32u + lane] = half(pr);
             alphaReg[r] = alpha;
-            if (alpha < 0.999999f) needScale = true;
             if (lane == 0u) {
                 sM[rowIdx] = mNew;
                 sL[rowIdx] = sL[rowIdx] * alpha + lBlk;
@@ -3562,6 +3572,7 @@ kernel void k_muse_attn_global_gqa16_bq8(device const float* Q        [[buffer(0
     threadgroup float sL[128];
 
     uint hqBase = hk * 16u + hGrp * 8u;
+    const float qScaleLog2 = p.scale * 1.44269504088896f;
     simdgroup_half8x8 qReg[16];
     for (uint wave = 0u; wave < 4u; ++wave) {
         if ((sg >> 2u) == wave) {
@@ -3569,7 +3580,7 @@ kernel void k_muse_attn_global_gqa16_bq8(device const float* Q        [[buffer(0
             uint lr  = lane >> 2u;
             uint lc  = (lane & 3u) * 32u;
             device const float* qp = Q + ((ulong)bMy * p.nHeadQ + hqBase + lr) * 128ul + lc;
-            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * p.scale);
+            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * qScaleLog2);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint d = 0u; d < 16u; ++d) simdgroup_load(qReg[d], &sKV[wsg * 8u][d * 8u], 136);
         }
@@ -3636,13 +3647,22 @@ kernel void k_muse_attn_global_gqa16_bq8(device const float* Q        [[buffer(0
             float sc = tkValid ? scReg[r] : -1e30f;
             float mBlk = simd_max(sc);
             float mOld = sM[rowIdx];
-            float mNew = max(mOld, mBlk);
-            float alpha = (mOld > -1e29f) ? exp(mOld - mNew) : 0.0f;
-            float pr = tkValid ? exp(sc - mNew) : 0.0f;
+            float mNew = mOld;
+            float alpha = 1.0f;
+            if (mOld < -1e29f) {
+                if (mBlk > -1e29f) {
+                    mNew = mBlk - 4.0f;
+                    alpha = 0.0f;
+                }
+            } else if (mBlk - mOld > 10.0f) {
+                mNew = mBlk - 4.0f;
+                alpha = fast::exp2(mOld - mNew);
+                needScale = true;
+            }
+            float pr = (tkValid && mNew > -1e29f) ? fast::exp2(sc - mNew) : 0.0f;
             float lBlk = simd_sum(pr);
             sP_sg[r * 32u + lane] = half(pr);
             alphaReg[r] = alpha;
-            if (alpha < 0.999999f) needScale = true;
             if (lane == 0u) {
                 sM[rowIdx] = mNew;
                 sL[rowIdx] = sL[rowIdx] * alpha + lBlk;
@@ -3705,7 +3725,7 @@ kernel void k_muse_attn_global_gqa16_bq8(device const float* Q        [[buffer(0
             } else {
                 for (uint r = 0u; r < 8u; ++r) {
                     ulong idx = ((ulong)bMy * p.nHeadQ + hqBase + r) * p.nSplits + sp;
-                    if (ch == 0u && lane == 0u) partML[idx] = float2(sM[sg * 8u + r], sL[sg * 8u + r]);
+                    if (ch == 0u && lane == 0u) partML[idx] = float2(sM[sg * 8u + r] * 0.6931471805599453f, sL[sg * 8u + r]);
                     partO[idx * 128ul + ch * 32u + lane] = sBuf[sg * 8u + r][lane];
                 }
             }
@@ -3761,6 +3781,7 @@ kernel void k_muse_attn_global_gqa16_sparse_bq8(device const float* Q           
     threadgroup float sL[128];
 
     uint hqBase = hk * 16u + hGrp * 8u;
+    const float qScaleLog2 = p.scale * 1.44269504088896f;
     simdgroup_half8x8 qReg[16];
     for (uint wave = 0u; wave < 4u; ++wave) {
         if ((sg >> 2u) == wave) {
@@ -3768,7 +3789,7 @@ kernel void k_muse_attn_global_gqa16_sparse_bq8(device const float* Q           
             uint lr  = lane >> 2u;
             uint lc  = (lane & 3u) * 32u;
             device const float* qp = Q + ((ulong)bMy * p.nHeadQ + hqBase + lr) * 128ul + lc;
-            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * p.scale);
+            for (uint c = 0u; c < 32u; ++c) sKV[wsg * 8u + lr][lc + c] = half(qp[c] * qScaleLog2);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (uint d = 0u; d < 16u; ++d) simdgroup_load(qReg[d], &sKV[wsg * 8u][d * 8u], 136);
         }
@@ -3843,13 +3864,22 @@ kernel void k_muse_attn_global_gqa16_sparse_bq8(device const float* Q           
                 float sc = tkValid ? scReg[r] : -1e30f;
                 float mBlk = simd_max(sc);
                 float mOld = sM[rowIdx];
-                float mNew = max(mOld, mBlk);
-                float alpha = (mOld > -1e29f) ? exp(mOld - mNew) : 0.0f;
-                float pr = tkValid ? exp(sc - mNew) : 0.0f;
+                float mNew = mOld;
+                float alpha = 1.0f;
+                if (mOld < -1e29f) {
+                    if (mBlk > -1e29f) {
+                        mNew = mBlk - 4.0f;
+                        alpha = 0.0f;
+                    }
+                } else if (mBlk - mOld > 10.0f) {
+                    mNew = mBlk - 4.0f;
+                    alpha = fast::exp2(mOld - mNew);
+                    needScale = true;
+                }
+                float pr = (tkValid && mNew > -1e29f) ? fast::exp2(sc - mNew) : 0.0f;
                 float lBlk = simd_sum(pr);
                 sP_sg[r * 32u + lane] = half(pr);
                 alphaReg[r] = alpha;
-                if (alpha < 0.999999f) needScale = true;
                 if (lane == 0u) {
                     sM[rowIdx] = mNew;
                     sL[rowIdx] = sL[rowIdx] * alpha + lBlk;
@@ -3914,7 +3944,7 @@ kernel void k_muse_attn_global_gqa16_sparse_bq8(device const float* Q           
             } else {
                 for (uint r = 0u; r < 8u; ++r) {
                     ulong idx = ((ulong)bMy * p.nHeadQ + hqBase + r) * p.nSplits + sp;
-                    if (ch == 0u && lane == 0u) partML[idx] = float2(sM[sg * 8u + r], sL[sg * 8u + r]);
+                    if (ch == 0u && lane == 0u) partML[idx] = float2(sM[sg * 8u + r] * 0.6931471805599453f, sL[sg * 8u + r]);
                     partO[idx * 128ul + ch * 32u + lane] = sBuf[sg * 8u + r][lane];
                 }
             }
