@@ -131,6 +131,11 @@ final class EngineBridge: @unchecked Sendable {
         }
         return nil
     }()
+    private var qwenThinkSeedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_THINK_SEED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !(raw == "0" || raw == "false" || raw == "off" || raw == "none")
+    }()
 
     // Per-model tokenizer subprocesses (tiny ~60 MB Python bridges)
     private final class TokProcess {
@@ -409,6 +414,12 @@ final class EngineBridge: @unchecked Sendable {
         if let tools = tools { req["tools"] = tools }
         if let et = enableThinking { req["enable_thinking"] = et }
         if let re = reasoningEffort { req["reasoning_effort"] = re }
+        if model == .qwen4 {
+            swapLock.lock()
+            let seedOn = qwenThinkSeedEnabled
+            swapLock.unlock()
+            req["think_seed"] = seedOn
+        }
         guard let resp = tokProcess(for: model).rpc(req),
               (resp["ok"] as? Bool) == true,
               let nToks = resp["n_tokens"] as? Int else { return nil }
@@ -599,6 +610,20 @@ final class EngineBridge: @unchecked Sendable {
                 self.state.steerAlpha = clamped
             }
         }
+    }
+
+    func setThinkSeedEnabled(_ enabled: Bool) {
+        swapLock.lock()
+        qwenThinkSeedEnabled = enabled
+        swapLock.unlock()
+        Task { @MainActor in
+            self.state.thinkSeedEnabled = enabled
+        }
+    }
+
+    func setGritMode(seed: Bool, alpha: Double) {
+        setThinkSeedEnabled(seed)
+        setSteerAlpha(alpha)
     }
 
     private func engineStderrLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel) {

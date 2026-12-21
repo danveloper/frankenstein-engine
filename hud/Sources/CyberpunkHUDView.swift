@@ -337,10 +337,12 @@ struct CyberpunkHUDView: View {
 
             Spacer(minLength: 2)
 
-            if state.activeModel == .qwen4 && state.steerReady {
-                let on = state.steerAlpha >= 0.05
-                let lbl = on ? String(format: "GRIT %.2g", state.steerAlpha) : "GRIT OFF"
-                cyberIconButton(label: lbl, active: on, color: Cyber.laserOrange) {
+            if state.activeModel == .qwen4 && state.isReady {
+                let hasVec = state.steerReady && state.steerAlpha >= 0.05
+                let on = hasVec || state.thinkSeedEnabled
+                let lbl = hasVec ? String(format: "GRIT +%.2g", state.steerAlpha) : (state.thinkSeedEnabled ? "GRIT SEED" : "GRIT OFF")
+                let col: Color = hasVec ? Cyber.laserOrange : (state.thinkSeedEnabled ? Cyber.emerald : Cyber.dimText)
+                cyberIconButton(label: lbl, active: on, color: col) {
                     onCycleGrit()
                 }
             }
@@ -562,13 +564,15 @@ struct CyberpunkHUDView: View {
                 ctxButton("1M",   1048576)
             }
 
-            if state.activeModel == .qwen4 && state.steerReady {
-                let on = state.steerAlpha >= 0.05
-                let lbl = on ? String(format: "GRIT %.2g", state.steerAlpha) : "GRIT OFF"
-                cyberIconButton(label: lbl, active: on, color: Cyber.laserOrange) {
+            if state.activeModel == .qwen4 && state.isReady {
+                let hasVec = state.steerReady && state.steerAlpha >= 0.05
+                let on = hasVec || state.thinkSeedEnabled
+                let lbl = hasVec ? String(format: "GRIT +%.2g", state.steerAlpha) : (state.thinkSeedEnabled ? "GRIT SEED" : "GRIT OFF")
+                let col: Color = hasVec ? Cyber.laserOrange : (state.thinkSeedEnabled ? Cyber.emerald : Cyber.dimText)
+                cyberIconButton(label: lbl, active: on, color: col) {
                     onCycleGrit()
                 }
-                .help("Thinking-only grit activation steering (L20-L27). Click to cycle OFF / 0.75 / 1.0 / 1.25 live.")
+                .help("Qwen4 grit mode: OFF (stock) -> SEED (on-manifold <think> seed) -> +0.25 -> +0.45 (decaying L20-L27 steer, tau=150)")
             }
 
             cyberIconButton(label: "⚡PULSE", active: false, color: Cyber.amber) {

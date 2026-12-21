@@ -78,10 +78,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onCycleGrit: { [weak self] in
                 guard let self = self else { return }
-                let steps: [Double] = [0.0, 0.75, 1.0, 1.25]
-                let cur = self.state.steerAlpha
-                let next = steps.first(where: { $0 > cur + 0.05 }) ?? 0.0
-                self.bridge.setSteerAlpha(next)
+                let seedOn = self.state.thinkSeedEnabled
+                let curA = self.state.steerAlpha
+                if !seedOn && curA < 0.05 {
+                    self.bridge.setGritMode(seed: true, alpha: 0.0)
+                } else if curA < 0.05 && self.state.steerReady {
+                    self.bridge.setGritMode(seed: true, alpha: 0.25)
+                } else if curA < 0.35 && self.state.steerReady {
+                    self.bridge.setGritMode(seed: true, alpha: 0.45)
+                } else {
+                    self.bridge.setGritMode(seed: false, alpha: 0.0)
+                }
             },
             onClose: {
                 NSApp.terminate(nil)

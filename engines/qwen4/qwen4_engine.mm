@@ -1340,6 +1340,8 @@ public:
     uint32_t steerEndLayer   = NUM_LAYERS - 1u;
     float steerLayerScale[NUM_LAYERS] = {0};
     std::atomic<float> steerAlpha{0.0f};
+    float steerDecayTau = 150.0f; // exponential per-think-token decay tau (0 = no decay)
+    float curSteerDecay = 1.0f;
     uint32_t curSteerMask = 0u;
     bool curChunkSteerLast = false;
     bool captureSpanActive = false;
@@ -1349,6 +1351,47 @@ public:
         if (tok == THINK_START_ID) return true;
         if (tok == THINK_END_ID || tok == IM_END_ID || tok == (uint32_t)EOS_ID) return false;
         return inT;
+    }
+
+    static inline void advanceThinkState(bool &inT, uint32_t &thinkToks, uint32_t tok) {
+        if (tok == THINK_START_ID) {
+            inT = true;
+            thinkToks = 0u;
+        } else if (tok == THINK_END_ID || tok == IM_END_ID || tok == (uint32_t)EOS_ID) {
+            inT = false;
+            thinkToks = 0u;
+        } else if (inT) {
+            thinkToks++;
+        }
+    }
+
+    static inline void computeThinkStateFromHistory(const uint32_t *toks, size_t n, bool &outInThink, uint32_t &outThinkToks) {
+        uint32_t cnt = 0u;
+        for (size_t i = n; i > 0; --i) {
+            uint32_t t = toks[i - 1];
+            if (t == THINK_END_ID || t == IM_END_ID || t == (uint32_t)EOS_ID) {
+                outInThink = false;
+                outThinkToks = 0u;
+                return;
+            }
+            if (t == THINK_START_ID) {
+                outInThink = true;
+                outThinkToks = cnt;
+                return;
+            }
+            cnt++;
+        }
+        outInThink = false;
+        outThinkToks = 0u;
+    }
+
+    static inline void computeThinkStateFromHistory(const std::vector<uint32_t> &toks, bool &outInThink, uint32_t &outThinkToks) {
+        computeThinkStateFromHistory(toks.data(), toks.size(), outInThink, outThinkToks);
+    }
+
+    inline float steerDecayFor(uint32_t thinkToks) const {
+        if (steerDecayTau <= 0.0f) return 1.0f;
+        return std::exp(-(float)thinkToks / steerDecayTau);
     }
 
     static inline bool computeInThinkFromHistory(const uint32_t *toks, size_t n) {
@@ -1439,10 +1482,12 @@ public:
     }
 
     inline void encodeSteerHyper(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hyperBuf,
-                                 uint32_t L, uint32_t B, uint32_t tokMask, uint32_t tokOffset = 0u) {
+                                 uint32_t L, uint32_t B, uint32_t tokMask, uint32_t tokOffset = 0u,
+                                 float decayScale = -1.0f) {
         if (!steerReady || tokMask == 0u || B == 0u || L < steerStartLayer || L > steerEndLayer) return;
-        float a = steerAlpha.load(std::memory_order_relaxed) * steerLayerScale[L];
-        if (std::abs(a) < 1e-6f) return;
+        float ds = (decayScale >= 0.0f) ? decayScale : curSteerDecay;
+        float a = steerAlpha.load(std::memory_order_relaxed) * steerLayerScale[L] * ds;
+        if (std::abs(a) < 1e-4f) return;
         SteerHyperParams sp = { B, HC_HIDDEN / 4u, L, a, tokMask, tokOffset, 0u, 0u };
         [enc setComputePipelineState:pSteerAddHyper];
         [enc setBuffer:hyperBuf offset:0 atIndex:0];
@@ -6257,7 +6302,9 @@ public:
 
         auto tStart = std::chrono::high_resolution_clock::now();
         uint32_t nextTok = 0;
-        bool promptEndsInThink = computeInThinkFromHistory(promptIds, nPrompt);
+        bool promptEndsInThink = false;
+        uint32_t promptThinkToks = 0u;
+        computeThinkStateFromHistory(promptIds, nPrompt, promptEndsInThink, promptThinkToks);
 
         for (size_t c = 0; c < nChunks; c++) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return EOS_ID;
@@ -6266,6 +6313,7 @@ public:
             uint32_t T = (uint32_t)std::min<size_t>(chunkSize, nPrompt - i);
             bool isLast = (c + 1 == nChunks);
             curChunkSteerLast = (!captureSpanActive) && isLast && (!steerThinkOnly || promptEndsInThink);
+            curSteerDecay = curChunkSteerLast ? steerDecayFor(promptThinkToks) : 1.0f;
             uint32_t curSlot = (uint32_t)(c & 1);
             uint32_t nxtSlot = curSlot ^ 1u;
 
@@ -8506,8 +8554,9 @@ public:
         uint32_t nVisToks = 0;
         std::vector<int32_t> promptVisSlot;
         std::vector<Int4Pos> promptPosTHW;
-        // Section 25: Thinking-only steering state (invariant: matches computeInThinkFromHistory(tokens))
+        // Section 25: Thinking-only steering state (invariant: matches computeThinkStateFromHistory(tokens))
         bool inThink = false;
+        uint32_t thinkToks = 0u;
     };
 
     std::vector<SessionSlot> daemonSlots;
@@ -8798,7 +8847,7 @@ public:
         sl.pos               = sp.pos;
         sl.mtpPos            = sp.mtpPos;
         sl.tokens            = sp.tokens;
-        sl.inThink           = computeInThinkFromHistory(sl.tokens);
+        computeThinkStateFromHistory(sl.tokens, sl.inThink, sl.thinkToks);
         sl.ngramHist0        = sp.ngH0;  ngramHist0  = sp.ngH0;
         sl.ngramHist1        = sp.ngH1;  ngramHist1  = sp.ngH1;
         sl.ngramSegPos       = sp.ngSeg; ngramSegPos = sp.ngSeg;
@@ -9028,7 +9077,7 @@ public:
             sl.tokens.insert(sl.tokens.end(), chunkPtr, chunkPtr + T);
             sl.pos += T;
             sl.prefillOffset += T;
-            if (isLast) sl.inThink = computeInThinkFromHistory(sl.tokens);
+            if (isLast) computeThinkStateFromHistory(sl.tokens, sl.inThink, sl.thinkToks);
             curChunk.slotIdx = -1;
             curChunk.nextLayer = 0;
             curChunk.useMrope = false;
@@ -9049,6 +9098,7 @@ public:
             const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
             curChunkUseMrope  = curChunk.useMrope;
             curChunkSteerLast = curChunk.steerLast;
+            curSteerDecay     = 1.0f;
 
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -9153,6 +9203,7 @@ public:
             curChunkUseMrope = chUseMrope;
             bool chSteerLast = isLast && (!steerThinkOnly || computeInThinkAfterAppend(sl.tokens, chunkPtr, T));
             curChunkSteerLast = chSteerLast;
+            curSteerDecay = 1.0f;
             uint32_t endL = std::min<uint32_t>(NUM_LAYERS, std::max(2u, maxLayers));
 
             id<MTLCommandBuffer> cb0 = [queue commandBuffer];
@@ -9260,6 +9311,7 @@ public:
                 double gMs = 0.0;
                 if (bLast && (!steerThinkOnly || computeInThinkAfterAppend(sl.tokens, chunkPtr + j, B))) {
                     curSteerMask = (1u << (B - 1u));
+                    curSteerDecay = 1.0f;
                 } else {
                     curSteerMask = 0u;
                 }
@@ -9277,7 +9329,7 @@ public:
                 }
                 sl.tokens.insert(sl.tokens.end(), chunkPtr + j, chunkPtr + j + B);
                 sl.pos += B;
-                if (bLast) sl.inThink = computeInThinkFromHistory(sl.tokens);
+                if (bLast) computeThinkStateFromHistory(sl.tokens, sl.inThink, sl.thinkToks);
             }
             if (isLast || stopForSnap) {
                 copyHyperSlot(bHyperState, lastB - 1u, sl.bSavedHyper0, 0);
@@ -9376,10 +9428,17 @@ public:
         memBarrier(enc0);
 
         uint32_t multiSteerMask = 0u;
+        float multiDecaySum = 0.0f;
+        uint32_t multiDecayCnt = 0u;
         for (uint32_t si = 0; si < S; ++si) {
             const auto &sl = daemonSlots[slotIdxs[si]];
-            if (!steerThinkOnly || advanceInThink(sl.inThink, sl.nextTok)) multiSteerMask |= (1u << si);
+            if (!steerThinkOnly || advanceInThink(sl.inThink, sl.nextTok)) {
+                multiSteerMask |= (1u << si);
+                multiDecaySum += steerDecayFor(sl.thinkToks);
+                multiDecayCnt++;
+            }
         }
+        float multiDecayScale = (multiDecayCnt > 0u) ? (multiDecaySum / (float)multiDecayCnt) : 1.0f;
 
         auto encodeMultiLayer = [&](id<MTLComputeCommandEncoder> enc, uint32_t L) {
             const auto &lw = layers[L];
@@ -9635,7 +9694,7 @@ public:
             [enc setBytes:&S length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
-            encodeSteerHyper(enc, bHyperState, L, S, multiSteerMask, 0u);
+            encodeSteerHyper(enc, bHyperState, L, S, multiSteerMask, 0u, multiDecayScale);
         };
 
         encodeMultiLayer(enc0, 0);
@@ -9795,7 +9854,7 @@ public:
         for (uint32_t si = 0; si < S; si++) {
             auto &sl = daemonSlots[slotIdxs[si]];
             sl.tokens.push_back(sl.nextTok);
-            sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+            advanceThinkState(sl.inThink, sl.thinkToks, sl.nextTok);
             sl.pos++;
             sl.mtpPos = sl.pos - 1u;
             sl.prevNumAccept = 0;
@@ -10199,13 +10258,16 @@ public:
 
         const uint32_t B = 4u;
         uint32_t mtp2SteerMask = 0u;
+        float mtp2DecaySum = 0.0f;
+        uint32_t mtp2DecayCnt = 0u;
         for (uint32_t si = 0; si < 2u; ++si) {
             const auto &sl = daemonSlots[pair[si]];
             bool inT0 = !steerThinkOnly || advanceInThink(sl.inThink, sl.nextTok);
             bool inT1 = !steerThinkOnly || advanceInThink(inT0, drafts[si]);
-            if (inT0) mtp2SteerMask |= (1u << (si * 2u + 0u));
-            if (inT1) mtp2SteerMask |= (1u << (si * 2u + 1u));
+            if (inT0) { mtp2SteerMask |= (1u << (si * 2u + 0u)); mtp2DecaySum += steerDecayFor(sl.thinkToks); mtp2DecayCnt++; }
+            if (inT1) { mtp2SteerMask |= (1u << (si * 2u + 1u)); mtp2DecaySum += steerDecayFor(sl.thinkToks + 1u); mtp2DecayCnt++; }
         }
+        float mtp2DecayScale = (mtp2DecayCnt > 0u) ? (mtp2DecaySum / (float)mtp2DecayCnt) : 1.0f;
         auto encodeMtp2Layer = [&](id<MTLComputeCommandEncoder> enc, uint32_t L) {
             const auto &lw = layers[L];
             // Layer 1 PLE (B = 4 fused projections, 2 independent 2-token rollback conv updates!)
@@ -10451,7 +10513,7 @@ public:
             [enc setBytes:&B length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
-            encodeSteerHyper(enc, bHyperState, L, B, mtp2SteerMask, 0u);
+            encodeSteerHyper(enc, bHyperState, L, B, mtp2SteerMask, 0u, mtp2DecayScale);
         };
 
         // CB0: Embed 4 tokens + Layer 0 (overlaps async SSD PLE!)
@@ -11231,10 +11293,10 @@ public:
                 };
 
                 // Compute genPromptBoundary: exact index right before trailing <|im_start|>assistant...
-                // Capturing snaps[0] (preGenSnap) here makes KV cache Escape-proof even if the client drops an aborted assistant turn!
+                // Scan up to 96 tokens back so synthetic <think> seeds never push <|im_start|> past the window!
                 size_t reqGenBoundary = 0;
                 if (promptIds.size() >= 20) {
-                    size_t scanLo = std::max<size_t>(16, (promptIds.size() > 16) ? (promptIds.size() - 16) : 16);
+                    size_t scanLo = std::max<size_t>(16, (promptIds.size() > 96) ? (promptIds.size() - 96) : 16);
                     for (size_t idx = promptIds.size() - 1; idx >= scanLo; --idx) {
                         if (promptIds[idx] == IM_START_ID) {
                             bool afterEnd = (idx >= 1 && promptIds[idx - 1] == IM_END_ID) ||
@@ -11380,6 +11442,7 @@ public:
                     resetState();
                     sl.tokens.clear();
                     sl.inThink = false;
+                    sl.thinkToks = 0u;
                     sl.pos = 0;
                     sl.mtpPos = 0;
                     sl.activeStateSlot = 0; activeStateSlot = 0;
@@ -11671,7 +11734,8 @@ public:
                         uint32_t verIn[8] = { sl.nextTok, draftToks[0], draftToks[1], draftToks[2], draftToks[3], draftToks[4], draftToks[5], 0 };
                         uint32_t targetOut[8] = {0}, outSlots[8] = {0};
                         NgramSnapshot ngSnaps[8];
-                        curSteerMask = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
+                        curSteerMask  = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
+                        curSteerDecay = steerDecayFor(sl.thinkToks);
                         if (B <= 4u) {
                             forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bHyperState;
@@ -11680,6 +11744,7 @@ public:
                             curHidBuf = bMsHyper;
                         }
                         curSteerMask = 0u;
+                        curSteerDecay = 1.0f;
 
                         const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
@@ -11708,10 +11773,10 @@ public:
                             }
                         }
                         sl.tokens.push_back(sl.nextTok);
-                        sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+                        advanceThinkState(sl.inThink, sl.thinkToks, sl.nextTok);
                         for (uint32_t a = 0; a < numAccept; a++) {
                             sl.tokens.push_back(draftToks[a]);
-                            sl.inThink = advanceInThink(sl.inThink, draftToks[a]);
+                            advanceThinkState(sl.inThink, sl.thinkToks, draftToks[a]);
                         }
 
                         commitSpeculativeState(outSlots, B, numAccept);
@@ -11775,7 +11840,8 @@ public:
                         uint32_t verIn[8] = { sl.nextTok, copyDraft[0], copyDraft[1], copyDraft[2], copyDraft[3], copyDraft[4], copyDraft[5], 0 };
                         uint32_t targetOut[8] = {0}, outSlots[8] = {0};
                         NgramSnapshot ngSnaps[8];
-                        curSteerMask = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
+                        curSteerMask  = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
+                        curSteerDecay = steerDecayFor(sl.thinkToks);
                         if (B <= 4u) {
                             forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bHyperState;
@@ -11784,6 +11850,7 @@ public:
                             curHidBuf = bMsHyper;
                         }
                         curSteerMask = 0u;
+                        curSteerDecay = 1.0f;
 
                         const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
@@ -11812,10 +11879,10 @@ public:
                             }
                         }
                         sl.tokens.push_back(sl.nextTok);
-                        sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+                        advanceThinkState(sl.inThink, sl.thinkToks, sl.nextTok);
                         for (uint32_t a = 0; a < numAccept; a++) {
                             sl.tokens.push_back(copyDraft[a]);
-                            sl.inThink = advanceInThink(sl.inThink, copyDraft[a]);
+                            advanceThinkState(sl.inThink, sl.thinkToks, copyDraft[a]);
                         }
 
                         commitSpeculativeState(outSlots, B, numAccept);
@@ -11870,12 +11937,14 @@ public:
                         }
                         uint32_t outT[4] = {0}, outS[4] = {0};
                         uint32_t fed = sl.nextTok;
-                        curSteerMask = (!steerThinkOnly || advanceInThink(sl.inThink, fed)) ? 1u : 0u;
+                        curSteerMask  = (!steerThinkOnly || advanceInThink(sl.inThink, fed)) ? 1u : 0u;
+                        curSteerDecay = steerDecayFor(sl.thinkToks);
                         forwardBatch(&fed, 1, sl.pos, false, true, outT, outS, nullptr, &gMs);
                         curSteerMask = 0u;
+                        curSteerDecay = 1.0f;
                         curHidBuf = bHyperState;
                         sl.tokens.push_back(fed);
-                        sl.inThink = advanceInThink(sl.inThink, fed);
+                        advanceThinkState(sl.inThink, sl.thinkToks, fed);
                         sl.pos++;
                         if (useMtp && sl.mtpSynced) sl.mtpPos++;
                         sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, outT[0]);
@@ -11988,7 +12057,8 @@ public:
                                 }
                                 sl.tokens.push_back(sl.nextTok);
                                 sl.tokens.push_back(drafts[si]);
-                                sl.inThink = advanceInThink(advanceInThink(sl.inThink, sl.nextTok), drafts[si]);
+                                advanceThinkState(sl.inThink, sl.thinkToks, sl.nextTok);
+                                advanceThinkState(sl.inThink, sl.thinkToks, drafts[si]);
                                 sl.activeStateSlot = outSlots2[si][1];
                                 sl.ngramHist0 = outNg2[si][1].h0; sl.ngramHist1 = outNg2[si][1].h1; sl.ngramSegPos = outNg2[si][1].segPos;
                                 sl.prevAcceptedToks[0] = drafts[si];
@@ -12007,7 +12077,7 @@ public:
                             } else {
                                 // REJECTED: 0-ns rollback + 0-ns hidden buffer pointer swap!
                                 sl.tokens.push_back(sl.nextTok);
-                                sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+                                advanceThinkState(sl.inThink, sl.thinkToks, sl.nextTok);
                                 sl.activeStateSlot = outSlots2[si][0];
                                 sl.ngramHist0 = outNg2[si][0].h0; sl.ngramHist1 = outNg2[si][0].h1; sl.ngramSegPos = outNg2[si][0].segPos;
                                 std::swap(sl.bSavedHyper0, sl.bPrevAcceptHyper);
@@ -12184,6 +12254,7 @@ int main(int argc, char **argv) {
         std::string steerPath;
         bool steerAlphaGiven = false;
         float reqSteerAlpha = 0.0f;
+        float reqSteerDecay = 150.0f;
         bool steerLayersGiven = false;
         uint32_t reqSteerLo = 0u, reqSteerHi = 39u;
         bool steerAllTokensFlag = false;
@@ -12222,6 +12293,7 @@ int main(int argc, char **argv) {
             else if (a == "--capture-steer" && i + 2 < argc) { capturePairsPath = argv[++i]; captureOutPath = argv[++i]; }
             else if (a == "--steer" && i + 1 < argc) steerPath = argv[++i];
             else if (a == "--steer-alpha" && i + 1 < argc) { reqSteerAlpha = std::stof(argv[++i]); steerAlphaGiven = true; }
+            else if (a == "--steer-decay" && i + 1 < argc) { reqSteerDecay = std::max(0.0f, std::stof(argv[++i])); }
             else if (a == "--steer-layers" && i + 1 < argc) {
                 std::string s = argv[++i];
                 auto dash = s.find('-');
@@ -12336,6 +12408,7 @@ int main(int argc, char **argv) {
             if (!eng.loadSteerFile(steerPath)) return 1;
             if (steerLayersGiven) eng.setSteerLayerRange(reqSteerLo, reqSteerHi);
             if (steerAlphaGiven) eng.steerAlpha.store(reqSteerAlpha, std::memory_order_relaxed);
+            eng.steerDecayTau = reqSteerDecay;
             if (steerAllTokensFlag) eng.steerThinkOnly = false;
         }
         if (!capturePairsPath.empty()) {
@@ -12443,7 +12516,9 @@ int main(int argc, char **argv) {
         std::cout << "TOK " << nextTok << "\n" << std::flush;
 
         // Decode loop
-        bool cliInThink = Qwen4MetalEngine::computeInThinkFromHistory(promptIds);
+        bool cliInThink = false;
+        uint32_t cliThinkToks = 0u;
+        Qwen4MetalEngine::computeThinkStateFromHistory(promptIds, cliInThink, cliThinkToks);
         auto dc0 = std::chrono::high_resolution_clock::now();
         double sumGpuMs = 0.0;
         int generated = 1;
@@ -12474,9 +12549,11 @@ int main(int argc, char **argv) {
                 uint32_t verIn[4] = { nextTok, draftToks[0], draftToks[1], draftToks[2] };
                 uint32_t targetOut[4] = {0}, outSlots[4] = {0};
                 Qwen4MetalEngine::NgramSnapshot ngSnaps[4];
-                eng.curSteerMask = Qwen4MetalEngine::buildSteerMaskForBatch(cliInThink, verIn, B, eng.steerThinkOnly);
+                eng.curSteerMask  = Qwen4MetalEngine::buildSteerMaskForBatch(cliInThink, verIn, B, eng.steerThinkOnly);
+                eng.curSteerDecay = eng.steerDecayFor(cliThinkToks);
                 eng.forwardBatch(verIn, B, pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                 eng.curSteerMask = 0u;
+                eng.curSteerDecay = 1.0f;
 
                 // 3. Lossless Greedy Verification!
                 uint32_t numAccept = 0;
@@ -12491,8 +12568,8 @@ int main(int argc, char **argv) {
                     }
                     if (tok == 248046 || tok == 248044) { hitEos = true; break; }
                 }
-                cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, nextTok);
-                for (uint32_t a = 0; a < numAccept; ++a) cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, draftToks[a]);
+                Qwen4MetalEngine::advanceThinkState(cliInThink, cliThinkToks, nextTok);
+                for (uint32_t a = 0; a < numAccept; ++a) Qwen4MetalEngine::advanceThinkState(cliInThink, cliThinkToks, draftToks[a]);
 
                 // 0-ns state commit to exact accepted slot (deferred DeltaNet tape replay)!
                 eng.commitSpeculativeState(outSlots, B, numAccept);
@@ -12561,10 +12638,12 @@ int main(int argc, char **argv) {
                 double gpuMs = 0.0;
                 auto tA = std::chrono::high_resolution_clock::now();
                 uint32_t fedCli = nextTok;
-                eng.curSteerMask = (!eng.steerThinkOnly || Qwen4MetalEngine::advanceInThink(cliInThink, fedCli)) ? 1u : 0u;
+                eng.curSteerMask  = (!eng.steerThinkOnly || Qwen4MetalEngine::advanceInThink(cliInThink, fedCli)) ? 1u : 0u;
+                eng.curSteerDecay = eng.steerDecayFor(cliThinkToks);
                 nextTok = eng.forwardToken(fedCli, pos++, true, temp, topK, rng, &gpuMs);
                 eng.curSteerMask = 0u;
-                cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, fedCli);
+                eng.curSteerDecay = 1.0f;
+                Qwen4MetalEngine::advanceThinkState(cliInThink, cliThinkToks, fedCli);
                 auto tB = std::chrono::high_resolution_clock::now();
                 double wMs = std::chrono::duration<double, std::milli>(tB - tA).count();
                 sumGpuMs += gpuMs;

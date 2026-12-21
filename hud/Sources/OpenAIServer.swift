@@ -918,21 +918,26 @@ final class OpenAIServer: @unchecked Sendable {
             sendJSONObj(fd, obj: ["status": "ok", "reset": true])
 
         case ("GET", "/steer"), ("GET", "/v1/steer"):
-            let (ready, alpha, model) = DispatchQueue.main.sync {
-                (self.bridge.state.steerReady, self.bridge.state.steerAlpha, self.bridge.state.activeModel.rawValue)
+            let (ready, alpha, seed, model) = DispatchQueue.main.sync {
+                (self.bridge.state.steerReady, self.bridge.state.steerAlpha, self.bridge.state.thinkSeedEnabled, self.bridge.state.activeModel.rawValue)
             }
-            sendJSONObj(fd, obj: ["steer_ready": ready, "steer_alpha": alpha, "model": model])
+            sendJSONObj(fd, obj: ["steer_ready": ready, "steer_alpha": alpha, "think_seed": seed, "model": model])
 
         case ("POST", "/steer"), ("POST", "/v1/steer"):
             if let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
-               let raw = obj["alpha"] as? Double {
-                self.bridge.setSteerAlpha(raw)
-                let (ready, alpha) = DispatchQueue.main.sync {
-                    (self.bridge.state.steerReady, self.bridge.state.steerAlpha)
+               (obj["alpha"] != nil || obj["seed"] != nil) {
+                if let rawA = obj["alpha"] as? Double {
+                    self.bridge.setSteerAlpha(rawA)
                 }
-                sendJSONObj(fd, obj: ["status": "ok", "steer_ready": ready, "steer_alpha": alpha])
+                if let rawS = obj["seed"] as? Bool {
+                    self.bridge.setThinkSeedEnabled(rawS)
+                }
+                let (ready, alpha, seed) = DispatchQueue.main.sync {
+                    (self.bridge.state.steerReady, self.bridge.state.steerAlpha, self.bridge.state.thinkSeedEnabled)
+                }
+                sendJSONObj(fd, obj: ["status": "ok", "steer_ready": ready, "steer_alpha": alpha, "think_seed": seed])
             } else {
-                sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Expected JSON {\"alpha\": number}"]])
+                sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Expected JSON {\"alpha\": number, \"seed\": bool}"]])
             }
 
         case ("GET", "/v1/models"), ("GET", "/models"):

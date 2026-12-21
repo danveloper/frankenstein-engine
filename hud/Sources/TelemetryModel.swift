@@ -166,6 +166,11 @@ final class FrankensteinState: ObservableObject {
     @Published var statsResetFlash: Bool = false
     @Published var steerReady: Bool = false
     @Published var steerAlpha: Double = 0.0
+    @Published var thinkSeedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_THINK_SEED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !(raw == "0" || raw == "false" || raw == "off" || raw == "none")
+    }()
 
     // Window UX
     @Published var alwaysOnTop: Bool = true
@@ -599,6 +604,7 @@ final class FrankensteinState: ObservableObject {
             "cached_tokens_total": cachedTokensTotal,
             "steer_ready": steerReady,
             "steer_alpha": steerAlpha,
+            "think_seed": thinkSeedEnabled,
             "slots": slots.map { s -> [String: Any] in
                 [
                     "id": s.id,
