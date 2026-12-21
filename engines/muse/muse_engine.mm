@@ -1810,6 +1810,10 @@ struct MuseEngine {
     id<MTLComputePipelineState> pGlobUpdateBBox = nil, pGlobBlockSelect = nil, pAttnGlobSparse = nil, pAttnGlobSparseBq8 = nil;
     id<MTLComputePipelineState> pTopK1 = nil, pTopK2 = nil, pArgmax = nil;
     id<MTLComputePipelineState> pDfConv = nil, pBf16Gemm = nil, pDfCapture = nil;
+    // Line-coalesced B<=16 bf16 GEMM for the DFlash-2 draft projections (profile knob museWideBf16),
+    // bitwise identical to k_bf16_gemm; enabled only after wideBf16SelfTest() passes.
+    id<MTLComputePipelineState> pBf16Wide = nil;
+    bool bf16WideOn = false;
     id<MTLComputePipelineState> pVitLn = nil, pVitI4a = nil, pVitI8s = nil;
     id<MTLComputePipelineState> pVitRope2d = nil, pVitAttn = nil, pVitGather = nil;
     id<MTLComputePipelineState> pVitShuffle = nil, pVitPosEmb = nil;
@@ -2287,6 +2291,7 @@ struct MuseEngine {
         pArgmax      = makePSO("k_muse_argmax");
         pDfConv      = makePSO("k_dflash2_conv1d");
         pBf16Gemm    = makePSO("k_bf16_gemm");
+        if (hw.profile.museWideBf16) pBf16Wide = makePSO("k_bf16_gemm_b16_wide", true);
         pDfCapture   = makePSO("k_dflash2_capture_tap");
         pVitLn       = makePSO("k_vit_layernorm");
         pVitI4a      = makePSO("k_vit_gemm_i4a");
@@ -2628,6 +2633,8 @@ struct MuseEngine {
         }
 
         coopSelfTest();
+        wideBf16SelfTest();
+        logDecodePlan();
 
         memKvGb = (double)kvBytes / (1024.0 * 1024.0 * 1024.0);
         memEngineGb = std::max(physFootprintGb(), (double)(totalWeightBytes + kvBytes) / (1024.0 * 1024.0 * 1024.0));
@@ -2818,6 +2825,55 @@ struct MuseEngine {
                 ok ? "passed -> ENABLED" : "FAILED -> disabled", worst);
     }
 
+    // k_bf16_gemm_b16_wide must reproduce k_bf16_gemm bit for bit (same MMA chain per output block; see
+    // muse_kernels.metal). Check it on the real DFlash-2 draft projections (first and last layer's conv
+    // projections, the selector projection) at B = 16, 9 and 5 with random X; any differing bit
+    // disables it for the run.
+    void wideBf16SelfTest() {
+        if (!pBf16Wide) return;
+        if (!hasDFlash) { pBf16Wide = nil; return; }
+        double t0 = nowMs();
+        const TensorRef *ws[5] = { &dfLayers[0].attnConvProj, &dfLayers[0].mlpConvProj,
+                                   &dfLayers[DF_NL - 1u].attnConvProj, &dfLayers[DF_NL - 1u].mlpConvProj, &dfSelHiddenW };
+        const uint32_t Ms[5] = { 4u * DF_CONV_NGROUPS, 4u * DF_CONV_NGROUPS, 4u * DF_CONV_NGROUPS, 4u * DF_CONV_NGROUPS, DF_SEL_RANK };
+        const uint32_t K = MUSE_H;
+        id<MTLBuffer> x  = [device newBufferWithLength:16ull * K * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ya = [device newBufferWithLength:16ull * 4u * DF_CONV_NGROUPS * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> yb = [device newBufferWithLength:16ull * 4u * DF_CONV_NGROUPS * 4 options:MTLResourceStorageModeShared];
+        uint32_t seed = 4242u;
+        __fp16 *xh = (__fp16 *)x.contents;
+        for (size_t i = 0; i < 16ull * K; ++i) { seed = seed * 1664525u + 1013904223u; xh[i] = (__fp16)(((int)(seed >> 9) % 2001 - 1000) / 250.0f); }
+        TensorRef noBias;
+        uint32_t cases = 0, bad = 0;
+        for (uint32_t B : { 16u, 9u, 5u }) {
+            for (int i = 0; i < 5; ++i) {
+                if (!ws[i]->valid() || !bf16WideFits(*ws[i], x, B, Ms[i], K)) { bad++; continue; }
+                memset(ya.contents, 0xA5, ya.length); memset(yb.contents, 0x5A, yb.length);
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                encodeBf16Gemm(enc, *ws[i], noBias, x, ya, nil, B, Ms[i], K, 0u, false, 1);
+                encodeBf16Gemm(enc, *ws[i], noBias, x, yb, nil, B, Ms[i], K, 0u, false, 0);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                cases++;
+                if (memcmp(ya.contents, yb.contents, (size_t)B * Ms[i] * 4) != 0) bad++;
+            }
+        }
+        bf16WideOn = (bad == 0 && cases > 0);
+        if (!bf16WideOn) pBf16Wide = nil;
+        fprintf(stderr, "[Muse HW] line-coalesced bf16 draft projections: %u shape x B cases %s (%.0f ms)\n",
+                cases, bf16WideOn ? "bit-identical to stock -> ENABLED" : "FAILED or not applicable -> stock kernel", nowMs() - t0);
+    }
+
+    // One line naming the kernel each decode-time weight stream uses (after the self-tests).
+    void logDecodePlan() {
+        fprintf(stderr, "[Muse HW] decode plan: B=1 GEMVs stock k_muse_fq4_gemv_b1 (already one 128-byte line per row per load) | "
+                        "B<=16 FQ4 GEMMs %s | DFlash-2 bf16 draft projections %s\n",
+                b16CoopOn ? "GEMV-style tensor-op (coop)" : (pFq4GemmB16Sk32 ? "split-K tensor-op" : (pFq4GemmB16Tops ? "tensor-op" : "simdgroup_matrix")),
+                !hasDFlash ? "unused (DFlash-2 off)" : (bf16WideOn ? "line-coalesced (B<=16)" : "stock k_bf16_gemm"));
+    }
+
     // Helper: dispatch fractional_q4 GEMV (B=1), Split-K=8 (B=2..16), or Fast Pipelined/Small-M (B>16)
     void encodeFq4Mat(id<MTLComputeCommandEncoder> enc, const Fq4Weight &w,
                       id<MTLBuffer> xF32, id<MTLBuffer> xF16,
@@ -3003,11 +3059,28 @@ struct MuseEngine {
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    // Can k_bf16_gemm_b16_wide run this GEMM? B <= 16, M % 8, K % 64, 8-byte aligned weight rows,
+    // and X readable for B rounded up to 8 rows (the kernel reads whole 8-row token blocks).
+    bool bf16WideFits(const TensorRef &wRef, id<MTLBuffer> xF16, uint32_t B, uint32_t M, uint32_t K) const {
+        return pBf16Wide && B >= 1u && B <= 16u && (M % 8u) == 0u && (K % 64u) == 0u && (wRef.byteOff % 8u) == 0u &&
+               xF16.length >= (NSUInteger)((B + 7u) / 8u) * 8u * K * 2u;
+    }
     void encodeBf16Gemm(id<MTLComputeCommandEncoder> enc, const TensorRef &wRef, const TensorRef &bRef,
                        id<MTLBuffer> xF16, id<MTLBuffer> yF32, id<MTLBuffer> yF16,
-                       uint32_t B, uint32_t M, uint32_t K, uint32_t actOp = 0u, bool writeF16 = false) {
+                       uint32_t B, uint32_t M, uint32_t K, uint32_t actOp = 0u, bool writeF16 = false, int forceWide = -1) {
         Bf16GemmParams p{ wRef.byteOff, bRef.valid() ? bRef.byteOff : 0ULL, B, M, K, bRef.valid() ? 1u : 0u, actOp, yF32 != nil ? 1u : 0u, (writeF16 && yF16 != nil) ? 1u : 0u };
         if (dprof.capturing) dprof.addBytes(2.0 * (double)M * (double)K);
+        bool wide = (forceWide >= 0) ? (forceWide > 0) : bf16WideOn;
+        if (wide && bf16WideFits(wRef, xF16, B, M, K)) {
+            [enc setComputePipelineState:pBf16Wide];
+            [enc setBuffer:shards[wRef.shardIdx].mtlBuf offset:0 atIndex:0];
+            [enc setBuffer:xF16 offset:0 atIndex:1];
+            [enc setBuffer:(yF32 ? yF32 : xF16) offset:0 atIndex:2];
+            [enc setBuffer:(yF16 ? yF16 : xF16) offset:0 atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        }
         [enc setComputePipelineState:pBf16Gemm];
         [enc setBuffer:shards[wRef.shardIdx].mtlBuf offset:0 atIndex:0];
         [enc setBuffer:xF16 offset:0 atIndex:1];

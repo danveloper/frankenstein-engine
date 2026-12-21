@@ -105,6 +105,7 @@ struct HwProfile {
     bool     museB16SplitK    = false; // decode-shaped (B<=16) tensor-op GEMMs: split-K + per-shape K-stage (needs tensor ops)
     bool     museB16Coop      = false; // decode-shaped (B<=16) GEMV-style tensor-op GEMMs, no threadgroup staging (needs tensor ops)
     bool     museTensorAttn   = false; // Metal 4 matmul2d FlashAttention for prefill chunks (B >= 128)
+    bool     museWideBf16     = false; // line-coalesced B<=16 bf16 GEMM for the DFlash-2 draft projections (bit-identical; startup self-test)
 
     // ---- Nemotron decode / speculative verify (B = 1..8) ----
     bool     nemWideGemv      = false; // line-coalesced 8-bit dense GEMVs (bit-identical to stock; startup self-test)
@@ -155,6 +156,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museB16SplitK   = true;   // DFlash verify GEMMs 119.6 -> 110.7 ms per step, greedy output unchanged (HW_PROFILES.md)
         p.museB16Coop     = true;   // B=16 GEMMs stream 205-225 GB/s instead of 100-180; verify 110.7 -> 90.1 ms per step (HW_PROFILES.md)
         p.museTensorAttn  = true;   // prefill attention 3-3.5x faster (microbenchmark), see docs
+        p.museWideBf16    = true;   // DFlash-2 draft 14.0 -> 11.4 ms per step, same tokens (HW_PROFILES.md, "Muse decode (B=1)")
         p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
         p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
@@ -273,6 +275,7 @@ inline const std::vector<KnobDef> &knobTable() {
         {"MUSE_B16_SPLITK",     KnobKind::Bool, nullptr, &HwProfile::museB16SplitK},
         {"MUSE_B16_COOP",       KnobKind::Bool, nullptr, &HwProfile::museB16Coop},
         {"MUSE_TENSOR_ATTN",    KnobKind::Bool, nullptr, &HwProfile::museTensorAttn},
+        {"MUSE_WIDE_BF16",      KnobKind::Bool, nullptr, &HwProfile::museWideBf16},
         {"NEM_WIDE_GEMV",       KnobKind::Bool, nullptr, &HwProfile::nemWideGemv},
         {"NEM_WIDE_MOE",        KnobKind::Bool, nullptr, &HwProfile::nemWideMoe},
         {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
@@ -377,7 +380,8 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     p.museB16SplitK = p.museTensorOps && base.museB16SplitK;
     p.museB16Coop   = p.museTensorOps && base.museB16Coop;
     p.museTensorAttn = h.hasGpuTensorOps && base.museTensorAttn;
-    // Untuned chips keep the stock Nemotron decode kernels (the wide ones were only measured on M5 Pro).
+    // Untuned chips keep the stock Nemotron and Muse draft kernels (the wide ones were only measured on M5 Pro).
+    p.museWideBf16 = false;
     p.nemWideGemv = false;
     p.nemWideMoe  = false;
     return p;

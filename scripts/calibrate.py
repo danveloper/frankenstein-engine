@@ -51,7 +51,7 @@ import bench  # noqa: E402
 
 ROOT = bench.ROOT
 
-MUSE_KNOBS = ["MUSE_TENSOR_OPS", "MUSE_TENSOR_ATTN", "MUSE_B16_COOP", "MUSE_B16_SPLITK",
+MUSE_KNOBS = ["MUSE_TENSOR_OPS", "MUSE_TENSOR_ATTN", "MUSE_B16_COOP", "MUSE_B16_SPLITK", "MUSE_WIDE_BF16",
               "MUSE_AMX_FFN_DIM", "MUSE_AMX_OPROJ_DIM", "MUSE_AMX_FFN_DIM_2S",
               "AMX_WORKERS", "MUSE_TWO_STEP", "MUSE_ANE_FFN_TILES"]
 QWEN_KNOBS = ["QWEN_ANE", "QWEN_AMX", "QWEN_MTP_K"]
@@ -324,6 +324,10 @@ class Calibrator:
                 b16 = [(1, 1), (0, 1), (0, 0)]
                 inc = self.stage("decode B<=16 GEMMs", inc,
                                  [{**cur(), "MUSE_B16_COOP": c, "MUSE_B16_SPLITK": k} for c, k in b16])
+
+        if not quick:
+            # DFlash-2 draft projections: line-coalesced bf16 kernel (bit-identical; decode only)
+            inc = self.stage("draft bf16 projections", inc, [{**cur(), "MUSE_WIDE_BF16": 1 - cur()["MUSE_WIDE_BF16"]}])
 
         def preset(c):
             return {"MUSE_AMX_FFN_DIM": c[0], "MUSE_AMX_OPROJ_DIM": c[1], "MUSE_AMX_FFN_DIM_2S": c[2]}
