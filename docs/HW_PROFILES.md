@@ -787,9 +787,13 @@ matched solo output on short prompts. It was dropped:
   4,000-token prompt, A alone and A beside another request first differed at token 48.
   `FRANKENSTEIN_MUSE_TILED_MIN_B=2` reproduces it.
 
-Past 8K tokens, Muse isn't run-to-run reproducible even on upstream. Two upstream runs of a
-9,000-token prompt first differed at tokens 124–238, so solo streams at that length can't be
-compared between builds.
+Past 8K tokens, Muse isn't fully run-to-run reproducible. Two upstream runs of a 9,000-token prompt
+first differed at tokens 124–238, on all four variants. There were two causes:
+- `k_muse_global_block_select` filled the last of its 92 block slots from the blocks tied at the score
+  cutoff in the order GPU threads arrived. It now takes the lowest-numbered ones.
+- The adaptive controller picks the copy-draft length from measured step times. This remains. In a
+  traced pair of runs after the fix, two of the four streams were identical, and in the first that
+  was not, the draft length changed (15 against 13 tokens) before any token did.
 
 Checked with the daemon protocol:
 - A cancel after 40 tokens while two others continue.
@@ -1395,6 +1399,20 @@ A first version always ran the count pass, which meant one more dispatch and bar
 +0.18 ms per verify step at 2K (+1.0%). That is why there is a single-pass variant up to 32K tokens.
 `bench.py`'s decode figure uses a 60-token prompt and never reaches the sparse path (154.4 vs 155.5
 tok/s, noise).
+
+The daemon had a second source, in chunked prefill with the ANE on. In a 1,024-token chunk, the first
+128 tokens of each of the 16 busiest experts run on the ANE and the rest on the GPU, which round
+differently. `k_moe_gather_buckets_chunk` filled each expert's bucket in `atomic_fetch_add` order, so
+which tokens went where changed per run. Buckets now hold their tokens in token order. Daemon, fresh
+process per run, `FRANKENSTEIN_QWEN_FORCE_K=3`, up to 256 tokens:
+
+| Prompt | Before, 3 runs | After, 3 runs |
+|---|---|---|
+| 2,001 tokens | 3 streams | 1 stream |
+| 8,007–8,014 tokens | 3 streams (1 prompt) | 1 stream (each of 2 prompts) |
+
+`bench.py` prefill 2K / 6K, two interleaved rounds: 855, 890 / 775, 811 tok/s before and 880, 897 /
+798, 811 after.
 
 Still not bit-reproducible run to run:
 

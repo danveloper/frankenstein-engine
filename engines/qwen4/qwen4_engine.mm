@@ -1637,7 +1637,7 @@ public:
     id<MTLBuffer> bChPleEmb[2], bChPleKey[2], bChPleVal[2], bChPleEmbF16;
     id<MTLBuffer> bChPleKeyN, bChPleQueryN, bChPleGated, bChPleGatedN;
     id<MTLBuffer> bChRouterLogits, bChSharedRaw, bChSharedGate, bChTopIdx, bChTopW;
-    id<MTLBuffer> bChExpCounts, bChExpOffs, bChExpCursor, bChTokBucketSlot;
+    id<MTLBuffer> bChExpCounts, bChExpOffs, bChTokBucketSlot;
     id<MTLBuffer> bChAneExpIds, bChAneExpCnt, bChGpuTiles, bChTileCount;
     id<MTLBuffer> bChMoeIn, bChMoeMid, bChMoeOut, bChShMid, bChBlkOut;
     id<MTLBuffer> bChMtpEmb, bChMtpEmbF16, bChMtpEmbProj, bChMtpHidNorm, bChMtpHyper, bChMtpShG, bChMtpShU;
@@ -2269,7 +2269,6 @@ public:
         bChTopW          = mkPriv((size_t)chunkSize * 8 * 4);
         bChExpCounts     = mkPriv(256 * 4);
         bChExpOffs       = mkPriv(257 * 4);
-        bChExpCursor     = mkPriv(256 * 4);
         bChAneExpIds     = mkPriv(16 * 4);
         bChAneExpCnt     = mkPriv(16 * 4);
         bChGpuTiles      = mkPriv(1024 * 4);
@@ -6308,7 +6307,6 @@ public:
         [enc setComputePipelineState:pMoePrefixSumChunk];
         [enc setBuffer:bChExpCounts offset:0 atIndex:0];
         [enc setBuffer:bChExpOffs offset:0 atIndex:1];
-        [enc setBuffer:bChExpCursor offset:0 atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         uint32_t aneRtSlots = doAneRt ? AneLayerAttnFleet::DYN_RT_E : 0u;
@@ -6326,9 +6324,8 @@ public:
         [enc setBuffer:bChMixed offset:0 atIndex:0];
         [enc setBuffer:bChTopIdx offset:0 atIndex:1];
         [enc setBuffer:bChExpOffs offset:0 atIndex:2];
-        [enc setBuffer:bChExpCursor offset:0 atIndex:3];
-        [enc setBuffer:bChMoeIn offset:0 atIndex:4];
-        [enc setBuffer:bChTokBucketSlot offset:0 atIndex:5];
+        [enc setBuffer:bChMoeIn offset:0 atIndex:3];
+        [enc setBuffer:bChTokBucketSlot offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(T, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
 
@@ -6936,7 +6933,7 @@ public:
             [enc setBuffer:bChSharedGate offset:0 atIndex:4]; [enc setBuffer:bChExpCounts offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             [enc setComputePipelineState:pMoePrefixSumChunk];
-            [enc setBuffer:bChExpCounts offset:0 atIndex:0]; [enc setBuffer:bChExpOffs offset:0 atIndex:1]; [enc setBuffer:bChExpCursor offset:0 atIndex:2];
+            [enc setBuffer:bChExpCounts offset:0 atIndex:0]; [enc setBuffer:bChExpOffs offset:0 atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setComputePipelineState:pMoePlanTilesChunk];
             [enc setBuffer:bChExpCounts offset:0 atIndex:0]; [enc setBuffer:bChAneExpIds offset:0 atIndex:1];
