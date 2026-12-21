@@ -5032,15 +5032,13 @@ kernel void k_moe_route_count_chunk(device const float* routerLogits [[buffer(0)
     }
 }
 
-// Step 2: Exclusive prefix sum of expCounts[256] -> expOffs[257] + zero expCursor[256]
+// Step 2: Exclusive prefix sum of expCounts[256] -> expOffs[257]
 // Grid: 1 TG x 256 threads
 kernel void k_moe_prefix_sum_chunk(device const uint* expCounts [[buffer(0)]],
                                    device uint* expOffs         [[buffer(1)]],
-                                   device uint* expCursor       [[buffer(2)]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint cSh[256];
     cSh[tid] = expCounts[tid];
-    expCursor[tid] = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint acc = 0u;
@@ -5053,25 +5051,32 @@ kernel void k_moe_prefix_sum_chunk(device const uint* expCounts [[buffer(0)]],
 }
 
 // Step 3: Scatter token inputs into contiguous per-expert buckets + record tokBucketSlot[t*8 + k]!
+// A bucket holds its tokens in token order: the slot is the number of earlier tokens routed to the same expert
+// (a token's 8 experts are distinct). The order matters, because the first 128 tokens of the heaviest experts
+// run on the ANE and the rest on the GPU, which round differently; with slots handed out by an atomic cursor
+// that split changed from run to run.
 // Grid: (T, 8) x 256 threads
 kernel void k_moe_gather_buckets_chunk(device const half* mixedIn        [[buffer(0)]], // [T, 2048]
-                                       device const uint* topIdx         [[buffer(1)]], // [T, 8]
+                                       device const uint4* topIdx        [[buffer(1)]], // [T, 8]
                                        device const uint* expOffs        [[buffer(2)]], // [257]
-                                       device atomic_uint* expCursor     [[buffer(3)]], // [256]
-                                       device half* moeInBuckets         [[buffer(4)]], // [T*8, 2048]
-                                       device uint* tokBucketSlot        [[buffer(5)]], // [T, 8]
+                                       device half* moeInBuckets         [[buffer(3)]], // [T*8, 2048]
+                                       device uint* tokBucketSlot        [[buffer(4)]], // [T, 8]
                                        uint tid   [[thread_index_in_threadgroup]],
+                                       uint lane  [[thread_index_in_simdgroup]],
+                                       uint sg    [[simdgroup_index_in_threadgroup]],
                                        uint2 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup uint slotSh = 0u;
+    threadgroup uint sgCnt[8];
     uint t = tgid.x, k = tgid.y;
-    if (tid == 0u) {
-        uint eid = topIdx[t * 8u + k];
-        uint pos = expOffs[eid] + atomic_fetch_add_explicit(&expCursor[eid], 1u, memory_order_relaxed);
-        slotSh = pos;
-        tokBucketSlot[t * 8u + k] = pos;
+    uint eid = topIdx[t * 2u + (k >> 2u)][k & 3u];
+    uint c = 0u;
+    for (uint j = tid; j < t; j += 256u) {
+        c += (any(topIdx[j * 2u] == eid) || any(topIdx[j * 2u + 1u] == eid)) ? 1u : 0u;
     }
+    c = simd_sum(c);
+    if (lane == 0u) sgCnt[sg] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint slot = slotSh;
+    uint slot = expOffs[eid] + sgCnt[0] + sgCnt[1] + sgCnt[2] + sgCnt[3] + sgCnt[4] + sgCnt[5] + sgCnt[6] + sgCnt[7];
+    if (tid == 0u) tokBucketSlot[t * 8u + k] = slot;
     device const half4* src = (device const half4*)(mixedIn + (ulong)t * 2048ul);
     device half4*       dst = (device half4*)(moeInBuckets + (ulong)slot * 2048ul);
     dst[tid]        = src[tid];
