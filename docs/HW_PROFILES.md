@@ -699,8 +699,8 @@ per pass. The 16 rows can therefore be shared between slots instead of being spe
    over N blocks of anchor + masks, each attending to its own slot's drafter KV. The lattice walk
    then runs per block on AMX.
 3. **One target pass for all slots.** The rows are contiguous per-slot segments. GEMMs, norms, RoPE
-   and the KV writes run once over all rows. Attention runs once per segment, with the same kernel,
-   split count and sparse gate that a solo pass of that slot would use.
+   and the KV writes run once over all rows. Attention runs once per segment, at that slot's positions and
+   split count, with the kernel a pass of that many rows would use (tiled from 8 rows).
 4. **Accept and commit per slot.** The same `verifyDFlashBlock` / copy-verify code runs on each
    segment's logits (greedy, or exact rejection sampling for temp > 0). Then one drafter-context
    injection covers all rows. Rejected rows sit past each slot's new head and are overwritten
@@ -724,6 +724,10 @@ interleaved runs per build, upstream `6e0edb8` against this change:
 | 3 | 40.5, 39.3 (12.7–13.8) | **90.0, 90.4** (28.2–33.3) |
 | 4 | 53.0, 52.3 (12.3–13.5) | **104.8, 105.6** (24.1–29.7) |
 | Footprint | 15.9 GB | 15.9 GB |
+
+Re-measured after the review fixes (upstream attention-kernel threshold, prefix-cache margin), two
+rounds: 48.2–50.2 / 68.6–80.3 / 87.4–94.4 / 105.9–112.7 tok/s at 1 / 2 / 3 / 4 requests.
+Single-request `bench.py` gave 40.3 upstream against 40.4, with prefill unchanged.
 
 On a low-acceptance prompt (a 191-token request for a surreal short story, 10% of solo drafts
 accepted), two runs each:
@@ -756,37 +760,50 @@ interleaved upstream / fused / upstream / fused): decode 48.3, 49.4 against 49.5
 Prefill 2K medians 449, 468 against 469, 458; 6K 440, 461 against 463, 449. These differences are
 run-to-run spread, since neither path changed.
 
-### Same tokens alone or concurrent
+### Output under concurrency
 
-Each request's greedy token stream under concurrency should equal its stream run alone. One
-numerical detail stood in the way. Upstream picks the attention kernel by pass size: the tiled
-GQA-16 kernels from B = 8, the per-token kernels below that. A solo step verifies 16 rows (tiled),
-but a solo copy-draft step verifies K + 1 rows (often fewer than 8), and a fused segment has 4–8
-rows. The two kernels agree only to the last bits, and greedy argmax can flip at a near-tie. On
-the coding prompt variants, the first build forked from the solo stream in 1 of 9 requests (token
-81). Forcing per-token kernels for short segments made it 7 of 9.
+Attention keeps upstream's kernel choice: the tiled GQA-16 kernels from 8 rows, the per-token
+kernels below. So a single request decodes exactly as on upstream. On the four coding-prompt
+variants, the solo token streams are identical to the upstream build.
 
-With `MUSE_FUSED_SPEC` on, the daemon therefore uses the tiled kernels for every pass of 2 or more
-rows, solo or fused. A tiled row's result depends only on its own position and its pair partner,
-and pairs start at each slot's anchor in both cases. Results:
+A slot's rows are verified in a 16-row pass when it decodes alone, but in a 4–8-row segment when
+fused. That can change the attention kernel, and with it the last bits of the logits, so a greedy
+stream can fork from its solo run at a near-tie. Upstream's dense multi-slot decode already
+behaves like this (it runs every slot as one row of a batched pass). Fresh daemon per phase, same
+four prompt variants, 256 tokens, first token that differs from the solo run:
 
-- 9 requests × 256 tokens (2, 3 and 4 at once): every stream identical to the same request run
-  alone.
-- Cancel (`CANCEL` after 40 tokens while two others continue), staggered arrival (a request every
-  30 tokens, the last a 2K-token prompt that prefills while three slots decode), and early finish
-  (a 32-token request beside two 256-token ones): all finish correctly. Every stream is identical
-  to its solo run.
-- Temp 0.8, 3 requests: coherent and different streams, at 5.8–9.5 tokens per step.
+| Requests | Upstream | This change |
+|---|---|---|
+| 2 | 121, — | —, — |
+| 4 | 121, —, 127, — | 241, —, 127, — |
 
-The cost: on `m5-pro`, a solo copy-draft step now uses the tiled kernel. One of the 9 coding
-variants (the same token 81) differs from the upstream build when run alone. Both streams are
-valid greedy decodes, and the difference comes from the last bits of attention. With the knob off
-(`FRANKENSTEIN_MUSE_FUSED_SPEC=0`, and in `m3-max` and derived profiles), the threshold stays at 8
-and all 9 solo streams are identical to upstream.
+An earlier version forced the tiled kernels for every pass of 2 or more rows, solo included, and
+matched solo output on short prompts. It was dropped:
+- It changed single-request output on `m5-pro`.
+- Past 8K tokens it sent short solo copy-draft passes through Quest sparse attention instead of
+  exact split-KV.
+- It could not hold the guarantee past about 2K tokens anyway. A tiled row's result depends on
+  its pair partner and on the split boundaries, and both move with the step's anchor. On a
+  4,000-token prompt, A alone and A beside another request first differed at token 48.
+  `FRANKENSTEIN_MUSE_TILED_MIN_B=2` reproduces it.
 
-One-row passes stay on the per-token kernel and the B = 1 GEMV. A slot that drafts nothing in a
-fused step (only its last token) is computed as one row of the coop GEMM instead. If that token
-were a near-tie, it could differ from a solo run.
+Past 8K tokens, Muse isn't run-to-run reproducible even on upstream. Two upstream runs of a
+9,000-token prompt first differed at tokens 124–238, so solo streams at that length can't be
+compared between builds.
+
+Checked with the daemon protocol:
+- A cancel after 40 tokens while two others continue.
+- Staggered arrival: a request every 30 tokens, the last a 2K-token prompt that prefills while
+  three slots decode.
+- An early finish: a 32-token request beside two 256-token ones.
+- Temp 0.8 with 3 requests: coherent, distinct streams.
+
+All of these finished correctly.
+
+The prefix-cache "live head" check also keeps a block-size margin now. A speculative step writes up
+to 16 rows past the head, rejected drafts included, and those overwrite the sliding-window ring
+entries just behind the reusable window. Solo steps always did this to the target ring. Fused
+steps now also write every row into the drafter's ring.
 
 ### Knobs and debug switches
 
@@ -794,7 +811,7 @@ were a near-tie, it could differ from a solo run.
 |---|---|
 | `FRANKENSTEIN_MUSE_FUSED_SPEC=0/1` | profile knob: dense passes (upstream) or fused speculation with 2–4 decoding slots |
 | `FRANKENSTEIN_MUSE_FUSED_BLOCK=n` | debug: cap the rows per slot in a fused step at n (default 16 / N) |
-| `FRANKENSTEIN_MUSE_TILED_MIN_B=n` | debug: smallest pass or segment that uses the tiled attention kernels |
+| `FRANKENSTEIN_MUSE_TILED_MIN_B=n` | debug: smallest pass or segment that uses the tiled attention kernels (default 8, as upstream) |
 | `FRANKENSTEIN_MUSE_ROUTE_TRACE=1` | debug: one stderr line per decode step and slot (route, K, accepted, rows) |
 
 With `FRANKENSTEIN_DECODE_PROFILE=1` the daemon logs `[Muse Fused] N steps: rows, tok emitted,

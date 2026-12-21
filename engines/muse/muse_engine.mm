@@ -5499,7 +5499,9 @@ struct MuseEngine {
 
         // Checkpoint A: Live Head (valid if ring never wrapped OR up to 512 tokens behind head thanks to 2560 stride!)
         size_t lcpLive = std::min<size_t>(rawLcp, slot.pos);
-        if (slot.pos > MUSE_SWA_STRIDE && lcpLive + (MUSE_SWA_STRIDE - MUSE_SWA_WIN) < slot.pos) lcpLive = 0;
+        // Speculative steps write up to DF_BLOCK_SIZE rows past pos (rejected drafts included), which
+        // overwrite the ring entries just behind the reusable window: keep that margin out of reach.
+        if (slot.pos > MUSE_SWA_STRIDE && lcpLive + (MUSE_SWA_STRIDE - MUSE_SWA_WIN - DF_BLOCK_SIZE) < slot.pos) lcpLive = 0;
         if (lcpLive > 0 && hasDFlash && !slot.dflashKvValid && (reqToks.size() - lcpLive) < MUSE_SWA_WIN) lcpLive = 0;
 
         // Checkpoint B: Pre-Decode SWA Snapshot (saved at prefill end BEFORE decode overwrites SWA ring!)
@@ -6302,12 +6304,13 @@ struct MuseEngine {
         // Multi-slot decode strategy (profile knob museFusedSpec; FRANKENSTEIN_MUSE_FUSED_SPEC):
         //   off = 4b batched plain decode, on = 4c fused speculation for 2..4 decoding slots.
         const bool fusedSpec = hasDFlash && hw.profile.museFusedSpec;
-        // A slot's draft rows are verified in a 16-row pass when it decodes alone and in a shorter
-        // segment (or a short copy-draft pass) otherwise. With the per-token kernels below 8 rows and
-        // the tiled ones above, the same row's logits would differ in the last bits between the two
-        // and greedy streams could fork at near-ties; with tiled attention for every multi-row pass, a
-        // request's tokens are the same alone or concurrent (only 1-row passes stay per-token).
-        if (fusedSpec) tiledAttnMinB = 2u;
+        // Attention keeps upstream's kernel choice (tiled from tiledAttnMinB = 8 rows, per-token below),
+        // so single-request output is unchanged. A fused segment can therefore round differently from
+        // the same rows in a solo step, and greedy streams may fork at near-ties, as upstream's batched
+        // multi-slot decode already did. (Forcing tiled kernels for all multi-row passes made short
+        // contexts match but changed solo output, and past 8K routed short solo passes through sparse
+        // attention; tiled results also depend on pair/split boundaries past 2K, so it could not
+        // guarantee alone == concurrent anyway.)
         if (const char *e = getenv("FRANKENSTEIN_MUSE_TILED_MIN_B")) tiledAttnMinB = (uint32_t)std::max(1, atoi(e));
         // Fused split of the 16-row verify: slots x block (2 x 8, 3 x 5, 4 x 4). Up to 4 slots; with more
         // than 4 decoding slots the blocks get too short to pay for the drafter, and 4b takes over.
