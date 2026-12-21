@@ -3372,15 +3372,25 @@ kernel void k_qsa_idx_top512_count(device const float* scoresIn  [[buffer(0)]],
 
 // Pass 2: each block sums the counts of the blocks before it (exclusive prefix), ranks its own groups with
 // a threadgroup scan and writes them to fixed slots. Grid identical to pass 1.
+// direct = true (k_qsa_idx_top512_select*): no pass 1; each block recounts the scores of the blocks before it.
+// The host uses that up to 32 blocks (8,192 groups, ~32K tokens), so short contexts keep one dispatch.
 inline void qsa_top512_scatter(device const float* scoresRow, device const uint* blockCntRow, device uint* selOut,
-                               uint nGroups, uint th, uint strictCnt, uint blk,
+                               uint nGroups, uint th, uint strictCnt, uint blk, bool direct,
                                uint tid, uint lane, uint sg,
                                threadgroup uint2* sgTot, threadgroup uint2* sgBase) {
     // Exclusive prefix over earlier blocks (split fields: the tie total can exceed 16 bits at long context).
     uint2 acc = uint2(0u);
-    for (uint j = tid; j < blk; j += 256u) {
-        uint c = blockCntRow[j];
-        acc += uint2(c & 0xFFFFu, c >> 16u);
+    if (direct) {
+        uint end = min(blk * 256u, nGroups);
+        for (uint g = tid; g < end; g += 256u) {
+            uint bin = qsa_top512_bin(scoresRow, g);
+            acc += uint2(bin > th ? 1u : 0u, bin == th ? 1u : 0u);
+        }
+    } else {
+        for (uint j = tid; j < blk; j += 256u) {
+            uint c = blockCntRow[j];
+            acc += uint2(c & 0xFFFFu, c >> 16u);
+        }
     }
     acc = uint2(simd_sum(acc.x), simd_sum(acc.y));
     if (lane == 0u) sgTot[sg] = acc;
@@ -3430,7 +3440,23 @@ kernel void k_qsa_idx_top512_scatter(device const float* scoresIn  [[buffer(0)]]
     threadgroup uint2 sgTot[8], sgBase[8];
     uint bi = tgid.y;
     qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + bi * 512u,
-                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, false,
+                       tid, lane, sg, sgTot, sgBase);
+}
+
+// Single-pass variant (no k_qsa_idx_top512_count before it), for up to 32 blocks.
+kernel void k_qsa_idx_top512_select(device const float* scoresIn  [[buffer(0)]],
+                                    device const uint* metaBuf    [[buffer(1)]], // [B * 4]
+                                    device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
+                                    constant QsaIdxScoreParams& p [[buffer(3)]],
+                                    uint tid  [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg   [[simdgroup_index_in_threadgroup]],
+                                    uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, nullptr, selGroupsOut + bi * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, true,
                        tid, lane, sg, sgTot, sgBase);
 }
 
@@ -4805,7 +4831,7 @@ kernel void k_qsa_idx_score_hist_sb16(device const float* idxQ       [[buffer(0)
     }
 }
 
-// Prefill super-block variant of k_qsa_idx_top512_scatter (pass 1 is k_qsa_idx_top512_count): output rows at tOff + bi.
+// Prefill super-block variants of k_qsa_idx_top512_scatter / _select: output rows at tOff + bi.
 kernel void k_qsa_idx_top512_scatter_sb(device const float* scoresIn  [[buffer(0)]],
                                         device const uint* metaBuf    [[buffer(1)]], // [sbLen * 4]
                                         device uint* selGroupsOut     [[buffer(2)]], // [T * 512]
@@ -4818,7 +4844,22 @@ kernel void k_qsa_idx_top512_scatter_sb(device const float* scoresIn  [[buffer(0
     threadgroup uint2 sgTot[8], sgBase[8];
     uint bi = tgid.y;
     qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + (p.tOff + bi) * 512u,
-                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, false,
+                       tid, lane, sg, sgTot, sgBase);
+}
+
+kernel void k_qsa_idx_top512_select_sb(device const float* scoresIn  [[buffer(0)]],
+                                       device const uint* metaBuf    [[buffer(1)]], // [sbLen * 4]
+                                       device uint* selGroupsOut     [[buffer(2)]], // [T * 512]
+                                       constant QsaIdxSbParams& p    [[buffer(3)]],
+                                       uint tid  [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg   [[simdgroup_index_in_threadgroup]],
+                                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, nullptr, selGroupsOut + (p.tOff + bi) * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, true,
                        tid, lane, sg, sgTot, sgBase);
 }
 
