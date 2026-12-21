@@ -613,8 +613,8 @@ equal to the stock kernels, so greedy output does not change.
 
 Two cases keep the stock kernel. For M ≥ 8192 (Mamba in_proj, LM head) at B ≥ 6, the stock NR=2
 kernels `gemv2_b6..8` round differently from every other GEMV path (up to a few ulp, on a third of
-the outputs of in_proj at B=6), so the line-coalesced kernels cannot reproduce them bit for bit.
-Weights must be 4-byte aligned for the 8-bit kernels
+the outputs of in_proj at B=6), so seg16 and quad cannot reproduce them bit for bit; the opt-in
+`NEM_WIDE_LARGE_B` kernels below do. Weights must be 4-byte aligned for the 8-bit kernels
 (all of this checkpoint's are) and 2-byte aligned for the routed experts, which some shards place at
 2 mod 4: 4-byte loads at such addresses return wrong data on the GPU, so the expert kernels load
 pairs of `ushort`.
@@ -647,9 +647,8 @@ The last row is 16 experts' fc1 rows laid out back to back, the shape of the B=1
 dispatch. At B=8 (each expert seeing several tokens) the 4-bit kernels are compute-bound and both
 reach only 100–134 GB/s. For M ≥ 8192 at B = 6–8 the quad kernel would be much faster than the
 stock NR=2 kernel (LM head at B=7: 2.48 → 1.53 ms; in_proj at B=7: 0.27 → 0.14 ms), but its sums
-differ from it in the last bit on many rows, so it is not used there. Rounding-compatible kernels for
-those cases are the obvious next step, worth roughly 1–2 ms per B = 6–8 verify pass (23 in_proj
-matrices plus the LM head).
+differ from it in the last bit on many rows, so it is not used there. See "Large matrices at B = 6–8"
+below for rounding-compatible kernels.
 
 ### Result: the same token stream, before and after
 
@@ -687,8 +686,9 @@ always, the routed experts (the largest section) see 1–3 tokens per expert eve
 everything is bandwidth-bound, so tensor ops have nothing to gain where it matters. They would also
 change numerics: `matmul2d` needs half operands, and the dequantised 8-bit affine weights (an 8-bit
 code times a bf16 scale plus a bf16 bias, exact in FP32) would be rounded to 11 significant bits, so
-near-tie tokens would flip. The one place they could help is in_proj and the LM head at B = 6–8
-(stock 150–200 GB/s), which is under 10% of verify passes, at the cost of bit-identical output. So
+near-tie tokens would flip. The one place they could have helped is in_proj and the LM head at
+B = 6–8 (stock 150–200 GB/s), at the cost of bit-identical output; `NEM_WIDE_LARGE_B` now covers
+those cases exactly. So
 there is no Nemotron tensor-op metallib, and the READY packet keeps `"tensor_ops":false`, which is
 now what the engine does.
 
@@ -740,6 +740,126 @@ checked on the generated token IDs:
 - B=1 decode (no drafting): identical to the upstream build.
 - `--hw-profile m3-max` (knobs off): byte-identical token IDs to the upstream build for B=1 and the
   refactor prompt, and its decode plan line reads stock kernels.
+
+### Large matrices at B = 6–8 (`NEM_WIDE_LARGE_B`)
+
+Opt-in profile knob, off in every built-in profile (env `FRANKENSTEIN_NEM_WIDE_LARGE_B=1`), forced off
+when `NEM_WIDE_GEMV` is off. It moves Mamba in_proj (10304 rows) and the LM head (131072 rows) at
+B = 6–8 from the stock NR=2 kernels to `k_nem_w8_quadx_b{6,7,8}`.
+
+**Why the stock kernels round differently.** Emulating the stock outputs on the CPU shows that every
+8-bit GEMV path computes the same per-lane terms, two dots per 64-weight group, `d0 = dot(w[0..3],
+x[0..3])` and `d1 = dot(w[4..7], x[4..7])`, each an fma chain over x, y, z, w; they differ only in how
+the two dots go into the accumulator. All other paths add `(acc + d0) + d1`. In `gemv2_b6..8` the
+compiler, under fast math and with 12–16 accumulators per lane, adds `acc + (d0 + d1)` for some tokens:
+tokens 0 and 3 at B=6, every token at B=7, tokens 0 and 4 at B=8. The rest is identical, including the
+`sub8_sum` reduction. (The same register pressure makes those kernels slow, 110–160 GB/s.)
+
+**quadx** keeps the quad layout (whole 128-byte lines per load) and writes the dots and that per-token
+order out explicitly, with `#pragma clang fp reassociate(off)` on those statements, so its outputs are
+bitwise equal to `gemv2_b6..8`. Without the pragma the compiler rewrites `acc + (d0 + d1)` to
+`(acc + d0) + d1` and the outputs match quad instead. It also reads each token's 8 halves of a group
+with one 16-byte load instead of two 8-byte loads; at B = 6–8 these kernels are issue-bound, and that
+is 5–12% faster.
+
+Microbenchmark, weights streamed from DRAM, ms (bit-identical to stock in every case):
+
+| Matrix | B=6 stock → quadx | B=7 | B=8 |
+|---|---|---|---|
+| Mamba in_proj 10304 × 2688 | 0.186 → 0.117 | 0.264 → 0.124 | 0.187 → 0.131 |
+| LM head 131072 × 2688 | 1.86 → 1.35 | 2.47 → 1.46 | 1.95 → 1.61 |
+
+At load the engine compares quadx with the stock kernels on real weights (in_proj, LM head; B = 6–8;
+FP32 outputs). Bit-identical results are logged as such. Because the order reproduced here is
+what this Metal compiler chose for the stock kernels, a different toolchain may differ; then every
+output must be within a relative error of 1e-4 (|quadx − stock| / max(|stock|, RMS of that token's
+outputs); reordering gives ~1e-6, a broken kernel ~1) or the knob is turned off, and the plan line
+says "NOT bit-identical" with the measured error:
+
+```
+[Nemotron HW] NEM_WIDE_LARGE_B self-test: 6 shape x B cases bit-identical to stock (16 ms)
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 at B>=6 quadx, bit-identical) | ...
+```
+
+**Per pass.** Level 2, refactor prompt, forced speculation, `--eagle-k 7` (164 B=8 passes), ms:
+in_proj 4.28 → 3.30, LM head 1.89 → 1.56, whole B=8 pass 28.56 → 27.22. Over the suite below the
+saving is 1.2–1.4 ms per B=8 pass, 1.1–1.7 ms per B=6 pass and 3.7–3.9 ms per B=7 pass (the slowest
+stock kernel).
+
+**End to end.** M5 Pro, `m5-pro` profile, knob off against on, temp 0, 400 tokens, `--sync-ane`,
+forced speculation (`FRANKENSTEIN_NEM_FORCE_SPEC=1`, so both arms produce the same token stream), mean
+of 2 runs, tok/s:
+
+| Prompt | `--eagle-k 7` (B=8 almost every step) | default K: B ≥ 6 passes / steps | default K |
+|---|---|---|---|
+| refactor (1,567 tokens) | 71.0 → 74.1 (+4.2%) | 14 / 199 | 99.7 → 100.3 (+0.7%) |
+| math | 85.3 → 88.9 (+4.2%) | 18 / 184 | 105.4 → 106.2 (+0.8%) |
+| story | 45.2 → 47.1 (+4.1%) | 1 / 293 | 76.9 → 77.0 |
+| 2K context | 45.6 → 47.5 (+4.3%) | 3 / 277 | 78.4 → 78.2 |
+| 5K context | 43.0 → 44.7 (+4.0%) | 7 / 298 | 72.1 → 72.0 |
+| 16K context | 41.1 → 42.8 (+4.3%) | 9 / 288 | 72.7 → 72.8 |
+
+Token IDs were identical with the knob off and on in all 24 runs.
+
+How often B = 6–8 happens in normal use (CLI, adaptive drafting, no forced speculation, 4 runs per
+prompt): only n-gram drafts reach K = 5–7, since EAGLE-3's adaptive K stays at 1–3. B ≥ 6 was 7.6% of
+verify passes on the refactor prompt, 8.9% on math, 1.2–1.3% on the 2K and 5K contexts, 6.1% on the
+16K context (1.6% of all passes, most of its steps are B=1) and 0 on the story. Decode speed in that
+mode: refactor 98.7 → 99.3, math 105.7 → 106.4, 16K context 72.3 → 73.6 tok/s, the others within
+±0.5% (run-to-run noise in this mode is larger than that).
+
+**What a non-exact kernel would have done.** To see how much the bit-exactness matters, the same suite
+was run with plain quad in place of quadx (a local build, not committed; its self-test reports `NOT
+bit-identical: max rel err 1.4e-06`, 44.5% of the large-matrix outputs differ by a few ulp), compared
+with stock, greedy, with `FRANKENSTEIN_NEM_TRACE_TOP2` giving the stock run's top-2 logits at the point
+where the outputs part:
+
+| Prompt | K | First differing token | Same of first 400 | Stock top-2 gap there (logits) | Stock vs B=1 decode, first difference |
+|---|---|---|---|---|---|
+| refactor | 7 | 30 | 35 | 0.004 | 30 |
+| refactor | default | none | 400 | | none |
+| math | 7 | 90 | 103 | 0.013 | 199 |
+| math | default | none | 400 | | 90 |
+| story | 7 | 128 | 132 | 0.050 | 109 |
+| story | default | 128 | 130 | 0.084 | 109 |
+| 2K context | 7 | 15 | 43 | 0.093 | 15 |
+| 2K context | default | 283 | 283 | 0.230 | 229 |
+| 5K context | 7 | 45 | 48 | 0.012 | 45 |
+| 5K context | default | 41 | 42 | 0.129 | 41 |
+| 16K context | 7 | 305 | 306 | 0.351 | 14 |
+| 16K context | default | 197 | 197 | 0.196 | 14 |
+
+- Every flip was at a near-tie: a stock top-2 gap of 0.004–0.35 logits, where the median gap over all
+  tokens is 3.4–13.8 and only 1–7 of the 400 tokens per run have a gap under 0.05. After the first
+  different token the texts continue independently (the "same of first 400" column counts positional
+  matches, so it collapses after a divergence), but both read fine: different word choices ("tempfile"
+  imported or not, "($D$): 405 km" against ": $D = 405$ km", "of ships that passed" against "in a steady,
+  disciplined hand"), same structure, no garbage.
+- Rounding changes in B = 6–8 passes also shift the Mamba state and KV the pass writes, so a later
+  B = 2–3 pass can flip (the default-K story, 2K, 5K and 16K rows).
+- Greedy verification accepts a draft only if it equals the target's argmax for that row, and every
+  emitted token is a target argmax (accepted draft or bonus). A different rounding therefore cannot
+  make the engine accept a "wrong" draft: it can only change which of two near-tied tokens is the
+  argmax, and acceptance follows from that. Output changes are near-tie flips, not acceptance errors.
+- The stock engine already has this property: its greedy output depends on the drafting
+  configuration, because the same position computed at B=1 and at B = 6–8 rounds differently (last
+  column: stock at `--eagle-k 7` or default K against stock B=1 decode parts within 14–229 tokens on
+  most prompts).
+
+**Recommendation for `m5-pro`: on.** On this toolchain quadx is bit-identical to the stock kernels, so
+it changes nothing but speed, which is the same standard `NEM_WIDE_GEMV` was enabled under, and the
+startup check keeps that honest (on a toolchain where it stops being exact the knob still only runs
+within 1e-4 and the plan line says so; set the knob off if exact output across builds matters more
+than ~1 ms per B = 6–8 pass). The gain is small in normal use (+0.5–1.7% on the copy-heavy, math and
+long-context prompts, nothing on prose) and +4% when every step verifies 8 tokens. It is left off in
+the built-in profile pending review.
+
+Not changed: at B = 8 the routed-expert kernels run at 262–265 GB/s inside a real verify pass (each
+distinct expert sees 1–2 tokens on average), close to the ~290 GB/s the machine sustains, so there is
+little left there. The 100–134 GB/s figure above is a microbenchmark with several tokens per expert.
+The mid-sized dense matrices at B = 6–8 (shared expert, out_proj, attention; about 6 ms of a B=8 pass)
+are issue-bound in quad as well; the 16-byte x load changed quad by −4% to +7% on the shared-expert shape and
+was not carried over.
 
 ## End-to-end results (M5 Pro, 64 GB)
 
