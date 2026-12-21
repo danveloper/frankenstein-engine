@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Daemon-mode benchmark for the Frankenstein engines (Muse and Qwen4).
+"""Daemon-mode benchmark for the Frankenstein engines (Muse, Qwen4 and Nemotron).
 
 Starts one engine daemon per configuration (through ./run.sh --headless ... -- --daemon) and
 talks to it over the same stdin/stdout protocol the HUD uses. For each configuration it measures:
@@ -10,8 +10,9 @@ talks to it over the same stdin/stdout protocol the HUD uses. For each configura
   * decode speed   = (generated tokens - 1) / (time of last token - time of first token), greedy.
 
 Every request uses a different variant of its prompt (one token of the system message is
-replaced, so requests share at most a 3-4 token prefix) and Muse runs with
---no-disk-cache, so no prefix or KV cache can hit. Muse also runs with --wait-ane, so the ANE
+replaced, so requests share at most a 3-8 token prefix) and Muse and Nemotron run with
+--no-disk-cache, so no prefix or KV cache can hit. Nemotron has no hardware-profile knobs, so
+for it --set/--configs only change the shared FRANKENSTEIN_* settings it reads (if any). Muse also runs with --wait-ane, so the ANE
 fleet is loaded (and compiled, the first time a tile count is used) before READY.
 
 Prompt token files are generated on first use from this repository's own source text with the
@@ -75,6 +76,15 @@ MODELS = {
         "req_fields": "0.000 0 0",      # temp top_k mtp_k (0 = profile default)
         "variant_pos": 3,               # first token of the system message text: <|im_start|> system \n [x]
         "tag": "Qwen4",
+    },
+    "nemotron": {
+        "bridge": "engines/nemotron/nemotron_tok_bridge.py",
+        "chat_extra": {"enable_thinking": False},
+        "daemon_args": ["--daemon", "--no-disk-cache"],
+        "req_fields": "0.000 0 0",      # temp top_k spec_k (unused: EAGLE-3 / n-gram depth is adaptive)
+        # the system message is empty: <|im_start|> system \n <|im_end|> \n <|im_start|> user \n [x]
+        "variant_pos": 8,
+        "tag": "Nemotron",
     },
 }
 
