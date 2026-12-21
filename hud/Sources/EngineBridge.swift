@@ -121,6 +121,8 @@ final class EngineBridge: @unchecked Sendable {
     private let swapLock = NSLock()
     private var currentModel: FrankensteinModel = .qwen4
     private var currentMaxCtx: UInt32 = 262144
+    /// Context window the running engine was started with (tokens).
+    var maxContext: Int { Int(currentMaxCtx) }
 
     // Per-model tokenizer subprocesses (tiny ~60 MB Python bridges)
     private final class TokProcess {
