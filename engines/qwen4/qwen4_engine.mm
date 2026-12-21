@@ -1456,6 +1456,7 @@ public:
     // Section 24: Qwen4-VL 27-Layer ViT + Interleaved 3D M-RoPE pipelines & weights
     static constexpr uint32_t IM_START_ID    = 248045u;
     static constexpr uint32_t IM_END_ID      = 248046u;
+    static constexpr uint32_t SYSTEM_TOK_ID  = 8678u;   // "system" role token after <|im_start|>
     static constexpr uint32_t IMAGE_PAD_ID   = 248056u;
     static constexpr uint32_t Q4V_MAGIC      = 0x51345631u;
     static constexpr uint32_t VIS_DEPTH      = 27u;
@@ -8651,6 +8652,8 @@ public:
         std::vector<uint32_t> pendingPrompt; // delta tokens left to prefill
         size_t prefillOffset = 0;
         size_t genPromptBoundary = 0;        // exact token index right before trailing <|im_start|>assistant... (Escape-proof preGenSnap!)
+        size_t sysPromptEnd = 0;             // token index right after the leading system turns (0 = none / too short to share)
+        uint64_t sysSnapGenSeen = 0;         // sysSnapGen this slot last looked at (late attach, see attachSharedPrefix)
         bool needMtpBridge = false;          // true if appending onto warm pos > 0 before first delta tok
         bool hasMtpBridgeToken = false;      // true if mid-prefill cancel left MTP KV[pos-1] already populated with mtpBridgeTok
         uint32_t mtpBridgeTok = 0;
@@ -8725,6 +8728,13 @@ public:
         };
         SlotSnapshot snaps[2];
 
+        // Next position where prefill must stop to capture a snapshot (0 = none ahead of `at`).
+        size_t nextSnapBoundary(size_t at) const {
+            size_t b = (genPromptBoundary > at) ? genPromptBoundary : 0;
+            if (sysPromptEnd > at && (b == 0 || sysPromptEnd < b)) b = sysPromptEnd;
+            return b;
+        }
+
         // Section 24: Per-slot Multimodal Vision + 3D M-RoPE + Prefix Cache state
         int32_t mropeDelta = 0;
         std::vector<VisImgSpan> imgSpans;
@@ -8736,6 +8746,23 @@ public:
 
     std::vector<SessionSlot> daemonSlots;
     frank::AdaptiveKController reflexCalib;
+
+    // Shared system-prompt snapshots: the exact state right after a system message (recurrent state + its own
+    // copy of the KV rows), so any slot can start from it however busy or evicted the slot that prefilled it is.
+    // Two entries, because agent clients interleave a main and a helper system prompt. KV buffers are sized to
+    // the prompt they hold (about 7 KB per token at Q4) and allocated on first use.
+    static constexpr size_t SYS_SNAP_MIN = 512, SYS_SNAP_MAX = 32768;
+    struct KvSet { id<MTLBuffer> kQ = nil, kS = nil, vQ = nil, vS = nil, cQ = nil, cS = nil; };
+    struct SysPrefix {
+        SessionSlot::SlotSnapshot snap;
+        KvSet kv[11];            // 10 QSA layers + MTP
+        uint32_t capToks = 0;    // rows per head in kv[]
+        uint64_t lastUsed = 0;
+    };
+    SysPrefix sysPrefixes[2];
+    uint64_t sysSnapGen = 0;     // bumped on every capture
+    uint64_t sysSnapTick = 0;
+    bool useSharedPrefix = true; // FRANKENSTEIN_QWEN_SHARED_PREFIX=0 turns sharing off (same chunking, no reuse)
     int boundSlotIdx = 0;
 
     // Layer-sliced T=1024 interleaved prefill + double-buffered SSD+2xAMX state!
@@ -8786,7 +8813,20 @@ public:
         }
     }
 
+    void allocSnapshotBuffers(SessionSlot::SlotSnapshot &sp) {
+        auto mkPriv = [&](size_t bytes) { return [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate]; };
+        sp.hyper0  = mkPriv(HC_HIDDEN * 4);
+        sp.pleConv = mkPriv(9 * HC_HIDDEN * 4);
+        for (int i = 0; i < 30; i++) {
+            sp.dnConv[i] = mkPriv(3 * 8192 * 4);
+            sp.dnRec[i]  = mkPriv(32 * 128 * 128 * 4);
+        }
+        for (int i = 0; i < 10; i++) sp.qsaTail[i] = mkPriv(4 * 128 * 4);
+        if (useMtp) sp.mtpQsaTail = mkPriv(4 * 128 * 4);
+    }
+
     void initDaemonSlots(uint32_t numSlots) {
+        if (const char *e = getenv("FRANKENSTEIN_QWEN_SHARED_PREFIX")) useSharedPrefix = atoi(e) != 0;
         daemonSlots.clear();
         daemonSlots.resize(numSlots);
         auto mkSh   = [&](size_t bytes) { return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared]; };
@@ -8804,17 +8844,7 @@ public:
             sl.slotIdx = (int)s;
             sl.bSavedHyper0     = mkPriv(HC_HIDDEN * 4);
             sl.bPrevAcceptHyper = mkPriv(HC_HIDDEN * 4);
-            for (int k = 0; k < 2; k++) {
-                auto &sp = sl.snaps[k];
-                sp.hyper0  = mkPriv(HC_HIDDEN * 4);
-                sp.pleConv = mkPriv(9 * HC_HIDDEN * 4);
-                for (int i = 0; i < 30; i++) {
-                    sp.dnConv[i] = mkPriv(3 * 8192 * 4);
-                    sp.dnRec[i]  = mkPriv(32 * 128 * 128 * 4);
-                }
-                for (int i = 0; i < 10; i++) sp.qsaTail[i] = mkPriv(4 * 128 * 4);
-                if (useMtp) sp.mtpQsaTail = mkPriv(4 * 128 * 4);
-            }
+            for (int k = 0; k < 2; k++) allocSnapshotBuffers(sl.snaps[k]);
 
             if (s == 0) {
                 sl.bPleConvHist = bPleConvHist;
@@ -8943,12 +8973,13 @@ public:
 
     // 0.15ms GPU blit: save current recurrent/tail/hyper state of slot `idx` into snaps[snapIdx]!
     // snapIdx=0: preGenSnap (right before trailing <|im_start|>assistant...), snapIdx=1: preDecodeSnap (end of prefill)
-    void saveSlotSnapshot(int idx, int snapIdx = 1) {
+    void saveSlotSnapshot(int idx, int snapIdx = 1) { saveSnapshotInto(idx, daemonSlots[idx].snaps[snapIdx & 1]); }
+
+    void saveSnapshotInto(int idx, SessionSlot::SlotSnapshot &sp) {
         bindSlot(idx);
         workInterval.leave();
         if (dnReplayKeep > 0u) flushDeferredDeltaNet();
         auto &sl = daemonSlots[idx];
-        auto &sp = sl.snaps[snapIdx & 1];
         uint32_t s = sl.activeStateSlot;
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -8994,9 +9025,148 @@ public:
 
     // 0.15ms GPU blit: bit-exact restore of snaps[snapIdx] (QSA KV/CompK [0..sp.pos-1] already intact!)
     void restoreSlotSnapshot(int idx, int snapIdx = 1) {
+        auto &sl = daemonSlots[idx];
+        restoreSnapshotFrom(idx, sl.snaps[snapIdx & 1]);
+        // Prefill from here overwrites the KV rows a longer snapshot of the old branch still points at.
+        auto &other = sl.snaps[(snapIdx & 1) ^ 1];
+        if (other.hasSnap && other.pos > sl.pos) other.hasSnap = false;
+    }
+
+    // Per-layer KV + QSA index buffers of a slot (10 QSA layers, then MTP).
+    void slotKvSets(const SessionSlot &sl, KvSet out[11]) const {
+        for (int i = 0; i < 10; i++) out[i] = { sl.bKCacheQ[i], sl.bKCacheS[i], sl.bVCacheQ[i], sl.bVCacheS[i], sl.bQsaCompKQ[i], sl.bQsaCompKS[i] };
+        if (useMtp) out[10] = { sl.bMtpKCacheQ, sl.bMtpKCacheS, sl.bMtpVCacheQ, sl.bMtpVCacheS, sl.bMtpQsaCompKQ, sl.bMtpQsaCompKS };
+    }
+
+    // Copy the first nTok KV rows and their QSA index groups. KV is [2 heads][stride rows], so each head is one
+    // region; the index is [groups] (4 tokens each). Same layout as saveContextCheckpoint's writeQsaLayer.
+    void encodeKvPrefixCopy(id<MTLBlitCommandEncoder> bl, const KvSet src[11], size_t srcStride,
+                            const KvSet dst[11], size_t dstStride, size_t nTok) const {
+        const size_t tokQ = (kvQuant == 0u) ? 512 : (kvQuant == 1u ? 256 : 128);
+        const size_t tokS = (kvQuant == 0u) ? 0 : 16;
+        const size_t nG = (nTok + 3) / 4;
+        for (int i = 0; i < (useMtp ? 11 : 10); i++) {
+            for (size_t h = 0; h < 2; h++) {
+                [bl copyFromBuffer:src[i].kQ sourceOffset:h * srcStride * tokQ toBuffer:dst[i].kQ destinationOffset:h * dstStride * tokQ size:nTok * tokQ];
+                [bl copyFromBuffer:src[i].vQ sourceOffset:h * srcStride * tokQ toBuffer:dst[i].vQ destinationOffset:h * dstStride * tokQ size:nTok * tokQ];
+                if (tokS == 0) continue;
+                [bl copyFromBuffer:src[i].kS sourceOffset:h * srcStride * tokS toBuffer:dst[i].kS destinationOffset:h * dstStride * tokS size:nTok * tokS];
+                [bl copyFromBuffer:src[i].vS sourceOffset:h * srcStride * tokS toBuffer:dst[i].vS destinationOffset:h * dstStride * tokS size:nTok * tokS];
+            }
+            [bl copyFromBuffer:src[i].cQ sourceOffset:0 toBuffer:dst[i].cQ destinationOffset:0 size:nG * 128];
+            [bl copyFromBuffer:src[i].cS sourceOffset:0 toBuffer:dst[i].cS destinationOffset:0 size:nG * 8];
+        }
+    }
+
+    double copyKvPrefix(const KvSet src[11], size_t srcStride, const KvSet dst[11], size_t dstStride, size_t nTok) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        encodeKvPrefixCopy(bl, src, srcStride, dst, dstStride, nTok);
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    // End of the leading system turns, or 0 when there is nothing worth sharing (or an image sits inside them).
+    // There can be several: the chat template puts its own short system turn before the caller's.
+    static size_t findSystemPromptEnd(const std::vector<uint32_t> &toks, size_t firstImgTok) {
+        const size_t lim = std::min(toks.size(), SYS_SNAP_MAX + 1); // the prompt must go on after `end`
+        size_t end = 0, at = 0;
+        while (at + 1 < lim && toks[at] == IM_START_ID && toks[at + 1] == SYSTEM_TOK_ID) {
+            size_t i = at + 2;
+            while (i < lim && toks[i] != IM_END_ID) i++;
+            if (i + 1 >= lim) break;
+            end = i + 1;
+            at = end;
+            while (at < lim && at < end + 2 && toks[at] != IM_START_ID) at++; // newline between turns
+        }
+        return (end >= SYS_SNAP_MIN && end <= firstImgTok) ? end : 0;
+    }
+
+    // Slot `idx` just finished prefilling exactly its system prompt: keep a copy for other requests.
+    void captureSysPrefix(int idx) {
+        auto &sl = daemonSlots[idx];
+        if (!useSharedPrefix || (useMtp && !sl.mtpSynced)) return;
+        for (auto &sp : sysPrefixes) {
+            if (sp.snap.hasSnap && sp.snap.tokens == sl.tokens) { sp.lastUsed = ++sysSnapTick; return; }
+        }
+        SysPrefix &sp = !sysPrefixes[0].snap.hasSnap ? sysPrefixes[0]
+                      : !sysPrefixes[1].snap.hasSnap ? sysPrefixes[1]
+                      : (sysPrefixes[0].lastUsed <= sysPrefixes[1].lastUsed ? sysPrefixes[0] : sysPrefixes[1]);
+        if (sp.snap.hyper0 == nil) allocSnapshotBuffers(sp.snap);
+        sp.snap.hasSnap = false;
+        if (sp.capToks < sl.pos || sp.capToks > 2u * sl.pos + 4096u) {
+            uint32_t cap = (sl.pos + 1023u) & ~1023u;
+            auto mk = [&](size_t b) { return [dev newBufferWithLength:b options:MTLResourceStorageModePrivate]; };
+            const size_t tokQ = (kvQuant == 0u) ? 512 : (kvQuant == 1u ? 256 : 128);
+            const size_t sB = (kvQuant == 0u) ? 64 : (size_t)2 * cap * 16;
+            for (int i = 0; i < (useMtp ? 11 : 10); i++) {
+                sp.kv[i] = { mk((size_t)2 * cap * tokQ), mk(sB), mk((size_t)2 * cap * tokQ), mk(sB), mk((size_t)cap / 4 * 128), mk((size_t)cap / 4 * 8) };
+            }
+            sp.capToks = cap;
+        }
+        saveSnapshotInto(idx, sp.snap);
+        KvSet src[11];
+        slotKvSets(sl, src);
+        double ms = copyKvPrefix(src, maxSeq, sp.kv, sp.capToks, sl.pos);
+        sp.lastUsed = ++sysSnapTick;
+        sysSnapGen++;
+        std::cerr << "[Qwen4 SysSnap] Captured " << sl.pos << "-token system prompt from slot " << idx << " in "
+                  << std::fixed << std::setprecision(2) << ms << " ms\n";
+    }
+
+    // Longest shared system prompt that is a strict prefix of `prompt` (nullptr = none).
+    SysPrefix *matchSysPrefix(const std::vector<uint32_t> &prompt, size_t sysEnd) {
+        if (!useSharedPrefix || sysEnd == 0) return nullptr;
+        for (auto &sp : sysPrefixes) {
+            if (sp.snap.hasSnap && sp.snap.pos == sysEnd && sysEnd < prompt.size() &&
+                std::equal(sp.snap.tokens.begin(), sp.snap.tokens.end(), prompt.begin())) return &sp;
+        }
+        return nullptr;
+    }
+
+    double loadSysPrefix(int dst, SysPrefix &sp) {
+        KvSet d[11];
+        slotKvSets(daemonSlots[dst], d);
+        double ms = copyKvPrefix(sp.kv, sp.capToks, d, maxSeq, sp.snap.pos);
+        restoreSnapshotFrom(dst, sp.snap);
+        sp.lastUsed = ++sysSnapTick;
+        return ms;
+    }
+
+    // A request admitted before the system prompt it shares was captured (agents started together) picks the
+    // snapshot up here, before its first own chunk past what it already has. Returns the tokens saved.
+    uint32_t attachSharedPrefix(int idx) {
+        auto &sl = daemonSlots[idx];
+        if (sl.sysSnapGenSeen == sysSnapGen || (size_t)sl.pos >= sl.sysPromptEnd || curChunk.slotIdx == idx) return 0;
+        sl.sysSnapGenSeen = sysSnapGen;
+        std::vector<uint32_t> full(sl.tokens);
+        full.insert(full.end(), sl.pendingPrompt.begin() + sl.prefillOffset, sl.pendingPrompt.end());
+        SysPrefix *sp = matchSysPrefix(full, sl.sysPromptEnd);
+        if (!sp) return 0;
+        abortActivePrefillChunkForSlot(idx);
+        uint32_t had = sl.pos;
+        auto imgSpans = sl.imgSpans;
+        int32_t mropeDelta = sl.mropeDelta;
+        double ms = loadSysPrefix(idx, *sp);
+        recordDraftTokens(full.data(), sl.pos);
+        sl.imgSpans = std::move(imgSpans);
+        sl.mropeDelta = mropeDelta; curRopeDelta = mropeDelta;
+        sl.pendingPrompt.assign(full.begin() + sl.pos, full.end());
+        sl.prefillOffset = 0;
+        sl.cachedPrefixToks += (int)(sl.pos - had);
+        sl.hasMtpBridgeToken = false;
+        sl.needMtpBridge = sl.mtpSynced;
+        std::cerr << "[Qwen4 SysSnap] Slot " << idx << " attached to the shared system prompt while queued ("
+                  << sl.pos << " tokens, " << std::fixed << std::setprecision(2) << ms << " ms)\n";
+        return sl.pos - had;
+    }
+
+    void restoreSnapshotFrom(int idx, const SessionSlot::SlotSnapshot &sp) {
         bindSlot(idx);
         auto &sl = daemonSlots[idx];
-        const auto &sp = sl.snaps[snapIdx & 1];
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
         [bl copyFromBuffer:sp.pleConv sourceOffset:0 toBuffer:sl.bPleConvHist destinationOffset:0 size:9 * HC_HIDDEN * 4];
@@ -9320,11 +9490,10 @@ public:
         }
 
         uint32_t T = (uint32_t)std::min<size_t>(maxChunkT, rem);
-        if (sl.genPromptBoundary > (size_t)sl.pos && (size_t)sl.pos + T > sl.genPromptBoundary) {
-            T = (uint32_t)(sl.genPromptBoundary - (size_t)sl.pos);
-        }
+        const size_t snapAt = sl.nextSnapBoundary(sl.pos);
+        if (snapAt > 0 && (size_t)sl.pos + T > snapAt) T = (uint32_t)(snapAt - (size_t)sl.pos);
         bool isLast = (sl.prefillOffset + T == totalDelta);
-        bool stopForSnap = !isLast && (sl.genPromptBoundary > 0) && ((size_t)sl.pos + T == sl.genPromptBoundary);
+        bool stopForSnap = !isLast && snapAt > 0 && ((size_t)sl.pos + T == snapAt);
         const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
         if (outChunkT) *outChunkT = T;
 
@@ -9413,9 +9582,8 @@ public:
                     size_t nxtOff = sl.prefillOffset + T;
                     uint32_t nxtT = (uint32_t)std::min<size_t>(maxChunkT, totalDelta - nxtOff);
                     size_t nxtPos = (size_t)sl.pos + T;
-                    if (sl.genPromptBoundary > nxtPos && nxtPos + nxtT > sl.genPromptBoundary) {
-                        nxtT = (uint32_t)(sl.genPromptBoundary - nxtPos);
-                    }
+                    const size_t nxtSnap = sl.nextSnapBoundary(nxtPos);
+                    if (nxtSnap > 0 && nxtPos + nxtT > nxtSnap) nxtT = (uint32_t)(nxtSnap - nxtPos);
                     if (nxtT >= 128u) {
                         uint32_t nxtBuf = pleSlot ^ 1u;
                         ngramHist0 = postCurH0; ngramHist1 = postCurH1; ngramSegPos = postCurSeg;
@@ -11461,6 +11629,25 @@ public:
                         }
                     }
                 }
+                // A longer match elsewhere: the shared system prompt, or a snapshot of ANY other slot (busy ones
+                // too: the KV rows below a snapshot never change while its slot runs on). Copied into a free slot.
+                const size_t sysEnd = findSystemPromptEnd(promptIds, reqImgSpans.empty() ? SIZE_MAX : reqImgSpans[0].firstTok);
+                SysPrefix *shSys = matchSysPrefix(promptIds, sysEnd);
+                if (shSys && shSys->snap.pos <= bestReuse) shSys = nullptr;
+                int shSlot = -1, shSnap = 1;
+                size_t shReuse = shSys ? (size_t)shSys->snap.pos : bestReuse;
+                for (int s = 0; useSharedPrefix && s < (int)daemonSlots.size(); s++) {
+                    const auto &sl = daemonSlots[s];
+                    if (!sl.active) continue; // idle slots were matched above and are rewound in place
+                    for (int k = 1; k >= 0; k--) {
+                        const auto &sp = sl.snaps[k];
+                        if (!sp.hasSnap || sp.pos < SYS_SNAP_MIN || sp.pos <= shReuse || sp.pos >= promptIds.size() || sp.pos > sl.pos) continue;
+                        if (lcpLen(promptIds, sp.tokens, sp.pos) != sp.pos || lcpLen(sl.tokens, sp.tokens, sp.pos) != sp.pos) continue;
+                        if (!imgSpansMatchPrefix(sp.imgSpans, sp.pos)) continue;
+                        shSlot = s; shSnap = k; shReuse = sp.pos; shSys = nullptr;
+                    }
+                }
+                if (shSys || shSlot >= 0) { bestSlot = -1; bestMode = 3; bestReuse = shReuse; }
                 if (bestSlot < 0) {
                     // Prefer an empty slot first, otherwise LRU idle slot!
                     uint64_t oldest = UINT64_MAX;
@@ -11511,6 +11698,8 @@ public:
                 sl.generated = 0;
                 sl.totalPromptToks = (int)promptIds.size();
                 sl.genPromptBoundary = reqGenBoundary;
+                sl.sysPromptEnd = sysEnd;
+                sl.sysSnapGenSeen = sysSnapGen;
                 sl.reqDrafted = 0; sl.reqAccepted = 0; sl.reqCycles = 0; sl.reqMtpGenToks = 0;
                 sl.prevNumAccept = 0;
                 sl.reqPfMs = 0.0; sl.reqPfTps = 0.0;
@@ -11561,6 +11750,35 @@ public:
                               << (bestSnapIdx == 0 ? "preGenSnap(Escape-proof)" : "preDecodeSnap")
                               << " -> reused " << bestReuse << "/" << sl.totalPromptToks << " tokens ("
                               << std::fixed << std::setprecision(1) << (100.0 * bestReuse / std::max(1, sl.totalPromptToks)) << "%)\n";
+                } else if (bestMode == 3) {
+                    // SHARED PREFIX: copy KV rows + recurrent state into this slot, prefill only what follows.
+                    abortActivePrefillChunkForSlot(bestSlot);
+                    bindSlot(bestSlot);
+                    resetDraftShortlist();
+                    sl.snaps[0].hasSnap = false; sl.snaps[0].imgSpans.clear();
+                    sl.snaps[1].hasSnap = false; sl.snaps[1].imgSpans.clear();
+                    double ms = 0.0;
+                    if (shSys) {
+                        ms = loadSysPrefix(bestSlot, *shSys);
+                    } else {
+                        KvSet srcKv[11], dstKv[11];
+                        slotKvSets(daemonSlots[shSlot], srcKv);
+                        slotKvSets(sl, dstKv);
+                        ms = copyKvPrefix(srcKv, maxSeq, dstKv, maxSeq, bestReuse);
+                        restoreSnapshotFrom(bestSlot, daemonSlots[shSlot].snaps[shSnap]);
+                    }
+                    recordDraftTokens(promptIds.data(), bestReuse); // as a cold prefill of these tokens would
+                    sl.cachedPrefixToks = (int)bestReuse;
+                    cumCachedToks += bestReuse;
+                    sl.pendingPrompt.assign(promptIds.begin() + bestReuse, promptIds.end());
+                    sl.prefillOffset = 0;
+                    if (sl.hasMtpBridgeToken && sl.pendingPrompt[0] != sl.mtpBridgeTok) sl.mtpSynced = false;
+                    sl.needMtpBridge = !sl.hasMtpBridgeToken && sl.mtpSynced;
+                    sl.hasMtpBridgeToken = false;
+                    std::cerr << "[Qwen4 Cache] Slot " << bestSlot << " <- "
+                              << (shSys ? std::string("shared system prompt") : "slot " + std::to_string(shSlot))
+                              << ": reused " << bestReuse << "/" << sl.totalPromptToks << " tokens (KV copy "
+                              << std::fixed << std::setprecision(2) << ms << " ms)\n";
                 } else {
                     // Cold start on this slot
                     abortActivePrefillChunkForSlot(bestSlot);
@@ -11683,6 +11901,7 @@ public:
             for (int s = 0; s < nSlots; s++) {
                 if (!daemonSlots[s].active) continue;
                 if (daemonSlots[s].isPrefilling) {
+                    cumCachedToks += attachSharedPrefix(s);
                     size_t rem = daemonSlots[s].pendingPrompt.size() - daemonSlots[s].prefillOffset;
                     if (rem < 128u && daemonSlots[s].visEmbBuf == nil && daemonSlots[s].promptPosTHW.empty() && rem < bestTinyRem) {
                         bestTinyRem = rem;
@@ -11762,6 +11981,9 @@ public:
                 double tmuGops = (chWallMs > 0.1) ? (((fullChunkT >= 128u ? 4.0 : 90.0) * lFrac) / (chWallMs * 1e-3)) : 0.0;
                 emitTelem(nDec > 0 ? "FUSED" : "PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
 
+                if (chunkFinished && sl.sysPromptEnd > 0 && (size_t)sl.pos == sl.sysPromptEnd && sl.prefillOffset < sl.pendingPrompt.size()) {
+                    captureSysPrefix(activePrefillSlot);
+                }
                 if (chunkFinished && sl.genPromptBoundary > 0 && (size_t)sl.pos == sl.genPromptBoundary && sl.prefillOffset < sl.pendingPrompt.size()) {
                     // Landed cleanly right before trailing <|im_start|>assistant... -> capture Escape-proof preGenSnap (0.15ms)!
                     saveSlotSnapshot(activePrefillSlot, 0);

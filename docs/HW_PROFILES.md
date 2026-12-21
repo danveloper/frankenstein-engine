@@ -821,6 +821,42 @@ ms per step` every 64 fused steps.
 GEMM kernels and was not measured here. To try it there, set `FRANKENSTEIN_MUSE_FUSED_SPEC=1` and
 compare aggregate throughput with 2–4 concurrent requests.
 
+## Shared system prompts across requests
+
+Agents of one client usually send the same system prompt (instructions and tool definitions) with
+different tasks. The daemons keep the state at the end of that prompt and start other requests from it.
+
+- **Qwen4** could only reuse the whole saved state of an idle slot, so a second agent prefilled the
+  system prompt again. It now keeps up to two system-prompt snapshots of 512 to 32,768 tokens
+  (recurrent state plus a copy of the KV rows and QSA index), and can also copy a snapshot of a slot
+  that is still busy. `FRANKENSTEIN_QWEN_SHARED_PREFIX=0` turns the reuse off.
+- **Muse and Nemotron** already had one snapshot each, of up to 16,384 tokens.
+- **All three:** agents started together were admitted before the first of them had captured the
+  snapshot, and each prefilled everything. Queued requests now pick it up as soon as it exists.
+
+Time to first token on M5 Pro, one run each, upstream `e2dac70` against this change. System prompt
+plus a one-line task, fresh daemon:
+
+| Case | Engine | Prompt | Before | After |
+|---|---|---|---|---|
+| Second agent, after the first finished | Qwen4 | 8,014 | 10.03 s | **0.17 s** |
+| | Qwen4 | 20,342 | 26.26 s | **0.16 s** |
+| Three more at once, slowest | Qwen4 | 8,014 | 30.93 s | **0.70 s** |
+| | Qwen4 | 20,342 | 79.51 s | **0.71 s** |
+| Four at once with nothing cached, slowest | Qwen4 | 8,014 | 41.55 s | **11.02 s** |
+| | Muse | 7,990 | 78.31 s | **18.77 s** |
+| | Nemotron | 7,987 | 45.57 s | **12.05 s** |
+
+The first agent still pays the full prefill. The Qwen4 footprint goes from 26.5 to 26.6 GB with an 8K
+system prompt and to 26.7 GB with a 20K one.
+
+`tests/test_shared_prefix.py` compares requests that start from copied state with cold runs. Qwen4 is
+identical token by token (Q4 and FP16 KV, draft length pinned), including after a cancel during the
+shared prefill and after eviction. On Nemotron a request restored from the snapshot can leave the cold
+stream at a near-tie; upstream's restore does the same at the same token. On Muse the draft length
+depends on measured step times. For those two, the test checks that attaching while queued gives the
+same tokens as restoring at admission.
+
 ## Nemotron decode: where a speculative step goes
 
 Nemotron Cascade-3 (52 layers: 23 Mamba-2, 23 MoE with 128 experts and top-6, 6 attention) decodes
