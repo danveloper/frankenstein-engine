@@ -683,6 +683,7 @@ scripts/bench.py --model muse                                      # the profile
 scripts/bench.py --model muse --set MUSE_ANE_FFN_TILES=6 --reps 3 --long 16k
 scripts/bench.py --model muse --configs '[{}, {"MUSE_TWO_STEP": 0}]' --clean-env --hw-profile-file none
 scripts/bench.py --model muse --parity --set MUSE_TENSOR_OPS=0      # plus the --test-parity top-5
+scripts/bench.py --model nemotron --long 16k                       # Nemotron (no profile knobs)
 ```
 
 It prints one JSON line per configuration and a summary table.
