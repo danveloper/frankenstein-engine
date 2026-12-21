@@ -1841,7 +1841,8 @@ public:
 
     bool init(const std::string &weightsDir, const std::string &metallibPath, bool enableFastQ8, bool enableFastQ4, bool enableNgram,
               bool enableMtp = false, bool enableAmx = false, bool enableAne = false, bool enableRtQsa = false,
-              uint32_t reqMaxCtx = 4096, uint32_t reqKvQuant = 0, uint32_t reqChunkSize = 256, bool enableRtIndexer = false) {
+              uint32_t reqMaxCtx = 4096, uint32_t reqKvQuant = 0, uint32_t reqChunkSize = 256, bool enableRtIndexer = false,
+              bool allowAutoMetalDiscovery = true) {
         fastQ8 = enableFastQ8 || enableFastQ4;
         fastQ4 = enableFastQ4;
         useMtp = enableMtp;
@@ -1862,8 +1863,53 @@ public:
         chPleWorker = dispatch_queue_create("qwen4.ple.prefetch", DISPATCH_QUEUE_SERIAL);
 
         NSError *err = nil;
-        lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]] error:&err];
-        if (!lib) { std::cerr << "Failed to load metallib: " << [[err localizedDescription] UTF8String] << "\n"; return false; }
+        auto loadMetalSource = [&](const std::string &srcPath) -> id<MTLLibrary> {
+            NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:srcPath.c_str()]
+                                                      encoding:NSUTF8StringEncoding error:&err];
+            if (!src) return nil;
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            return [dev newLibraryWithSource:src options:opts error:&err];
+        };
+        auto fileMtime = [](const std::string &p) -> time_t {
+            struct stat st{};
+            return (stat(p.c_str(), &st) == 0) ? st.st_mtime : 0;
+        };
+        // Pick kernel artifact:
+        // - Explicit non-default override: load the exact requested .metal or .metallib (no sibling/repo override).
+        // - Default artifact path (omitted or launcher-supplied default): pick the newest among .metallib, sibling .metal, and repo .metal.
+        std::string metalSrcCandidate;
+        if (metallibPath.size() >= 6 && metallibPath.substr(metallibPath.size() - 6) == ".metal") {
+            metalSrcCandidate = metallibPath;
+        } else if (allowAutoMetalDiscovery) {
+            std::string sib = metallibPath;
+            size_t dot = sib.rfind(".metallib");
+            if (dot != std::string::npos) sib.replace(dot, 9, ".metal");
+            time_t libT = fileMtime(metallibPath);
+            time_t sibT = (dot != std::string::npos) ? fileMtime(sib) : 0;
+            time_t bestT = libT;
+            if (sibT > bestT) { bestT = sibT; metalSrcCandidate = sib; }
+            size_t sl = metallibPath.rfind('/');
+            std::string dir = (sl != std::string::npos) ? metallibPath.substr(0, sl) : ".";
+            std::string repoSrc = dir + "/../engines/qwen4/qwen4_kernels.metal";
+            time_t repoT = fileMtime(repoSrc);
+            if (repoT > bestT) { bestT = repoT; metalSrcCandidate = repoSrc; }
+        }
+        if (!metalSrcCandidate.empty()) {
+            auto tMetal0 = std::chrono::high_resolution_clock::now();
+            if (daemonMode) std::cout << "BOOT 12 COMPILING_METAL_SHADERS\n" << std::flush;
+            std::cerr << "[Qwen4] Compiling Metal kernels from source (" << metalSrcCandidate << ")...\n";
+            lib = loadMetalSource(metalSrcCandidate);
+            if (!lib) { std::cerr << "Failed to compile Metal source (" << metalSrcCandidate << "): " << [[err localizedDescription] UTF8String] << "\n"; return false; }
+            double metalMs = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tMetal0).count();
+            std::cerr << "[Qwen4] Compiled Metal kernels from source in " << std::fixed << std::setprecision(0) << metalMs << " ms.\n";
+        } else {
+            lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]] error:&err];
+            if (!lib) { std::cerr << "Failed to load metallib: " << [[err localizedDescription] UTF8String] << "\n"; return false; }
+        }
+        if (![lib newFunctionWithName:@"k_qwen4_abi_v6"]) {
+            std::cerr << "Error: Metal kernel library is incompatible/stale (missing k_qwen4_abi_v6). Rebuild with ./scripts/build.sh qwen4.\n";
+            return false;
+        }
 
         auto mk = [&](NSString *name) -> id<MTLComputePipelineState> {
             id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -13122,7 +13168,9 @@ int main(int argc, char **argv) {
         const char *envWeightsDir = getenv("QWEN4_WEIGHTS");
         std::string modelsRoot = (envModelsRoot && envModelsRoot[0]) ? std::string(envModelsRoot) : (exeDir + "/../models");
         std::string weightsDir = (envWeightsDir && envWeightsDir[0]) ? std::string(envWeightsDir) : (modelsRoot + "/Qwen4-35B-A3B-MXFP4xFP8");
-        std::string metallib   = exeDir + "/qwen4_kernels.metallib";
+        const std::string defaultMetallib = exeDir + "/qwen4_kernels.metallib";
+        std::string metallib   = defaultMetallib;
+        bool metallibGiven = false;
         bool fastQ8 = false;
         bool fastQ4 = false;
         bool useNgram = true;
@@ -13170,7 +13218,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; i++) {
             std::string a = argv[i];
             if (a == "--weights" && i + 1 < argc) weightsDir = argv[++i];
-            else if (a == "--metallib" && i + 1 < argc) metallib = argv[++i];
+            else if (a == "--metallib" && i + 1 < argc) { metallib = argv[++i]; metallibGiven = true; }
             else if (a == "--fast-q8") fastQ8 = true;
             else if (a == "--fast-q4") fastQ4 = true;
             else if (a == "--no-ngram") useNgram = false;
@@ -13320,7 +13368,20 @@ int main(int argc, char **argv) {
         eng.useDraftShortlist = useDraftShortlistFlag;
         eng.useDeferredDn     = useDeferredDnFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
-        if (!eng.init(weightsDir, metallib, fastQ8, fastQ4, useNgram, useMtp, useAmx, useAne, useRtQsa, reqMaxCtx, (uint32_t)reqKvQuant, reqChunkSize, useRtIndexer)) return 1;
+        auto isSameArtifactPath = [](const std::string &a, const std::string &b) -> bool {
+            if (a == b) return true;
+            auto splitNorm = [](const std::string &p) -> std::pair<std::string, std::string> {
+                size_t sl = p.rfind('/');
+                std::string d = (sl != std::string::npos) ? p.substr(0, sl) : ".";
+                std::string f = (sl != std::string::npos) ? p.substr(sl + 1) : p;
+                char resolved[PATH_MAX];
+                if (realpath(d.c_str(), resolved)) d = resolved;
+                return { d, f };
+            };
+            return splitNorm(a) == splitNorm(b);
+        };
+        bool allowAutoMetalDiscovery = !metallibGiven || isSameArtifactPath(metallib, defaultMetallib);
+        if (!eng.init(weightsDir, metallib, fastQ8, fastQ4, useNgram, useMtp, useAmx, useAne, useRtQsa, reqMaxCtx, (uint32_t)reqKvQuant, reqChunkSize, useRtIndexer, allowAutoMetalDiscovery)) return 1;
         if (!steerPath.empty()) {
             if (!eng.loadSteerFile(steerPath)) return 1;
             if (steerLayersGiven) eng.setSteerLayerRange(reqSteerLo, reqSteerHi);
