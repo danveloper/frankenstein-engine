@@ -114,6 +114,7 @@ struct HwProfile {
     uint32_t qwenMtpK         = 3;     // default MTP draft depth (daemon + CLI)
     bool     qwenAne          = true;  // --frankenstein enables the ANE fleet
     bool     qwenAmx          = true;  // --frankenstein enables the AMX PLE offload
+    bool     qwenAluGemv      = false; // B=1..4 MXFP4 dense + Q4 LM head GEMVs: ALU dequant, 4 rows/SIMD group (bit-identical; startup self-test)
 
     // Human-readable fabric labels for telemetry / HUD.
     std::string gpuLabel() const { return std::to_string(gpuCoresHint) + "c-Metal-GPU"; }
@@ -158,6 +159,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
         p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
+        p.qwenAluGemv     = true;   // 4-bit dense GEMVs 125-170 -> 170-295 GB/s in decode / MTP verify (HW_PROFILES.md, "Qwen4 decode")
         v.push_back(p);
     }
     return v;
@@ -278,6 +280,7 @@ inline const std::vector<KnobDef> &knobTable() {
         {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
         {"QWEN_ANE",            KnobKind::Bool, nullptr, &HwProfile::qwenAne},
         {"QWEN_AMX",            KnobKind::Bool, nullptr, &HwProfile::qwenAmx},
+        {"QWEN_ALU_GEMV",       KnobKind::Bool, nullptr, &HwProfile::qwenAluGemv},
         {"GPU_PEAK_TFLOPS",     KnobKind::F64,  nullptr, nullptr, &HwProfile::gpuPeakTflops},
         {"MEM_BW_GBS",          KnobKind::F64,  nullptr, nullptr, &HwProfile::memBwGBs},
     };
@@ -380,6 +383,7 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     // Untuned chips keep the stock Nemotron decode kernels (the wide ones were only measured on M5 Pro).
     p.nemWideGemv = false;
     p.nemWideMoe  = false;
+    p.qwenAluGemv = false; // likewise the Qwen4 ALU-dequant decode GEMVs
     return p;
 }
 

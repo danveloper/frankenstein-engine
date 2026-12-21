@@ -8715,3 +8715,226 @@ kernel void k_scatter_vision_repeat4(device const float* visEmb [[buffer(0)]],
         xChunk[base + (ulong)s * p.H + d] = v;
     }
 }
+
+// ============================================================================
+// 4-row ALU-dequant GEMVs for B = 1..4 decode / MTP-verify passes (profile knob QWEN_ALU_GEMV).
+//
+// Drop-in replacements for k_mxfp4_gemv_b, k_mxfp4_gemv_hc_inject_b, k_mxfp4_gemv_conv_silu_b and
+// k_q4_gemv_b (same buffers and params; grid = ceil(M / 32) threadgroups of 256 threads instead of
+// ceil(M / 8)). The stock kernels give each row one SIMD group and dequantize every weight byte with a
+// texture read; on M5 Pro that caps them at 125-170 GB/s, well below the ~290 GB/s DRAM rate, because
+// the texture units, not the loads, are the bottleneck (the loads already cover 512 contiguous bytes of
+// a row each). Here:
+//   - each SIMD group computes 4 rows, so one load of the activation block serves 4 weight rows;
+//   - nibbles are decoded with ALU ops / a 16-entry constant table instead of the texture;
+//   - BN = 1 / 2 kernels carry only the half / half2 lanes a B = 1 / B = 2 pass uses.
+// Each lane still visits blocks b = lane, lane + 32, ... of every row, decodes exactly the same half
+// values as the RG16F texture holds, and runs the same half fma chain and the same float accumulate and
+// simd_sum, so every output is bitwise identical to the stock kernel's (checked at engine startup).
+// ============================================================================
+template <uint BN> struct QwHv;
+template <> struct QwHv<1> { typedef half  T; static half  pick(half4 v) { return v.x;  } static float4 f4(half v)  { return float4(float(v), 0.0f, 0.0f, 0.0f); } };
+template <> struct QwHv<2> { typedef half2 T; static half2 pick(half4 v) { return v.xy; } static float4 f4(half2 v) { return float4(float(v.x), float(v.y), 0.0f, 0.0f); } };
+template <> struct QwHv<4> { typedef half4 T; static half4 pick(half4 v) { return v;    } static float4 f4(half4 v) { return float4(v); } };
+
+// One 32-weight block of 4 rows: pk[r] = row r's 16 packed bytes, xp = the block's 16 H4Pairs.
+// Q4: (nibble - 8) like texQ4Lut, else E2M1 like texE2M1Lut. fma order = mxfp4_block_dot_h4.
+template <uint BN, bool Q4>
+inline void qw_block4(thread const uint4 *pk, device const H4Pair *xp, thread typename QwHv<BN>::T *blk) {
+    typedef QwHv<BN> V;
+    typedef typename V::T hv;
+    for (uint r = 0; r < 4u; ++r) blk[r] = hv(0.0h);
+    for (int i = 0; i < 4; ++i) {
+        int o = i * 4;
+        H4Pair x0 = xp[o + 0], x1 = xp[o + 1], x2 = xp[o + 2], x3 = xp[o + 3];
+        for (uint r = 0; r < 4u; ++r) {
+            uint w = pk[r][i];
+            half d[8];
+            for (uint n = 0; n < 8u; ++n) {
+                uint q = (w >> (4u * n)) & 15u;
+                d[n] = Q4 ? half(int(q) - 8) : E2M1_H[q];
+            }
+            hv bk = blk[r];
+            bk = fma(hv(d[0]), V::pick(x0.a), bk); bk = fma(hv(d[1]), V::pick(x0.b), bk);
+            bk = fma(hv(d[2]), V::pick(x1.a), bk); bk = fma(hv(d[3]), V::pick(x1.b), bk);
+            bk = fma(hv(d[4]), V::pick(x2.a), bk); bk = fma(hv(d[5]), V::pick(x2.b), bk);
+            bk = fma(hv(d[6]), V::pick(x3.a), bk); bk = fma(hv(d[7]), V::pick(x3.b), bk);
+            blk[r] = bk;
+        }
+    }
+}
+
+// MXFP4 rows row0..row0+3 (rows >= M are computed on row M-1 and must not be written).
+template <uint BN>
+inline void qw_mxfp4_rows4(device const uchar* shard, ulong packOff, ulong scaleOff, uint M, uint K,
+                           device const half4* Xh, uint lane, uint row0, thread float4 *v) {
+    typedef QwHv<BN> V;
+    uint Kb = K >> 5u;
+    device const packed_uint4* wp[4];
+    device const uchar* ws[4];
+    for (uint r = 0; r < 4u; ++r) {
+        uint row = min(row0 + r, M - 1u);
+        wp[r] = (device const packed_uint4*)(shard + packOff + (ulong)row * (ulong)(K >> 1u));
+        ws[r] = shard + scaleOff + (ulong)row * (ulong)Kb;
+    }
+    float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+    for (uint b = lane; b < Kb; b += 32u) {
+        uint4 pk[4]; float sc[4];
+        for (uint r = 0; r < 4u; ++r) { pk[r] = uint4(wp[r][b]); sc[r] = e8m0_to_f32(ws[r][b]); }
+        typename V::T blk[4];
+        qw_block4<BN, false>(pk, (device const H4Pair*)(Xh + b * 32u), blk);
+        for (uint r = 0; r < 4u; ++r) acc[r] += V::f4(blk[r]) * sc[r];
+    }
+    for (uint r = 0; r < 4u; ++r) v[r] = simd_sum(acc[r]);
+}
+
+#define QW_MXFP4_GEMV_B_R4(BN)                                                                         \
+kernel void k_mxfp4_gemv_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],                       \
+                                    device const half4* Xh         [[buffer(1)]],                       \
+                                    device float* Y                [[buffer(2)]],                       \
+                                    constant Mxfp4GemvBParams& p   [[buffer(3)]],                       \
+                                    uint lane [[thread_index_in_simdgroup]],                            \
+                                    uint sg   [[simdgroup_index_in_threadgroup]],                       \
+                                    uint tg   [[threadgroup_position_in_grid]]) {                       \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 v[4];                                                                                        \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, v);              \
+    if (lane != 0u) return;                                                                             \
+    uint st = (p.pad != 0u) ? p.pad : p.M;                                                              \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        Y[row] = v[r].x;                                                                                \
+        if (p.B > 1u) Y[st + row] = v[r].y;                                                             \
+        if (p.B > 2u) Y[2u * st + row] = v[r].z;                                                        \
+        if (p.B > 3u) Y[3u * st + row] = v[r].w;                                                        \
+    }                                                                                                   \
+}
+QW_MXFP4_GEMV_B_R4(1)
+QW_MXFP4_GEMV_B_R4(2)
+QW_MXFP4_GEMV_B_R4(4)
+
+#define QW_MXFP4_HC_INJECT_B_R4(BN)                                                                    \
+kernel void k_mxfp4_gemv_hc_inject_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],             \
+                                              device const half4* Xh         [[buffer(1)]],             \
+                                              device float* hyperState       [[buffer(2)]],             \
+                                              device const float* injW       [[buffer(3)]],             \
+                                              constant Mxfp4GemvBParams& p   [[buffer(4)]],             \
+                                              uint lane [[thread_index_in_simdgroup]],                  \
+                                              uint sg   [[simdgroup_index_in_threadgroup]],             \
+                                              uint tg   [[threadgroup_position_in_grid]]) {             \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 vv[4];                                                                                       \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, vv);             \
+    if (lane != 0u) return;                                                                             \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        float4 v = vv[r];                                                                               \
+        hyperState[0u * 2048u + row] += v.x * injW[0]; hyperState[1u * 2048u + row] += v.x * injW[1];   \
+        hyperState[2u * 2048u + row] += v.x * injW[2]; hyperState[3u * 2048u + row] += v.x * injW[3];   \
+        if (p.B > 1u) {                                                                                 \
+            hyperState[8192u + 0u * 2048u + row] += v.y * injW[4]; hyperState[8192u + 1u * 2048u + row] += v.y * injW[5]; \
+            hyperState[8192u + 2u * 2048u + row] += v.y * injW[6]; hyperState[8192u + 3u * 2048u + row] += v.y * injW[7]; \
+        }                                                                                               \
+        if (p.B > 2u) {                                                                                 \
+            hyperState[16384u + 0u * 2048u + row] += v.z * injW[8];  hyperState[16384u + 1u * 2048u + row] += v.z * injW[9];  \
+            hyperState[16384u + 2u * 2048u + row] += v.z * injW[10]; hyperState[16384u + 3u * 2048u + row] += v.z * injW[11]; \
+        }                                                                                               \
+        if (p.B > 3u) {                                                                                 \
+            hyperState[24576u + 0u * 2048u + row] += v.w * injW[12]; hyperState[24576u + 1u * 2048u + row] += v.w * injW[13]; \
+            hyperState[24576u + 2u * 2048u + row] += v.w * injW[14]; hyperState[24576u + 3u * 2048u + row] += v.w * injW[15]; \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_MXFP4_HC_INJECT_B_R4(1)
+QW_MXFP4_HC_INJECT_B_R4(2)
+QW_MXFP4_HC_INJECT_B_R4(4)
+
+#define QW_MXFP4_CONV_SILU_B_R4(BN)                                                                    \
+kernel void k_mxfp4_gemv_conv_silu_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],             \
+                                              device const uchar* shardConv  [[buffer(1)]],             \
+                                              device const half4* Xh         [[buffer(2)]],             \
+                                              device float* Y                [[buffer(3)]],             \
+                                              device float* convStates       [[buffer(4)]],             \
+                                              constant Mxfp4ConvBParams& p   [[buffer(5)]],             \
+                                              uint lane [[thread_index_in_simdgroup]],                  \
+                                              uint sg   [[simdgroup_index_in_threadgroup]],             \
+                                              uint tg   [[threadgroup_position_in_grid]]) {             \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 vv[4];                                                                                       \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, vv);             \
+    if (lane != 0u) return;                                                                             \
+    device const packed_ushort4* wAll = (device const packed_ushort4*)(shardConv + p.convWByteOff);     \
+    ulong inBase = (ulong)p.inSlot * 24576ul;                                                           \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        ushort4 rw = ushort4(wAll[row]);                                                                \
+        float w0 = bf16_to_f32(rw.x), w1 = bf16_to_f32(rw.y), w2 = bf16_to_f32(rw.z), w3 = bf16_to_f32(rw.w); \
+        float h0 = convStates[inBase + 0u * 8192u + row];                                               \
+        float h1 = convStates[inBase + 1u * 8192u + row];                                               \
+        float h2 = convStates[inBase + 2u * 8192u + row];                                               \
+        float vals[4] = { vv[r].x, vv[r].y, vv[r].z, vv[r].w };                                         \
+        for (uint t = 0u; t < p.B; ++t) {                                                               \
+            float cur = vals[t];                                                                        \
+            Y[t * 8192u + row] = silu_f32(w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur);                      \
+            h0 = h1; h1 = h2; h2 = cur;                                                                 \
+            if (p.writeAll != 0u || t + 1u == p.B) {                                                    \
+                ulong oBase = (ulong)p.outSlots[t] * 24576ul;                                           \
+                convStates[oBase + 0u * 8192u + row] = h0;                                              \
+                convStates[oBase + 1u * 8192u + row] = h1;                                              \
+                convStates[oBase + 2u * 8192u + row] = h2;                                              \
+            }                                                                                           \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_MXFP4_CONV_SILU_B_R4(1)
+QW_MXFP4_CONV_SILU_B_R4(2)
+QW_MXFP4_CONV_SILU_B_R4(4)
+
+// Q4_0-style LM head (uint4 = 32 nibbles, half scale per 32): drop-in for k_q4_gemv_b.
+#define QW_Q4_GEMV_B_R4(BN)                                                                            \
+kernel void k_q4_gemv_b_r4_b##BN(device const uint4* Wq         [[buffer(0)]],                          \
+                                 device const half* Ws          [[buffer(1)]],                          \
+                                 device const half4* Xh         [[buffer(2)]],                          \
+                                 device float* Y                [[buffer(3)]],                          \
+                                 constant QuantGemvBParams& p   [[buffer(4)]],                          \
+                                 uint lane [[thread_index_in_simdgroup]],                               \
+                                 uint sg   [[simdgroup_index_in_threadgroup]],                          \
+                                 uint tg   [[threadgroup_position_in_grid]]) {                          \
+    typedef QwHv<BN> V;                                                                                 \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    uint Kb = p.K >> 5u;                                                                                \
+    device const uint4* wr[4]; device const half* sr[4];                                                \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = min(row0 + r, p.M - 1u);                                                             \
+        wr[r] = Wq + (ulong)row * (ulong)Kb; sr[r] = Ws + (ulong)row * (ulong)Kb;                       \
+    }                                                                                                   \
+    float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };                         \
+    for (uint b = lane; b < Kb; b += 32u) {                                                             \
+        uint4 pk[4]; float sc[4];                                                                       \
+        for (uint r = 0; r < 4u; ++r) { pk[r] = wr[r][b]; sc[r] = float(sr[r][b]); }                    \
+        typename V::T blk[4];                                                                           \
+        qw_block4<BN, true>(pk, (device const H4Pair*)(Xh + b * 32u), blk);                             \
+        for (uint r = 0; r < 4u; ++r) acc[r] += V::f4(blk[r]) * sc[r];                                  \
+    }                                                                                                   \
+    uint st = (p.pad != 0u) ? p.pad : p.M;                                                              \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        float4 v = simd_sum(acc[r]);                                                                    \
+        uint row = row0 + r;                                                                            \
+        if (lane == 0u && row < p.M) {                                                                  \
+            Y[row] = v.x;                                                                               \
+            if (p.B > 1u) Y[st + row] = v.y;                                                            \
+            if (p.B > 2u) Y[2u * st + row] = v.z;                                                       \
+            if (p.B > 3u) Y[3u * st + row] = v.w;                                                       \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_Q4_GEMV_B_R4(1)
+QW_Q4_GEMV_B_R4(2)
+QW_Q4_GEMV_B_R4(4)
