@@ -74,6 +74,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
+| Qwen4 ALU-dequant 4-row dense GEMVs + LM head for decode/verify (B ≤ 4) | off | **on** | `QWEN_ALU_GEMV` |
 | Telemetry GPU peak (TFLOP/s) | 14.3 | 22.0 | `GPU_PEAK_TFLOPS` |
 | Telemetry memory bandwidth (GB/s) | 380 | 300 | `MEM_BW_GBS` |
 
@@ -82,7 +83,7 @@ FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
 gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
-Derived (untuned) profiles keep the Nemotron knobs off.
+Derived (untuned) profiles keep the Nemotron knobs and `QWEN_ALU_GEMV` off.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
@@ -313,8 +314,9 @@ whether the ANE and AMX are on or off. MTP K=2 gives 109 tok/s and K=3 gives 116
 11,154-token prompt, the ANE and AMX help: prefill runs at 525 vs 483 tok/s, and decode at 98 vs
 84–90 tok/s, so they stay on.
 
-Qwen4 keeps the upstream kernels. Its decode is close to memory-bandwidth-bound: a 4-token verify
-spends 7.3 ms in MoE GEMMs, against about 5.7 ms needed just to read the weights. Its prefill does
+Qwen4 keeps the upstream MoE kernels. Its MoE is close to memory-bandwidth-bound: a 4-token verify
+spends 7.1 ms in the routed and shared experts at about 200 GB/s. Its dense decode GEMVs were not, and
+`QWEN_ALU_GEMV` replaces them (see [Qwen4 decode](#qwen4-decode-where-a-speculative-step-goes)). Its prefill does
 about 6 GFLOP per token, so it is not limited by matmul throughput either. Porting its MXFP4 MoE
 kernels to tensor ops is left for later.
 
@@ -739,6 +741,142 @@ checked on the generated token IDs:
 - B=1 decode (no drafting): identical to the upstream build.
 - `--hw-profile m3-max` (knobs off): byte-identical token IDs to the upstream build for B=1 and the
   refactor prompt, and its decode plan line reads stock kernels.
+
+## Qwen4 decode: where a speculative step goes
+
+Qwen4 decodes with its MTP head: the CLI drafts a fixed K = 3 tokens (`QWEN_MTP_K`) and verifies
+them in one B = 4 forward pass; the daemon's adaptive controller picks the route and K from measured
+step times, which in practice is also mostly B = 4. The dense matrices (DeltaNet and QSA projections,
+PLE) are MXFP4, the hyper-connection mixers are re-quantized to Q8 at load, the LM head to Q4
+(`--fast-q4`), and the routed experts are MXFP4.
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1|2` works as for Nemotron (CLI and daemon; one branch per hook when
+off). Level 1 times every MTP draft pass and every forward pass by B, with CPU encode, submit and
+wake-up. Level 2 splits each decode-shaped forward pass into one encoder per section (HC norm / down
+/ up, PLE, DeltaNet projections / recurrent step / out_proj, QSA projections / attention / o_proj,
+router, MoE gate+up, MoE down, LM head) and prints MB and GB/s per section; the MoE sections count the
+distinct experts each layer actually read. Level 2 adds encoder breaks, so its totals run about 2 ms
+slow.
+
+`FRANKENSTEIN_QWEN_FORCE_K=k` (daemon) makes the adaptive controller always draft k tokens, so a
+before/after comparison runs the same verify batch sizes.
+
+### Breakdown on M5 Pro, stock kernels
+
+Level 2, 60-token prompt, 256 greedy tokens, 86 B = 4 verify passes (21.2 distinct experts per
+layer). ms per pass (GB/s of weight streaming):
+
+| Section | Stock | `QWEN_ALU_GEMV` |
+|---|---|---|
+| GPU, whole pass (level 2) | 21.3 | 19.1 |
+| GPU, whole pass (level 1, no section breaks) | 18.7 | 16.6 |
+| HC norm (81×) | 0.47 | 0.48 |
+| HC down + inject, Q8 (186 MB) | 1.08 (171) | 1.08 (172) |
+| HC up + mix, Q8 (181 MB) | 1.08 (166) | 1.09 (166) |
+| DeltaNet qkv/z/a/b, MXFP4 (405 MB) | 3.19 (127) | 2.18 (186) |
+| DeltaNet recurrent step | 1.04 | 1.01 |
+| DeltaNet out_proj + HC inject (134 MB) | 1.22 (110) | 1.16 (115) |
+| QSA q/k/v/idx (107 MB) | 0.85 (126) | 0.50 (216) |
+| QSA attention | 0.31 | 0.31 |
+| QSA o_proj + HC inject (45 MB) | 0.40 (111) | 0.41 (110) |
+| MoE router + dedup (42 MB) | 0.62 (68) | 0.63 (67) |
+| MoE gate+up (943 MB) | 4.54 (208) | 4.55 (208) |
+| MoE down (472 MB) | 2.54 (186) | 2.56 (185) |
+| LM head, Q4 (286 MB) | 1.70 (168) | 0.97 (295) |
+
+The MTP draft pass takes 2.4 ms (bf16 MTP layer plus a 49K-row Q4 shortlist head); encode, submit
+and wake-up add about 0.5 ms to a 21.6 ms step. So the step is GPU-bound, and every weight-streaming section ran well under the
+~290 GB/s the M5 Pro reaches.
+
+### Why the dense GEMVs streamed at 110–170 GB/s
+
+Not because of coalescing: the stock `k_mxfp4_gemv_b` gives each row a SIMD group whose 32 lanes
+load consecutive 16-byte blocks, so one load instruction already covers 512 contiguous bytes. What
+limits it is the dequantization: every weight byte goes through the 256-entry RG16F lookup texture
+(16 texture reads per 32 weights), and each row re-reads its 256 bytes of activations per block. A
+microbenchmark with weights streamed from a 1.2 GB pool, outputs bit-compared to the stock kernel
+(the ALU kernels run at the same speed with the weights mmapped from the safetensors file; the stock
+one is 5% slower there):
+
+| Shape (rows × K) | Stock | 4 rows/SG, texture decode | 4 rows/SG, ALU decode, B=4 | same, B=1 kernel |
+|---|---|---|---|---|
+| 8192 × 2048 (DeltaNet qkv, QSA q) | 133 | 126 | 236 | 252 |
+| 4096 × 2048 (DeltaNet z) | 127 | | 189 | 210 |
+| 2048 × 4096 (out_proj, o_proj) | 125 | | 171 | 191 |
+| 640 × 2048 (QSA idx) | 94 | | 85 | 94 |
+| 248,320 × 2048 Q4 (LM head) | 151 | | 282–290 | 297 |
+
+More rows per SIMD group with the texture decode do not help (126), so the texture units are the
+limit; decoding the nibbles with ALU ops does. Eight rows per SIMD group (204–223), a sign/exponent
+bit-trick decode (185) and a threadgroup-memory table (231) were no better than 4 rows with a
+16-entry constant table.
+
+### ALU-dequant kernels (`QWEN_ALU_GEMV`)
+
+`k_mxfp4_gemv_b_r4_b{1,2,4}`, `k_mxfp4_gemv_hc_inject_b_r4_*`, `k_mxfp4_gemv_conv_silu_b_r4_*` and
+`k_q4_gemv_b_r4_*` in `qwen4_kernels.metal` replace the stock B ≤ 4 kernels at every dispatch site
+(decode, MTP verify and draft refresh, multi-slot decode, the `--profile` microbenchmark). Each SIMD
+group computes 4 rows, so one load of a 32-weight activation block serves 4 weight rows; nibbles are
+decoded to the same half values the texture holds; the B = 1 and B = 2 variants carry only the half /
+half2 lanes they need (B = 3 uses the B = 4 kernel). Each lane still visits the same blocks of a row in
+the same order, with the same half fma chain, float accumulation and `simd_sum`, so the outputs are
+bitwise identical to the stock kernels.
+
+At load the engine runs every kernel × B = 1..4 on this model's real weights (DeltaNet and QSA
+projections, PLE, conv state with and without per-token state writes, HC inject, both LM heads)
+against the stock kernel and compares the outputs bit for bit; any difference disables the family
+for the run. This takes about 40 ms. The log shows the result and the plan:
+
+    [Qwen4 HW] ALU GEMV self-test: 56 kernel x B cases bit-identical to stock (36 ms)
+    [Qwen4 HW] decode plan: 4-bit dense GEMVs + LM head ALU-dequant 4-row (B=1..4) | MoE experts, HC mixers, router: stock
+
+B = 5..8 (`forwardBatchSpec8`, the daemon's copy route) keeps the stock `*_b16` kernels; it ran for
+1–2 steps per 256-token daemon request.
+
+Not changed, after trying:
+
+- MoE gate+up and down (`k_moe_*_dedup`, realistic expert overlap): the stock kernels stream at
+  210–290 GB/s in isolation (185–210 GB/s in the pass). ALU decode (float bit-trick for single-token
+  experts, constant table for multi-token ones) and 2 or 4 rows per SIMD group were all slower
+  (107–250 GB/s).
+- HC down / up (Q8, 2.2 MB per call, 81 calls each): ~200 GB/s in isolation already; 2–8 rows per
+  threadgroup or 2–8 columns per SIMD group sharing the activation loads gave no gain (each call is
+  about 11 µs, mostly launch and tail).
+- out_proj / o_proj (2048 × 4096 + HC inject) gain 37–53 % in isolation but almost nothing in the pass
+  (1.22 → 1.16 ms for 30 calls). Weight placement is not the cause (mmapped and Metal-allocated weights
+  stream alike), so this is left open.
+
+### End-to-end
+
+M5 Pro 64 GB, `m5-pro` profile, upstream f5148d5 against this build, runs serialized under one lock.
+
+| Run | Before | `QWEN_ALU_GEMV=0` | After |
+|---|---|---|---|
+| CLI, 60-token prompt, 256 tokens, MTP K=3: tok/s | 135.7 | 133.5 | 146.3 (+8–10%) |
+| CLI, same: verify ms per step | 18.68 | 18.71 | 16.52 |
+| CLI, 2,055-token prompt, 256 tokens: tok/s (same token stream) | 107.6 | 107.6–107.8 | 117.4–120.3 (+9–12%) |
+| CLI, same: verify ms per step | 20.74 | 20.73–20.75 | 18.61–18.65 |
+| Daemon (`bench.py --long 6144 --decode-tokens 256`), decode, forced K=3 | | 139.3 | 155.1 (+11%) |
+| Daemon, decode, adaptive K | 136.2 | 136.3–136.7 | 137.6–141.0 |
+| Daemon, prefill 2K / 6K tokens | 888 / 810 | 887–896 / 809–811 | 896 / 810–811 |
+| Multi-slot S = 2 fused decode (`--test-multislot`), aggregate tok/s | | 122.8 | 148.9 |
+
+With adaptive K the daemon gains less than its per-step time suggests (19.4 against 21.7 ms wall per
+step in the profiled run) because the chosen K and with it the accepted tokens per step change
+between runs (2.74 against 2.97 in that pair). Prefill does not use these kernels.
+
+### Correctness
+
+- 60-token prompt, 256 tokens (CLI, deterministic run to run): identical token IDs for upstream,
+  knob off, knob on, profiler levels 1 and 2, and `--hw-profile m3-max` on both builds (whose plan
+  line reads stock kernels).
+- `--test-multislot`: every parity line EXACT, knob on and off.
+- 2,055-token prompt: the CLI output is not deterministic run to run, already on the upstream build
+  (cause not investigated): 3 of 4 upstream runs gave one stream, one diverged at token 57; knob off
+  gave that stream in 2 of 2 runs and knob on in 3 of 4 (the fourth also diverged at token 57). With
+  `FRANKENSTEIN_QWEN_ANE=0` two upstream runs already differ from each other.
 
 ## End-to-end results (M5 Pro, 64 GB)
 
