@@ -984,6 +984,177 @@ struct QueuedReq {
 // ============================================================================
 // Main 6-Fabric Nemotron-Labs Cascade-3-30B-A3B Engine
 // ============================================================================
+// ============================================================================
+// Opt-in decode-step profiler: FRANKENSTEIN_DECODE_PROFILE=1|2 (default off).
+//   1 = per command buffer GPU time (GPUStartTime/GPUEndTime) for B=1 decode steps, speculative
+//       draft passes and B=2..8 verify passes (bucketed by B), CPU encode / submit / wake-up
+//       latency, CPU acceptance time, step wall time.
+//   2 = level 1 plus GPU timestamps at compute-encoder boundaries. Each decode-shaped forward pass
+//       (B <= 8) is split into one encoder per section (Mamba in_proj / conv / scan / norm /
+//       out_proj, MoE router+shared / routed experts, attention q/k/v / core / o_proj, LM head),
+//       which costs a little GPU time itself. Weight bytes per section (routed experts: distinct
+//       experts actually read, counted per layer after the pass) give GB/s per section.
+// When off, every hook is one predictable branch and the command buffers are unchanged.
+// ============================================================================
+struct NemDecodeProfiler {
+    enum Phase : int { P_FWD = 0, P_DRAFT, P_POST };   // P_FWD is bucketed by B (1..8)
+    enum Sec : int {
+        S_NONE = 0, S_EMBED, S_NORM, S_M_INPROJ, S_M_CONV, S_M_SCAN, S_M_NORM, S_M_OUTPROJ,
+        S_E_SHARED, S_E_ROUTED, S_A_QKV, S_A_CORE, S_A_OPROJ, S_AUX, S_LMHEAD, S_ARGMAX,
+        S_DRAFT, S_COUNT
+    };
+    static const char *secName(int s) {
+        static const char *n[S_COUNT] = {
+            "-", "embed", "pre-mixer rmsnorm (52L)", "mamba.in_proj (23L)", "mamba.conv1d (23L)",
+            "mamba.ssm_scan (23L)", "mamba.norm_gated (23L)", "mamba.out_proj (23L)",
+            "moe.router+shared (23L)", "moe.routed experts (23L)", "attn.q/k/v (6L)", "attn.kv+core (6L)",
+            "attn.o_proj (6L)", "eagle aux capture", "lm_head (+final norm)", "argmax/filter", "draft (all)"
+        };
+        return (s >= 0 && s < S_COUNT) ? n[s] : "?";
+    }
+    static constexpr int NB = 9;   // forward buckets by B (index 1..8)
+
+    int level = 0;
+    // per bucket (forward B), plus draft/post
+    double fEncMs[NB] = {}, fGpuMs[NB] = {}, fSubmitMs[NB] = {}, fWakeMs[NB] = {}, fWallMs[NB] = {};
+    uint64_t fCnt[NB] = {};
+    double secMs[NB][S_COUNT] = {}, secBytes[NB][S_COUNT] = {};
+    uint64_t secEnc[NB][S_COUNT] = {};
+    double dEncMs = 0, dGpuMs = 0, dWallMs = 0; uint64_t dCnt = 0;
+    double pGpuMs = 0; uint64_t pCnt = 0;
+    double acceptMs = 0, stepWallMs[2] = {};   // [0] = mono steps, [1] = spec steps
+    uint64_t steps[2] = {}, emitted[2] = {};
+    id<MTLCounterSampleBuffer> sbuf = nil;
+    static constexpr uint32_t MAX_ENC = 1024;
+    uint32_t nEnc = 0;
+    int encSec[MAX_ENC] = {};
+    int curSec = S_NONE;
+    bool capturing = false, concurrent = false;
+    double tEnc0 = 0, tCommit = 0, hostCommit = 0;
+
+    void init(id<MTLDevice> dev) {
+        const char *e = getenv("FRANKENSTEIN_DECODE_PROFILE");
+        level = (e && e[0]) ? atoi(e) : 0;
+        if (level <= 0) { level = 0; return; }
+        if (level >= 2) {
+            if (![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                fprintf(stderr, "[DecodeProf] encoder timestamps unsupported -> level 1\n");
+                level = 1;
+            } else {
+                id<MTLCounterSet> ts = nil;
+                for (id<MTLCounterSet> cs in dev.counterSets) if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
+                MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+                d.counterSet = ts;
+                d.storageMode = MTLStorageModeShared;
+                d.sampleCount = 2 * MAX_ENC;
+                NSError *err = nil;
+                sbuf = ts ? [dev newCounterSampleBufferWithDescriptor:d error:&err] : nil;
+                if (!sbuf) { fprintf(stderr, "[DecodeProf] no counter sample buffer -> level 1\n"); level = 1; }
+            }
+        }
+        fprintf(stderr, "[DecodeProf] enabled, level %d\n", level);
+    }
+    bool on() const { return level > 0; }
+    static double hostSeconds() {
+        static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+        return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+    }
+
+    void cbBegin(bool sections, int firstSec, bool conc) {
+        tEnc0 = nowMs();
+        capturing = (level >= 2 && sections);
+        concurrent = conc;
+        nEnc = 0;
+        curSec = firstSec;
+    }
+    void cbCommit() { tCommit = nowMs(); hostCommit = hostSeconds(); }
+    // bucket: B (1..8) for forward passes, -1 = draft, -2 = deferred post-verify flush
+    void cbDone(int bucket, id<MTLCommandBuffer> cb, const double *bytesPerSec = nullptr) {
+        double tDone = nowMs(), hostDone = hostSeconds();
+        double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
+        double gpu = (ge > gs && gs > 0) ? (ge - gs) * 1000.0 : 0.0;
+        if (bucket == -1) { dEncMs += tCommit - tEnc0; dGpuMs += gpu; dWallMs += tDone - tCommit; dCnt++; }
+        else if (bucket == -2) { pGpuMs += gpu; pCnt++; }
+        else if (bucket >= 1 && bucket < NB) {
+            fEncMs[bucket] += tCommit - tEnc0; fGpuMs[bucket] += gpu; fWallMs[bucket] += tDone - tCommit; fCnt[bucket]++;
+            if (gpu > 0) {
+                fSubmitMs[bucket] += std::max(0.0, (gs - hostCommit) * 1000.0);
+                fWakeMs[bucket]   += std::max(0.0, (hostDone - ge) * 1000.0);
+            }
+        }
+        if (capturing && nEnc > 0 && bucket >= 1 && bucket < NB) {
+            NSData *data = [sbuf resolveCounterRange:NSMakeRange(0, 2 * nEnc)];
+            const MTLCounterResultTimestamp *ts = data ? (const MTLCounterResultTimestamp *)data.bytes : nullptr;
+            for (uint32_t i = 0; ts && i < nEnc; ++i) {
+                uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
+                secMs[bucket][encSec[i]] += (double)(b - a) * 1e-6;
+                secEnc[bucket][encSec[i]]++;
+            }
+            if (bytesPerSec) for (int s = 0; s < S_COUNT; ++s) secBytes[bucket][s] += bytesPerSec[s];
+        }
+        capturing = false;
+    }
+    id<MTLComputeCommandEncoder> newEnc(id<MTLCommandBuffer> cb, bool conc) {
+        if (!capturing || nEnc >= MAX_ENC)
+            return conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+        MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.dispatchType = conc ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+        pd.sampleBufferAttachments[0].sampleBuffer = sbuf;
+        pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * nEnc;
+        pd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = 2 * nEnc + 1;
+        encSec[nEnc++] = curSec;
+        return [cb computeCommandEncoderWithDescriptor:pd];
+    }
+    // Start a new section: at level 2 ends the encoder and opens a new one; otherwise a no-op.
+    void section(id<MTLComputeCommandEncoder> __strong &enc, id<MTLCommandBuffer> cb, int sec) {
+        if (!capturing || sec == curSec) return;
+        [enc endEncoding];
+        curSec = sec;
+        enc = newEnc(cb, concurrent);
+    }
+    void stepDone(bool spec, double wallMs, uint32_t nEmitted) {
+        stepWallMs[spec ? 1 : 0] += wallMs; steps[spec ? 1 : 0]++; emitted[spec ? 1 : 0] += nEmitted;
+    }
+
+    void report(const char *tag) {
+        if (!level) return;
+        uint64_t nAll = steps[0] + steps[1];
+        if (nAll == 0 && fCnt[1] == 0) return;
+        fprintf(stderr, "[DecodeProf] ===== %s: %llu B=1 steps (%.2f ms/step wall), %llu speculative steps (%.2f ms/step wall, %.2f tok/step) =====\n",
+                tag, (unsigned long long)steps[0], steps[0] ? stepWallMs[0] / steps[0] : 0.0,
+                (unsigned long long)steps[1], steps[1] ? stepWallMs[1] / steps[1] : 0.0,
+                steps[1] ? (double)emitted[1] / steps[1] : 0.0);
+        if (dCnt) fprintf(stderr, "[DecodeProf] draft      x%-5llu GPU %6.2f ms | CPU encode %5.2f | commit->wake %6.2f\n",
+                          (unsigned long long)dCnt, dGpuMs / dCnt, dEncMs / dCnt, dWallMs / dCnt);
+        if (pCnt) fprintf(stderr, "[DecodeProf] post-flush x%-5llu GPU %6.2f ms\n", (unsigned long long)pCnt, pGpuMs / pCnt);
+        if (steps[1]) fprintf(stderr, "[DecodeProf] CPU accept/sample %.3f ms per speculative step\n", acceptMs / steps[1]);
+        for (int b = 1; b < NB; ++b) {
+            if (!fCnt[b]) continue;
+            double n = (double)fCnt[b];
+            fprintf(stderr, "[DecodeProf] forward B=%d x%-5llu GPU %6.2f ms | CPU encode %5.2f | commit->GPU start %5.2f | GPU end->wake %5.2f | commit->wake %6.2f\n",
+                    b, (unsigned long long)fCnt[b], fGpuMs[b] / n, fEncMs[b] / n, fSubmitMs[b] / n, fWakeMs[b] / n, fWallMs[b] / n);
+            if (level < 2) continue;
+            double tot = 0, totB = 0;
+            for (int s = 1; s < S_COUNT; ++s) {
+                if (!secEnc[b][s]) continue;
+                double ms = secMs[b][s] / n, gb = secBytes[b][s] / n * 1e-9;
+                tot += ms; totB += gb;
+                fprintf(stderr, "[DecodeProf]   B=%d %-28s %7.3f ms  %7.1f MB  %6.1f GB/s\n",
+                        b, secName(s), ms, gb * 1e3, ms > 0 ? gb / (ms * 1e-3) : 0.0);
+            }
+            fprintf(stderr, "[DecodeProf]   B=%d %-28s %7.3f ms  %7.1f MB  %6.1f GB/s\n", b, "sum of sections", tot, totB * 1e3,
+                    tot > 0 ? totB / (tot * 1e-3) : 0.0);
+        }
+        reset();
+    }
+    void reset() {
+        int lv = level; id<MTLCounterSampleBuffer> sb = sbuf;
+        *this = NemDecodeProfiler();
+        level = lv; sbuf = sb;
+    }
+};
+
 struct NemotronEngine {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> cmdQ = nil;
@@ -1071,6 +1242,8 @@ struct NemotronEngine {
 
     // Runtime Options & Hardware Profile (engines/common/hw_profile.h)
     frank::ProfileChoice hw;
+    NemDecodeProfiler dprof;
+    id<MTLBuffer> bProfTopIdx = nil;   // [23 MoE layers][8 tok][6] routed expert ids (profiler level 2 only)
     uint32_t maxCtx = 262144;
     uint32_t maxSlots = 4;
     uint32_t chunkSize = 512; // 512 aligns 1:1 with ANE_S=512 AND doubles MoE expert reuse (24 toks/expert)!
@@ -1558,6 +1731,9 @@ struct NemotronEngine {
             bootProgress(90, "CHECK_NVME_DISKKV");
             loadDiskPrefixCache();
         }
+
+        dprof.init(dev);
+        if (dprof.level >= 2) bProfTopIdx = [dev newBufferWithLength:(size_t)NEM_N_MOE * 8ULL * MOE_TOPK * 4ULL options:MTLResourceStorageModeShared];
 
         prevTelemMs = nowMs();
         return true;
@@ -2105,9 +2281,19 @@ struct NemotronEngine {
             [bl copyFromBuffer:bConvStates sourceOffset:(size_t)slot0 * oneConv toBuffer:bVerifySaveConv destinationOffset:0 size:oneConv];
             [bl endEncoding];
         }
-        id<MTLComputeCommandEncoder> enc = concurrentDec
+        // Opt-in decode profiler (FRANKENSTEIN_DECODE_PROFILE): decode-shaped passes only.
+        const bool pf = (dprof.level > 0 && !isPrefill && B <= 8u);
+        const bool pf2 = (pf && dprof.level >= 2);
+        double pfBytes[NemDecodeProfiler::S_COUNT] = {};
+        auto wBytes = [](const AffineWeight &w, uint32_t rows = 0) {
+            double m = rows ? rows : w.M;
+            return m * w.K * w.bits / 8.0 + m * (w.K / NEM_GS) * 4.0;
+        };
+        if (pf) dprof.cbBegin(true, NemDecodeProfiler::S_EMBED, concurrentDec);
+        id<MTLComputeCommandEncoder> enc = pf ? dprof.newEnc(cb, concurrentDec) : (concurrentDec
             ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-            : [cb computeCommandEncoder];
+            : [cb computeCommandEncoder]);
+        auto psec = [&](int sec) { if (pf2) dprof.section(enc, cb, sec); };
 
         auto barrierIfConc = [&]() {
             if (concurrentDec) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -2141,6 +2327,7 @@ struct NemotronEngine {
             if (!captureAux || !eagleReady) return;
             for (uint32_t k = 0; k < 3u; ++k) {
                 if (e3AuxLayers[k] == layerIdx) {
+                    psec(NemDecodeProfiler::S_AUX);
                     AuxCapParams acp{ B, k };
                     [enc setComputePipelineState:pCaptureAux];
                     [enc setBuffer:bHidden offset:0 atIndex:0];
@@ -2158,6 +2345,7 @@ struct NemotronEngine {
             if (!eagleCaptureAfter) maybeCaptureAux(il);
 
             // Pre-mixer RMSNorm -> bNormF16 [B, 2688]
+            psec(NemDecodeProfiler::S_NORM);
             {
                 RmsParams rp{ L.normW.off, B, 0u, NEM_RMS_EPS };
                 [enc setComputePipelineState:pRms];
@@ -2176,6 +2364,8 @@ struct NemotronEngine {
                 size_t        mInOff = useTapeHere ? ((size_t)L.subIdx * VERIFY_MAMBA_STRIDE) : 0ULL;
 
                 bool useAneGateHere = (!useTapeHere && canOverlapAne && ane.mGateReady[L.subIdx].load(std::memory_order_acquire));
+                psec(NemDecodeProfiler::S_M_INPROJ);
+                if (pf2) pfBytes[NemDecodeProfiler::S_M_INPROJ] += wBytes(L.inProj);
                 if (useAneGateHere) {
                     // Pack bNormF16 -> ANE IOSurface bMgX, commit tiny sync, kick ANE async!
                     AneIoParams ap{ B, NEM_H, ANE_S };
@@ -2196,6 +2386,7 @@ struct NemotronEngine {
                 barrierIfConc();
 
                 // Causal Conv1D (K=4, 6144ch) + SiLU + ConvState update
+                psec(NemDecodeProfiler::S_M_CONV);
                 {
                     MambaConvParams cp{ L.convW.off, L.convB.off, B, L.subIdx, NEM_N_MAMBA, slot0, multiSlot ? 1u : 0u };
                     [enc setComputePipelineState:pMambaConv];
@@ -2210,6 +2401,7 @@ struct NemotronEngine {
                 barrierIfConc();
 
                 // Register-Resident FP32 SSM Scan (exact for B=1..512! No-Clobber when verifying!)
+                psec(NemDecodeProfiler::S_M_SCAN);
                 {
                     MambaSsmParams sp{
                         L.aLog.off, L.dtBias.off, L.D.off,
@@ -2247,6 +2439,7 @@ struct NemotronEngine {
                 }
 
                 // MambaRMSNormGated (norm_before_gate = False, 8 groups of 512)
+                psec(NemDecodeProfiler::S_M_NORM);
                 {
                     MambaNormParams np{ L.mambaNormW.off, B, useAneGateHere ? 1u : 0u, NEM_RMS_EPS };
                     [enc setComputePipelineState:pMambaNorm];
@@ -2261,6 +2454,8 @@ struct NemotronEngine {
                 barrierIfConc();
 
                 // Mamba out_proj [4096 -> 2688] + residual add (postOp = 2)
+                psec(NemDecodeProfiler::S_M_OUTPROJ);
+                if (pf2) pfBytes[NemDecodeProfiler::S_M_OUTPROJ] += wBytes(L.outProj);
                 encodeAffineLinear(enc, bMambaNormOut, L.outProj, bNormF16, bHidden, B, 2u);
                 barrierIfConc();
             } else if (L.kind == LK_MOE) {
@@ -2279,6 +2474,11 @@ struct NemotronEngine {
                     reopenCb();
                 }
 
+                // Decode-shaped MoE: the profiler (level 2) keeps each layer's routed expert ids for counting.
+                id<MTLBuffer> topBuf = pf2 ? bProfTopIdx : bMoeTopIdx;
+                size_t topOff = pf2 ? (size_t)L.subIdx * 8ULL * MOE_TOPK * 4ULL : 0ULL;
+                psec(NemDecodeProfiler::S_E_SHARED);
+                if (pf2 && B <= 8u) pfBytes[NemDecodeProfiler::S_E_SHARED] += wBytes(L.sharedUp) + wBytes(L.sharedDown) + 128.0 * NEM_H * 4.0;
                 if (B == 1u) {
                     // Concurrent Decode Wave 1: Router Logits + SharedExpert Up run SIMULTANEOUSLY!
                     {
@@ -2299,7 +2499,7 @@ struct NemotronEngine {
                         [enc setComputePipelineState:pMoeRouteTopk];
                         [enc setBuffer:bMoeRouteOrig offset:0 atIndex:0];
                         [enc setBuffer:bMoeRouteChoice offset:0 atIndex:1];
-                        [enc setBuffer:bMoeTopIdx offset:0 atIndex:2];
+                        [enc setBuffer:topBuf offset:topOff atIndex:2];
                         [enc setBuffer:bMoeTopW offset:0 atIndex:3];
                         [enc setBytes:&B length:sizeof(B) atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -2307,11 +2507,12 @@ struct NemotronEngine {
                     encodeAffineLinear(enc, bSharedMid, L.sharedDown, bNormF16, bHidden, B, 2u);
                     barrierIfConc();
 
+                    psec(NemDecodeProfiler::S_E_ROUTED);
                     // Wave 3 & 4: High-Bandwidth 64-Thread 8-Lane 2-Row/Thread Parallel 6-Expert MoE!
                     MoeSwitchParams fp1{ L.switchFc1.wOff, L.switchFc1.sOff, L.switchFc1.bOff, B, L.switchFc1.bits };
                     [enc setComputePipelineState:pMoeFc1DecFast];
                     [enc setBuffer:bNormF16 offset:0 atIndex:0];
-                    [enc setBuffer:bMoeTopIdx offset:0 atIndex:1];
+                    [enc setBuffer:topBuf offset:topOff atIndex:1];
                     [enc setBuffer:shards[L.switchFc1.shardIdx].buf offset:0 atIndex:2];
                     [enc setBuffer:bMoeMidDec offset:0 atIndex:3];
                     [enc setBytes:&fp1 length:sizeof(fp1) atIndex:4];
@@ -2321,7 +2522,7 @@ struct NemotronEngine {
                     MoeSwitchParams fp2{ L.switchFc2.wOff, L.switchFc2.sOff, L.switchFc2.bOff, B, L.switchFc2.bits };
                     [enc setComputePipelineState:pMoeFc2DecSplit];
                     [enc setBuffer:bMoeMidDec offset:0 atIndex:0];
-                    [enc setBuffer:bMoeTopIdx offset:0 atIndex:1];
+                    [enc setBuffer:topBuf offset:topOff atIndex:1];
                     [enc setBuffer:bMoeTopW offset:0 atIndex:2];
                     [enc setBuffer:shards[L.switchFc2.shardIdx].buf offset:0 atIndex:3];
                     [enc setBuffer:bMoePartDec offset:0 atIndex:4];
@@ -2358,7 +2559,7 @@ struct NemotronEngine {
                         [enc setComputePipelineState:pMoeRouteTopk];
                         [enc setBuffer:bMoeRouteOrig offset:0 atIndex:0];
                         [enc setBuffer:bMoeRouteChoice offset:0 atIndex:1];
-                        [enc setBuffer:bMoeTopIdx offset:0 atIndex:2];
+                        [enc setBuffer:topBuf offset:topOff atIndex:2];
                         [enc setBuffer:bMoeTopW offset:0 atIndex:3];
                         [enc setBytes:&B length:sizeof(B) atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -2366,9 +2567,10 @@ struct NemotronEngine {
                     encodeAffineLinear(enc, bSharedMid, L.sharedDown, bNormF16, bHidden, B, 2u);
                     barrierIfConc();
 
+                    psec(NemDecodeProfiler::S_E_ROUTED);
                     // Wave 3: Fused CSR Expert Deduplication + Inverse Map (1 TG, ~3 us!)
                     [enc setComputePipelineState:pMoeBucketVer];
-                    [enc setBuffer:bMoeTopIdx offset:0 atIndex:0];
+                    [enc setBuffer:topBuf offset:topOff atIndex:0];
                     [enc setBuffer:bMoeTopW offset:0 atIndex:1];
                     [enc setBuffer:bMoeSortedTok offset:0 atIndex:2];
                     [enc setBuffer:bMoeSortedW offset:0 atIndex:3];
@@ -2526,12 +2728,16 @@ struct NemotronEngine {
                 }
             } else if (L.kind == LK_ATTN) {
                 // Q [4096], K [256], V [256] run CONCURRENTLY in 1 wave!
+                psec(NemDecodeProfiler::S_A_QKV);
+                if (pf2) pfBytes[NemDecodeProfiler::S_A_QKV] += wBytes(L.qProj) + wBytes(L.kProj) + wBytes(L.vProj);
                 encodeAffineLinear(enc, bNormF16, L.qProj, bQ, bHidden, B, 0u);
                 encodeAffineLinear(enc, bNormF16, L.kProj, bK, bHidden, B, 0u);
                 encodeAffineLinear(enc, bNormF16, L.vProj, bV, bHidden, B, 0u);
                 barrierIfConc();
 
                 // Write lossless FP16 KV + SWAR-32 Soft-FPGA 128-bit K sign-hash
+                psec(NemDecodeProfiler::S_A_CORE);
+                if (pf2) pfBytes[NemDecodeProfiler::S_A_CORE] += (double)(maxPos + B) * ATTN_HKV * ATTN_HD * 2.0 * 2.0;
                 {
                     KvWriteParams kp{ B, L.subIdx, maxCtx, NEM_N_ATTN };
                     [enc setComputePipelineState:pKvWrite];
@@ -2651,6 +2857,8 @@ struct NemotronEngine {
                 barrierIfConc();
 
                 // O_proj [4096 -> 2688] + residual add (postOp = 2)
+                psec(NemDecodeProfiler::S_A_OPROJ);
+                if (pf2) pfBytes[NemDecodeProfiler::S_A_OPROJ] += wBytes(L.oProj);
                 encodeAffineLinear(enc, bAttnOut, L.oProj, bNormF16, bHidden, B, 2u);
                 barrierIfConc();
             }
@@ -2662,6 +2870,8 @@ struct NemotronEngine {
         if (computeLogits) {
             uint32_t nLogits = isPrefill ? 1u : B;
             size_t lastHidOff = isPrefill ? ((size_t)(B - 1u) * NEM_H * 4ULL) : 0ULL;
+            psec(NemDecodeProfiler::S_LMHEAD);
+            if (pf2) pfBytes[NemDecodeProfiler::S_LMHEAD] += wBytes(lmHeadW);
             {
                 RmsParams rp{ finalNormW.off, nLogits, 0u, NEM_RMS_EPS };
                 [enc setComputePipelineState:pRms];
@@ -2675,6 +2885,7 @@ struct NemotronEngine {
             barrierIfConc();
             encodeAffineLinear(enc, bNormF16, lmHeadW, bAttnOut, bLogits, nLogits, 1u);
             barrierIfConc();
+            psec(NemDecodeProfiler::S_ARGMAX);
             {
                 // Parallel 32-TG GPU Argmax + Fast Top-Candidate Filter (0.02 ms vs 5 ms CPU scan!)
                 [enc setComputePipelineState:pLogitsMaxPart];
@@ -2699,7 +2910,30 @@ struct NemotronEngine {
             }
         }
 
-        flushAndWait();
+        if (pf) {
+            [enc endEncoding];
+            dprof.cbCommit();
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (pf2) {
+                // Routed experts actually read: distinct experts per MoE layer (verify dedups them).
+                const uint32_t *ti = (const uint32_t *)bProfTopIdx.contents;
+                double eBytes = 0.0;
+                for (uint32_t il = 0; il < NEM_NL; ++il) {
+                    if (layers[il].kind != LK_MOE) continue;
+                    const auto &L = layers[il];
+                    const uint32_t *t = ti + (size_t)L.subIdx * 8u * MOE_TOPK;
+                    bool seen[MOE_NE] = {};
+                    uint32_t nd = 0;
+                    for (uint32_t i = 0; i < B * MOE_TOPK; ++i) if (t[i] < MOE_NE && !seen[t[i]]) { seen[t[i]] = true; nd++; }
+                    eBytes += (double)nd * (wBytes(L.switchFc1, L.switchFc1.M) + wBytes(L.switchFc2, L.switchFc2.M));
+                }
+                pfBytes[NemDecodeProfiler::S_E_ROUTED] += eBytes;
+            }
+            dprof.cbDone((int)B, cb, pf2 ? pfBytes : nullptr);
+        } else {
+            flushAndWait();
+        }
         workInterval.endStep();
 
         double dtMs = std::max(nowMs() - t0, 0.05);
@@ -2977,6 +3211,7 @@ struct NemotronEngine {
         size_t oneSsm  = (size_t)NEM_N_MAMBA * MAMBA_NH * MAMBA_HD * MAMBA_N * 4ULL;
         bool doEagle = (eagleReady && useEagle && pp.doEagle);
 
+        if (dprof.on()) dprof.cbBegin(false, NemDecodeProfiler::S_NONE, false);
         id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
         {
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -3004,8 +3239,10 @@ struct NemotronEngine {
             [bl copyFromBuffer:bE3GTarget sourceOffset:(size_t)pp.nAcc * NEM_H * 4ULL toBuffer:slots[pp.slotId].bE3LastG destinationOffset:0 size:(size_t)NEM_H * 4ULL];
             [bl endEncoding];
         }
+        if (dprof.on()) dprof.cbCommit();
         [cb commit];
         [cb waitUntilCompleted];
+        if (dprof.on()) dprof.cbDone(-2, cb);
     }
 
     // Prime EAGLE-3's 4K-SWA KV cache & s.bE3LastG directly from the just-completed prefill chunk's bAuxCat[0..B-1]!
@@ -3173,6 +3410,7 @@ struct NemotronEngine {
 
         double tDraft0 = nowMs();
         {
+            if (dprof.on()) dprof.cbBegin(false, NemDecodeProfiler::S_DRAFT, true);
             id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
             {
                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -3371,8 +3609,10 @@ struct NemotronEngine {
             }
             }
             [enc endEncoding];
+            if (dprof.on()) dprof.cbCommit();
             [cb commit];
             [cb waitUntilCompleted];
+            if (dprof.on()) dprof.cbDone(-1, cb);
         }
         double tDraftEnd = nowMs();
 
@@ -3479,6 +3719,7 @@ struct NemotronEngine {
         profVerifyMs += (tVerEnd - tDraftEnd);
         profPostMs   += (tPostEnd - tVerEnd);
         profSpecCalls++;
+        if (dprof.on()) dprof.acceptMs += tPostEnd - tVerEnd;
 
         // 6. Commit accepted tokens + bonus token & update telemetry
         for (uint32_t i = 0u; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
@@ -3500,6 +3741,7 @@ struct NemotronEngine {
             s.e3AccEma = 0.80f * s.e3AccEma + 0.20f * stepAcc;
         }
         double roundMs = nowMs() - t0;
+        if (dprof.on()) dprof.stepDone(true, roundMs, nCommitted);
         s.adaptiveK.observe({ usedNgram ? frank::AdaptiveKController::Route::Copy : frank::AdaptiveKController::Route::Model,
                               Kuse, nAcc, (float)roundMs });
         s.lastRoute = usedNgram ? frank::AdaptiveKController::Route::Copy : frank::AdaptiveKController::Route::Model;
@@ -3607,6 +3849,7 @@ struct NemotronEngine {
         if (outAccPtr) *outAccPtr = nAcc;
 
         double roundMs = nowMs() - t0;
+        if (dprof.on()) dprof.stepDone(true, roundMs, nCommitted);
         s.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, Kuse, nAcc, (float)roundMs });
         s.lastRoute = frank::AdaptiveKController::Route::Copy;
         s.lastSpecK = Kuse;
@@ -3873,6 +4116,7 @@ struct NemotronEngine {
         winDecSec  = 0.0;
         printf("DONE %s %s %zu %u %u %.2f %.2f\n",
                s.reqId.c_str(), reason, s.promptToks.size(), s.cachedPromptToks, s.genCount, s.prefillTps, decTps);
+        dprof.report("daemon request");
         fflush(stdout);
         s.active = false;
         s.prefilling = false;
@@ -4286,6 +4530,7 @@ struct NemotronEngine {
                 forwardBatch(toks, poss, sids, B, true, false, maxBatchTemp);
                 double dtDMs = std::max(nowMs() - tD0, 0.1);
                 double dtD = dtDMs / 1000.0;
+                if (dprof.on() && B == 1u) dprof.stepDone(false, dtDMs, 1u);
                 if (B == 1u) {
                     auto &s = slots[decSlots[0]];
                     s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)dtDMs });
@@ -4503,6 +4748,9 @@ struct NemotronEngine {
         double td0 = nowMs();
         uint32_t steps = 0;
         uint32_t emittedAfterFirst = 0;
+        const char *fsEnv = getenv("FRANKENSTEIN_NEM_FORCE_SPEC");
+        const bool forceSpec = fsEnv && *fsEnv && strcmp(fsEnv, "0") != 0;
+        if (forceSpec) fprintf(stderr, "[Nemotron] FRANKENSTEIN_NEM_FORCE_SPEC: speculative step whenever the draft head can run\n");
         while (genToks.size() < maxGen && !isStopToken(s.nextTok) && s.pos + 2u < maxCtx) {
             s.genCount = (uint32_t)genToks.size();
             bool canEagle = (eagleReady && useEagle && s.e3Primed && s.pos >= 1u &&
@@ -4522,6 +4770,13 @@ struct NemotronEngine {
             akIn.copyMatchGram = copyGram;
             akIn.maxDrafts     = maxRem;
             auto akChoice = s.adaptiveK.decide(akIn);
+            // Test hook: FRANKENSTEIN_NEM_FORCE_SPEC=1 takes the speculative step whenever the draft head can
+            // run, instead of letting measured step times pick Mono vs speculative. Greedy output is then
+            // reproducible run to run (and build to build), which kernel A/B checks need.
+            if (forceSpec && canEagle && akIn.maxModelK >= 1u) {
+                akChoice.route = frank::AdaptiveKController::Route::Model;
+                akChoice.k = akIn.maxModelK;
+            }
 
             if ((canEagle && akChoice.route != frank::AdaptiveKController::Route::Mono && akChoice.k >= 1u) ||
                 (!canEagle && akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 1u && copyLen >= akChoice.k)) {
@@ -4543,6 +4798,7 @@ struct NemotronEngine {
                 double tM0 = nowMs();
                 forwardBatch(&s.nextTok, &s.pos, &s0, 1u, true, false, temp);
                 double dtMMs = std::max(nowMs() - tM0, 0.1);
+                if (dprof.on()) dprof.stepDone(false, dtMMs, 1u);
                 s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)dtMMs });
                 s.historyToks.push_back(s.nextTok);
                 s.pos++;
@@ -4566,6 +4822,7 @@ struct NemotronEngine {
             fprintf(stderr, "[Nemotron]   EAGLE-3 split/step: draft=%.2f ms | verify=%.2f ms | post(rb+kv)=%.2f ms | total=%.2f ms\n",
                     profDraftMs / n, profVerifyMs / n, profPostMs / n, (profDraftMs + profVerifyMs + profPostMs) / n);
         }
+        dprof.report("CLI decode");
         printf("GEN_IDS:");
         for (uint32_t t : genToks) printf(" %u", t);
         printf("\n");
