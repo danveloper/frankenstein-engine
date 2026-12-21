@@ -2979,7 +2979,7 @@ public:
             [enc setBuffer:bHcMid offset:0 atIndex:2];
             [enc setBuffer:bHyperNormed offset:0 atIndex:3];
             [enc setBuffer:bMixedIn offset:0 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             [enc setComputePipelineState:pHcUpMix];
             [enc setBuffer:shards[hc.mixUp.shardIdx] offset:0 atIndex:0];
@@ -3276,7 +3276,7 @@ public:
         [enc setBuffer:bTopIdx offset:0 atIndex:3];
         [enc setBuffer:bMixedIn offset:0 atIndex:4];
         [enc setBuffer:bMoeMid offset:0 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(64, 9, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 9, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
 
         [enc setComputePipelineState:pMoeDownHcInj];
@@ -3288,7 +3288,7 @@ public:
         [enc setBuffer:bMoeMid offset:0 atIndex:5];
         [enc setBuffer:bHyperState offset:0 atIndex:6];
         [enc setBuffer:bInjW offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
     }
 
@@ -3499,7 +3499,7 @@ public:
                     [enc setBuffer:bHcMid offset:0 atIndex:2];
                     [enc setBuffer:bHyperNormed offset:0 atIndex:3];
                     [enc setBuffer:bMixedIn offset:0 atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
                     [enc setComputePipelineState:pHcUpMix];
                     [enc setBuffer:shards[hc.mixUp.shardIdx] offset:0 atIndex:0];
@@ -3578,7 +3578,7 @@ public:
                 [enc setBuffer:shards[0] offset:0 atIndex:0]; [enc setBuffer:shards[1] offset:0 atIndex:1];
                 [enc setBuffer:layers[L].expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bTopIdx offset:0 atIndex:3];
                 [enc setBuffer:bMixedIn offset:0 atIndex:4]; [enc setBuffer:bMoeMid offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(64, 9, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(32, 9, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             }
         });
         double tMoeDown = timeFn("40x MoE down+HCinj (9 exp)", 5, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3588,7 +3588,7 @@ public:
                 [enc setBuffer:layers[L].expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bTopIdx offset:0 atIndex:3];
                 [enc setBuffer:bTopW offset:0 atIndex:4]; [enc setBuffer:bMoeMid offset:0 atIndex:5];
                 [enc setBuffer:bHyperState offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
             }
         });
         double tLmHead = timeFn("1x LM_HEAD + argmax", 5, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3661,14 +3661,15 @@ public:
                     [enc setBuffer:bHcMidH4 offset:0 atIndex:2]; [enc setBuffer:bHyperNormed offset:0 atIndex:3];
                     [enc setBuffer:bMixedInH4 offset:0 atIndex:4]; [enc setBuffer:bMixedInF16 offset:0 atIndex:5];
                     [enc setBytes:&B length:4 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
                 } else {
                     HcUpBParams up = { hc.mixUp.byteOff, B, 0 };
                     [enc setComputePipelineState:pHcUpMixB];
                     [enc setBuffer:shards[hc.mixUp.shardIdx] offset:0 atIndex:0]; [enc setBuffer:bHcMidH4 offset:0 atIndex:1];
                     [enc setBuffer:bHyperNormed offset:0 atIndex:2]; [enc setBuffer:bMixedInH4 offset:0 atIndex:3];
                     [enc setBuffer:bMixedInF16 offset:0 atIndex:4]; [enc setBytes:&up length:sizeof(up) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             };
             for (uint32_t L = 0; L < NUM_LAYERS; L++) { runU(layers[L].attnHC); runU(layers[L].mlpHC); }
             runU(finalMixer);
@@ -3765,7 +3766,7 @@ public:
                 [enc setBuffer:layers[L].expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
                 [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
                 [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(64, 17, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(32, 17, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             }
         });
         double b2MoeDown = timeFn("B2 40x MoE down (14u)", 7, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3777,7 +3778,7 @@ public:
                 [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
                 [enc setBuffer:bHyperState offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
                 [enc setBytes:&b2 length:4 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
             }
         });
         (void)b2MoeUp; (void)b2MoeDown;
@@ -3789,7 +3790,7 @@ public:
                 [enc setBuffer:layers[L].expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
                 [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
                 [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake(64, 33, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(32, 33, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             }
         });
         double bMoeDown = timeFn("B4 40x MoE down (26u)", 7, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3800,7 +3801,7 @@ public:
                 [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
                 [enc setBuffer:bHyperState offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
                 [enc setBytes:&B length:4 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; memBarrier(enc);
             }
         });
         double bLmHead = timeFn("B4 1x LM_HEAD + argmax", 7, [&](id<MTLComputeCommandEncoder> enc) {
@@ -4117,7 +4118,7 @@ public:
             [enc setBuffer:bMixedInH4 offset:0 atIndex:4];
             [enc setBuffer:bMixedInF16 offset:0 atIndex:5];
             [enc setBytes:&B length:4 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             HcUpBParams up = { hc.mixUp.byteOff, B, 0 };
             [enc setComputePipelineState:pHcUpMixB];
@@ -4305,7 +4306,7 @@ public:
         [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
         [enc setBuffer:bMixedInF16 offset:0 atIndex:6];
         [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(64, maxUniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, maxUniq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
 
         psec(enc, QwenDecodeProfiler::S_MOE_DOWN);
@@ -4319,7 +4320,7 @@ public:
         [enc setBuffer:bHyperState offset:0 atIndex:6];
         [enc setBuffer:bInjW offset:0 atIndex:7];
         [enc setBytes:&B length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
     }
 
@@ -4584,7 +4585,7 @@ public:
         [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
         [enc setBuffer:bMixedInF16 offset:0 atIndex:6];
         [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(64, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         Bf16SwigluBParams sp = { mtp.shGateProj.byteOff, mtp.shUpProj.byteOff, 512, HIDDEN, B, 0 };
         [enc setComputePipelineState:pBf16SwigluB];
@@ -4606,7 +4607,7 @@ public:
         [enc setBuffer:bMtpHyper offset:0 atIndex:6];
         [enc setBuffer:bInjW offset:0 atIndex:7];
         [enc setBytes:&B length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
 
         // Down BF16 shared expert -> scaled by bSharedGate -> HC inject into bMtpHyper!
@@ -4910,7 +4911,7 @@ public:
         [enc setBuffer:mtp.expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
         [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
         [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(64, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
 
         [enc setComputePipelineState:pMoeDownHcInjDedup];
@@ -4919,7 +4920,7 @@ public:
         [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
         [enc setBuffer:bMtpHyper offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
         [enc setBytes:&B length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
 
         // Hardware wait on ANE shared_expert & inject directly from zero-copy aneSh.bOutBuf!
@@ -7199,7 +7200,7 @@ public:
         [enc setBuffer:bMsMixedH4 offset:0 atIndex:4];
         [enc setBuffer:bMsMixedF16 offset:0 atIndex:5];
         [enc setBytes:&B length:4 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(B <= 4u ? 64u : 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
     }
 
@@ -7392,7 +7393,7 @@ public:
             [enc setBuffer:lw.expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMsMixedH4 offset:0 atIndex:5];
             [enc setBuffer:bMsMixedF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(64, 1u + 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1u + 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
 
             [enc setComputePipelineState:pMoeDownHcInjDedup];
@@ -7401,7 +7402,7 @@ public:
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
             [enc setBuffer:bMsHyper offset:0 atIndex:6]; [enc setBuffer:bMsInjW offset:0 atIndex:7];
             [enc setBytes:&B length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
         } else {
             [enc setComputePipelineState:pRouterDedupB16];
@@ -9825,7 +9826,7 @@ public:
             [enc setBuffer:lw.expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
             [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(64, 1u + 8u * S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1u + 8u * S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
 
             [enc setComputePipelineState:pMoeDownHcInjDedup];
@@ -9834,7 +9835,7 @@ public:
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
             [enc setBuffer:bHyperState offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
             [enc setBytes:&S length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
         };
 
@@ -10248,7 +10249,7 @@ public:
         [enc setBuffer:mtp.expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
         [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
         [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(64, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         Bf16SwigluBParams spSw = { mtp.shGateProj.byteOff, mtp.shUpProj.byteOff, 512, HIDDEN, B, 0 };
         [enc setComputePipelineState:pBf16SwigluB];
@@ -10263,7 +10264,7 @@ public:
         [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
         [enc setBuffer:bMtpHyper offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
         [enc setBytes:&B length:4 atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
 
         Bf16HcInjBParams sdp = { mtp.shDownProj.byteOff, HIDDEN, 512, B, 1, 0 };
@@ -10631,7 +10632,7 @@ public:
             [enc setBuffer:lw.expertTableBuf offset:0 atIndex:2]; [enc setBuffer:bUniqExp offset:0 atIndex:3];
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMixedInH4 offset:0 atIndex:5];
             [enc setBuffer:bMixedInF16 offset:0 atIndex:6]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(64, 1u + 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 1u + 8u * B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
 
             [enc setComputePipelineState:pMoeDownHcInjDedup];
@@ -10640,7 +10641,7 @@ public:
             [enc setBuffer:bNumUniq offset:0 atIndex:4]; [enc setBuffer:bMoeMidH4 offset:0 atIndex:5];
             [enc setBuffer:bHyperState offset:0 atIndex:6]; [enc setBuffer:bInjW offset:0 atIndex:7];
             [enc setBytes:&B length:4 atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
         };
 
