@@ -1403,7 +1403,8 @@ struct AmxDFlash2Selector {
                    uint32_t *outDraft,           // [15]
                    uint32_t (*outCandIds)[DF_SEL_TOPK] = nullptr,
                    float    (*outProbs)[DF_SEL_TOPK]   = nullptr,
-                   float    *outPickProb               = nullptr) {
+                   float    *outPickProb               = nullptr,
+                   uint32_t nPos                         = DF_BLOCK_SIZE - 1u) {
         auto t0 = std::chrono::steady_clock::now();
         float predF[DF_SEL_RANK];
         float condF[DF_SEL_RANK];
@@ -1411,7 +1412,7 @@ struct AmxDFlash2Selector {
         float scores[DF_SEL_TOPK];
 
         uint32_t prevTok = anchorTok;
-        for (uint32_t e = 0; e < DF_BLOCK_SIZE - 1u; ++e) {
+        for (uint32_t e = 0; e < nPos; ++e) {
             const uint32_t *cIds  = candIds   + e * DF_SEL_TOPK;
             const float    *uVals = unaryVals + e * DF_SEL_TOPK;
             const float    *gRow  = gate256   + e * DF_SEL_RANK;
@@ -1487,8 +1488,8 @@ struct AmxDFlash2Selector {
         }
         auto dtUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        amxCalls.fetch_add(DF_BLOCK_SIZE - 1u, std::memory_order_relaxed);
-        amxFlops.fetch_add((uint64_t)(DF_BLOCK_SIZE - 1u) * (2ULL * DF_SEL_TOPK * DF_SEL_RANK + DF_SEL_RANK), std::memory_order_relaxed);
+        amxCalls.fetch_add(nPos, std::memory_order_relaxed);
+        amxFlops.fetch_add((uint64_t)nPos * (2ULL * DF_SEL_TOPK * DF_SEL_RANK + DF_SEL_RANK), std::memory_order_relaxed);
         amxUs.fetch_add(std::max<uint64_t>(dtUs, 1ULL), std::memory_order_relaxed);
     }
 };
@@ -1557,6 +1558,13 @@ struct MuseSlot {
     id<MTLBuffer> visEmbBuf = nil;
     uint32_t nVisToks = 0;
     std::vector<int32_t> promptVisSlot; // [promptToks.size()]: -1 or index in visEmbBuf
+};
+
+// Fused multi-slot speculative verify: the B rows of one target pass are n contiguous slot segments,
+// segment i = rows [start[i], start[i+1]). Attention runs once per segment (see forwardTargetBatch).
+struct AttnSegs {
+    uint32_t n = 0;
+    uint32_t start[17] = {};
 };
 
 struct QueuedReq {
@@ -1937,6 +1945,10 @@ struct MuseEngine {
     uint32_t chunkSize = 512;
     bool useFrankenstein = true;
     bool useDFlash = true;
+    // Smallest pass (or fused-verify segment) that uses the tiled GQA-16 attention kernels instead
+    // of the per-token ones. The daemon lowers it to 2 with fused multi-slot speculation, so that a
+    // row's attention never depends on how many rows its verify pass had (see runDaemon, 4c).
+    uint32_t tiledAttnMinB = 8u;
     bool useVision = true;
     bool useAne = true;
     bool useStaticAne = true;
@@ -3521,7 +3533,8 @@ struct MuseEngine {
     // ========================================================================
     void forwardTargetBatch(const uint32_t *tokIds, const uint32_t *posArr, const uint32_t *slotArr,
                             uint32_t B, bool captureDFlash, bool computeLogits, bool logitsOnlyLast,
-                            id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr) {
+                            id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr,
+                            const AttnSegs *segs = nullptr) {
         if (B <= 16u) workInterval.beginStep();
         else          workInterval.leave();
         const bool pf = (dprof.level > 0 && B <= 16u && (dprofStep || (dprofB1 && B == 1u)));
@@ -3580,7 +3593,7 @@ struct MuseEngine {
                 }
             }
         }
-        bool useGqa16Tiled  = (B >= 8u && sameSlot && pAttnSwaGqa16 != nil && pAttnGlobGqa16 != nil);
+        bool useGqa16Tiled  = (B >= tiledAttnMinB && sameSlot && pAttnSwaGqa16 != nil && pAttnGlobGqa16 != nil);
         bool useGqa16Bq8    = (useGqa16Tiled && B >= 128u && pAttnSwaGqa16Bq8 != nil && pAttnGlobGqa16Bq8 != nil);
         bool useAttnTops    = (useGqa16Bq8 && pAttnSwaTops != nil);   // M5 tensor-op FlashAttention (same B >= 128 gate)
         bool doSparseGlob   = (useFrankenstein && useSparseAttn && useGqa16Tiled && maxPos >= (SPARSE_MAX_ACT * SPARSE_BLK_SZ)
@@ -3588,6 +3601,16 @@ struct MuseEngine {
         uint32_t globSplits = (B <= 16u && maxPos >= 2048u)
             ? (doSparseGlob ? 8u : std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(4u, (maxPos + 4095u) / 4096u)))
             : 1u;
+        // Segmented (fused multi-slot) pass: per-segment attention, see the attention loop below.
+        const bool segMode = (segs != nullptr && segs->n > 1u && B <= 16u);
+        const uint32_t nAttnSeg = segMode ? segs->n : 1u;
+        uint32_t segMaxPos[17] = {};
+        if (segMode) {
+            for (uint32_t si = 0; si < segs->n; ++si)
+                for (uint32_t r = segs->start[si]; r < segs->start[si + 1u]; ++r) segMaxPos[si] = std::max(segMaxPos[si], posArr[r]);
+        }
+        const uint32_t Btot = B, maxPosAll = maxPos, globSplitsAll = globSplits;
+        const bool useGqa16TiledAll = useGqa16Tiled, doSparseGlobAll = doSparseGlob;
         bool canStat512  = (useFrankenstein && useAne && useStaticAne && B >= hw.profile.museFabricMinB && B <= AneMuseFleet::PREFILL_S512);
         bool doDynFfn512 = (useFrankenstein && useAne && B >= 320u && B <= AneMuseFleet::PREFILL_S512 && ane.ffn512Ready);
         bool doDynFfn256 = (useFrankenstein && useAne && !doDynFfn512 && B >= 192u && B <= AneMuseFleet::PREFILL_S256 && ane.ffn256Ready);
@@ -3891,6 +3914,27 @@ struct MuseEngine {
             for (uint32_t attnPass = 0; attnPass < (checkThis ? 2u : 1u); ++attnPass) {
             const bool topsPass = useAttnTops && attnPass == 0u;
             id<MTLBuffer> attnOutBuf = (attnPass == 0u) ? bAttnOut : attnCheck.stockOut;
+            // Fused multi-slot verify (segs): one attention dispatch per slot segment, through buffer
+            // offsets, with the kernel choice (tiled only from tiledAttnMinB rows), split count and
+            // sparse gate a solo pass of that slot would make, so each slot's rows are bit-identical
+            // to its own solo verify. Each segment is one slot's contiguous run of rows; every other op in the
+            // pass is per row, so the slots share one pass of the weights.
+            for (uint32_t segI = 0; segI < nAttnSeg; ++segI) {
+            const uint32_t segB0 = segMode ? segs->start[segI] : 0u;
+            const uint32_t B = segMode ? (segs->start[segI + 1u] - segB0) : Btot;   // rows in this dispatch
+            const uint32_t maxPos = segMode ? segMaxPos[segI] : maxPosAll;
+            const bool useGqa16Tiled = segMode ? (B >= tiledAttnMinB && pAttnSwaGqa16 != nil && pAttnGlobGqa16 != nil) : useGqa16TiledAll;
+            const bool doSparseGlob = segMode
+                ? (useFrankenstein && useSparseAttn && useGqa16Tiled && maxPos >= (SPARSE_MAX_ACT * SPARSE_BLK_SZ)
+                   && pGlobBlockSelect != nil && pAttnGlobSparse != nil)
+                : doSparseGlobAll;
+            const uint32_t globSplits = segMode
+                ? ((maxPos >= 2048u) ? (doSparseGlob ? 8u : std::min<uint32_t>(MAX_SPLITS, std::max<uint32_t>(4u, (maxPos + 4095u) / 4096u))) : 1u)
+                : globSplitsAll;
+            const NSUInteger qOff  = (NSUInteger)segB0 * MUSE_HQ * MUSE_HD * 4ULL;   // bQ / attention out
+            const NSUInteger pOff  = (NSUInteger)segB0 * 4ULL;                       // pos / slot arrays
+            const NSUInteger poOff = (NSUInteger)segB0 * MUSE_HQ * MAX_SPLITS * MUSE_HD * 4ULL;
+            const NSUInteger pmOff = (NSUInteger)segB0 * MUSE_HQ * MAX_SPLITS * 8ULL;
             {
                 uint32_t idx = isGlob ? museGlobalIdx(il) : museSwaIdx(il);
                 uint32_t sp = isGlob ? globSplits : 1u;
@@ -3900,36 +3944,36 @@ struct MuseEngine {
                         encodeAttnTops(enc, 0u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
                     } else if (useGqa16Bq8) {
                         [enc setComputePipelineState:pAttnSwaGqa16Bq8];
-                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bQ offset:qOff atIndex:0];
                         [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
                         [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
-                        [enc setBuffer:bPosArr offset:0 atIndex:3];
-                        [enc setBuffer:bSlotArr offset:0 atIndex:4];
-                        [enc setBuffer:attnOutBuf offset:0 atIndex:5];
+                        [enc setBuffer:bPosArr offset:pOff atIndex:3];
+                        [enc setBuffer:bSlotArr offset:pOff atIndex:4];
+                        [enc setBuffer:attnOutBuf offset:qOff atIndex:5];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                     } else if (useGqa16Tiled) {
                         [enc setComputePipelineState:pAttnSwaGqa16];
-                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bQ offset:qOff atIndex:0];
                         [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
                         [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
-                        [enc setBuffer:bPosArr offset:0 atIndex:3];
-                        [enc setBuffer:bSlotArr offset:0 atIndex:4];
-                        [enc setBuffer:attnOutBuf offset:0 atIndex:5];
+                        [enc setBuffer:bPosArr offset:pOff atIndex:3];
+                        [enc setBuffer:bSlotArr offset:pOff atIndex:4];
+                        [enc setBuffer:attnOutBuf offset:qOff atIndex:5];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         [enc setComputePipelineState:pAttnSwa];
-                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bQ offset:qOff atIndex:0];
                         [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
                         [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
-                        [enc setBuffer:bPosArr offset:0 atIndex:3];
-                        [enc setBuffer:bSlotArr offset:0 atIndex:4];
+                        [enc setBuffer:bPosArr offset:pOff atIndex:3];
+                        [enc setBuffer:bSlotArr offset:pOff atIndex:4];
                         [enc setBuffer:bK offset:0 atIndex:5];
                         [enc setBuffer:bV offset:0 atIndex:6];
-                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
-                        [enc setBuffer:bPartO offset:0 atIndex:8];
-                        [enc setBuffer:bPartML offset:0 atIndex:9];
+                        [enc setBuffer:attnOutBuf offset:qOff atIndex:7];
+                        [enc setBuffer:bPartO offset:poOff atIndex:8];
+                        [enc setBuffer:bPartML offset:pmOff atIndex:9];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
                         [enc dispatchThreadgroups:MTLSizeMake(1, MUSE_HQ, B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
@@ -3939,10 +3983,10 @@ struct MuseEngine {
                         SparseSelectParams ssp{ B, MUSE_HQ, MUSE_HKV, maxGlobBlocks, SPARSE_QGRP_SZ, nQGroups,
                                                 SPARSE_MAX_ACT, SPARSE_SINKS, SPARSE_LOCAL, 0u, 0u, 0u };
                         [enc setComputePipelineState:pGlobBlockSelect];
-                        [enc setBuffer:bQ             offset:0 atIndex:0];
+                        [enc setBuffer:bQ             offset:qOff atIndex:0];
                         [enc setBuffer:kGlobBBox[idx] offset:0 atIndex:1];
-                        [enc setBuffer:bPosArr        offset:0 atIndex:2];
-                        [enc setBuffer:bSlotArr       offset:0 atIndex:3];
+                        [enc setBuffer:bPosArr        offset:pOff atIndex:2];
+                        [enc setBuffer:bSlotArr       offset:pOff atIndex:3];
                         [enc setBuffer:bSparseScores  offset:0 atIndex:4];
                         [enc setBuffer:bSparseIdx     offset:0 atIndex:5];
                         [enc setBuffer:bSparseCount   offset:0 atIndex:6];
@@ -3954,17 +3998,17 @@ struct MuseEngine {
                             encodeAttnTops(enc, 2u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
                         } else {
                         [enc setComputePipelineState:(useSpBq8 ? pAttnGlobSparseBq8 : pAttnGlobSparse)];
-                        [enc setBuffer:bQ             offset:0 atIndex:0];
+                        [enc setBuffer:bQ             offset:qOff atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
                         [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
                         [enc setBuffer:vGlobPack[idx] offset:0 atIndex:3];
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
-                        [enc setBuffer:bPosArr        offset:0 atIndex:5];
-                        [enc setBuffer:bSlotArr       offset:0 atIndex:6];
-                        [enc setBuffer:attnOutBuf       offset:0 atIndex:7];
+                        [enc setBuffer:bPosArr        offset:pOff atIndex:5];
+                        [enc setBuffer:bSlotArr       offset:pOff atIndex:6];
+                        [enc setBuffer:attnOutBuf       offset:qOff atIndex:7];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
-                        [enc setBuffer:bPartO         offset:0 atIndex:9];
-                        [enc setBuffer:bPartML        offset:0 atIndex:10];
+                        [enc setBuffer:bPartO         offset:poOff atIndex:9];
+                        [enc setBuffer:bPartML        offset:pmOff atIndex:10];
                         [enc setBuffer:bSparseIdx     offset:0 atIndex:11];
                         [enc setBuffer:bSparseCount   offset:0 atIndex:12];
                         if (useSpBq8) {
@@ -3975,9 +4019,9 @@ struct MuseEngine {
                         }
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
-                            [enc setBuffer:bPartO   offset:0 atIndex:0];
-                            [enc setBuffer:bPartML  offset:0 atIndex:1];
-                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
+                            [enc setBuffer:bPartO   offset:poOff atIndex:0];
+                            [enc setBuffer:bPartML  offset:pmOff atIndex:1];
+                            [enc setBuffer:attnOutBuf offset:qOff atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -3993,17 +4037,17 @@ struct MuseEngine {
                         encodeAttnTops(enc, 1u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
                     } else if (useGqa16Tiled) {
                         [enc setComputePipelineState:(useGqa16Bq8 ? pAttnGlobGqa16Bq8 : pAttnGlobGqa16)];
-                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bQ offset:qOff atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
                         [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
                         [enc setBuffer:vGlobPack[idx] offset:0 atIndex:3];
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
-                        [enc setBuffer:bPosArr offset:0 atIndex:5];
-                        [enc setBuffer:bSlotArr offset:0 atIndex:6];
-                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
+                        [enc setBuffer:bPosArr offset:pOff atIndex:5];
+                        [enc setBuffer:bSlotArr offset:pOff atIndex:6];
+                        [enc setBuffer:attnOutBuf offset:qOff atIndex:7];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
-                        [enc setBuffer:bPartO offset:0 atIndex:9];
-                        [enc setBuffer:bPartML offset:0 atIndex:10];
+                        [enc setBuffer:bPartO offset:poOff atIndex:9];
+                        [enc setBuffer:bPartML offset:pmOff atIndex:10];
                         if (useGqa16Bq8) {
                             [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, sp) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                         } else {
@@ -4011,9 +4055,9 @@ struct MuseEngine {
                         }
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
-                            [enc setBuffer:bPartO offset:0 atIndex:0];
-                            [enc setBuffer:bPartML offset:0 atIndex:1];
-                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
+                            [enc setBuffer:bPartO offset:poOff atIndex:0];
+                            [enc setBuffer:bPartML offset:pmOff atIndex:1];
+                            [enc setBuffer:attnOutBuf offset:qOff atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -4021,23 +4065,23 @@ struct MuseEngine {
                         }
                     } else {
                         [enc setComputePipelineState:pAttnGlobal];
-                        [enc setBuffer:bQ offset:0 atIndex:0];
+                        [enc setBuffer:bQ offset:qOff atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
                         [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:2];
                         [enc setBuffer:vGlobPack[idx] offset:0 atIndex:3];
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
-                        [enc setBuffer:bPosArr offset:0 atIndex:5];
-                        [enc setBuffer:bSlotArr offset:0 atIndex:6];
-                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
-                        [enc setBuffer:bPartO offset:0 atIndex:8];
-                        [enc setBuffer:bPartML offset:0 atIndex:9];
+                        [enc setBuffer:bPosArr offset:pOff atIndex:5];
+                        [enc setBuffer:bSlotArr offset:pOff atIndex:6];
+                        [enc setBuffer:attnOutBuf offset:qOff atIndex:7];
+                        [enc setBuffer:bPartO offset:poOff atIndex:8];
+                        [enc setBuffer:bPartML offset:pmOff atIndex:9];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
                         [enc dispatchThreadgroups:MTLSizeMake(sp, MUSE_HQ, B) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
-                            [enc setBuffer:bPartO offset:0 atIndex:0];
-                            [enc setBuffer:bPartML offset:0 atIndex:1];
-                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
+                            [enc setBuffer:bPartO offset:poOff atIndex:0];
+                            [enc setBuffer:bPartML offset:pmOff atIndex:1];
+                            [enc setBuffer:attnOutBuf offset:qOff atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -4045,7 +4089,7 @@ struct MuseEngine {
                         }
                     }
                     // Soft-FPGA SWAR-32 XNOR diagnostic scan on Global Layer 0 when long context!
-                    if (useFrankenstein && idx == 0u && B == 1u && posArr[0] >= 4096u) {
+                    if (useFrankenstein && !segMode && idx == 0u && B == 1u && posArr[0] >= 4096u) {
                         uint32_t nTok = posArr[0] + 1u;
                         uint32_t nBlk = (nTok + 63u) / 64u;
                         uint64_t sb = (uint64_t)slotArr[0] * maxCtx;
@@ -4061,6 +4105,7 @@ struct MuseEngine {
                     }
                 }
             }
+            } // segI
             }
             if (checkThis) {
                 [enc endEncoding];
@@ -4813,21 +4858,35 @@ struct MuseEngine {
                              uint32_t (*outCandIds)[DF_SEL_TOPK] = nullptr,
                              float    (*outProbs)[DF_SEL_TOPK]   = nullptr,
                              float    *outPickProb               = nullptr) {
+        dflash2ProposeBlocks(1u, DF_BLOCK_SIZE, &slotIdx, &anchorPos, &anchorTok, &temperature,
+                             &outDraft, &outCandIds, &outProbs, &outPickProb);
+    }
+
+    // nBlk blocks of blkLen tokens (anchor + blkLen-1 masks) in ONE drafter pass, nBlk * blkLen <= 16:
+    // the fused multi-slot step drafts every decoding slot at once (e.g. 2 x 8, 3 x 5, 4 x 4).
+    // The conv1d and the non-causal attention kernels already treat rows as blocks of blkLen
+    // (t % blockSize, b / draftBlockSize); every other op is per row. Block i writes blkLen-1 drafts.
+    void dflash2ProposeBlocks(uint32_t nBlk, uint32_t blkLen, const uint32_t *slotIdx, const uint32_t *anchorPos,
+                              const uint32_t *anchorTok, const float *temps, uint32_t *const *outDraft,
+                              uint32_t (*const *outCandIds)[DF_SEL_TOPK],
+                              float    (*const *outProbs)[DF_SEL_TOPK],
+                              float    *const *outPickProb) {
         workInterval.beginStep();
         const bool pf = (dprof.level > 0 && dprofStep);
         if (pf) dprof.cbBegin(true, DecodeProfiler::S_D_EMBED);
+        const uint32_t NB = nBlk * blkLen;   // rows in this pass (<= DF_BLOCK_SIZE)
         uint32_t blkToks[DF_BLOCK_SIZE], blkPos[DF_BLOCK_SIZE], blkSlot[DF_BLOCK_SIZE];
-        blkToks[0] = anchorTok;
-        blkPos[0]  = anchorPos;
-        blkSlot[0] = slotIdx;
-        for (uint32_t i = 1; i < DF_BLOCK_SIZE; ++i) {
-            blkToks[i] = MUSE_MASK_TOK_ID;
-            blkPos[i]  = anchorPos + i;
-            blkSlot[i] = slotIdx;
+        for (uint32_t k = 0; k < nBlk; ++k) {
+            for (uint32_t i = 0; i < blkLen; ++i) {
+                uint32_t r = k * blkLen + i;
+                blkToks[r] = (i == 0u) ? anchorTok[k] : MUSE_MASK_TOK_ID;
+                blkPos[r]  = anchorPos[k] + i;
+                blkSlot[r] = slotIdx[k];
+            }
         }
-        memcpy(bTokIds.contents,  blkToks, sizeof(blkToks));
-        memcpy(bPosArr.contents,  blkPos,  sizeof(blkPos));
-        memcpy(bSlotArr.contents, blkSlot, sizeof(blkSlot));
+        memcpy(bTokIds.contents,  blkToks, NB * 4ULL);
+        memcpy(bPosArr.contents,  blkPos,  NB * 4ULL);
+        memcpy(bSlotArr.contents, blkSlot, NB * 4ULL);
 
         bool doAneLm = (useFrankenstein && ane.lmReady);
         std::vector<MuseAneJob> aneJobs;
@@ -4836,7 +4895,7 @@ struct MuseEngine {
 
         // 1. Target embed_tokens (NO embed_norm for DFlash-2!)
         {
-            EmbedFq4Params ep{ embedTokW.packOff, embedTokW.scaleOff, embedTokW.offOff, DF_BLOCK_SIZE, MUSE_H, 0u, MUSE_RMS_EPS };
+            EmbedFq4Params ep{ embedTokW.packOff, embedTokW.scaleOff, embedTokW.offOff, NB, MUSE_H, 0u, MUSE_RMS_EPS };
             [enc setComputePipelineState:pEmbed];
             [enc setBuffer:shards[embedTokW.shardIdx].mtlBuf offset:0 atIndex:0];
             [enc setBuffer:bTokIds offset:0 atIndex:1];
@@ -4845,7 +4904,7 @@ struct MuseEngine {
             [enc setBytes:&ep length:sizeof(ep) atIndex:4];
             [enc setBuffer:shards[embedTokW.scaleShardIdx].mtlBuf offset:0 atIndex:5];
             [enc setBuffer:shards[embedTokW.offShardIdx].mtlBuf offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(DF_BLOCK_SIZE, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(NB, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
         // 2. 5 Non-Causal SWA DFlash-2 Layers with Dynamic Grouped Conv1D!
@@ -4854,12 +4913,12 @@ struct MuseEngine {
             const auto &DL = dfLayers[il];
             if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_ATTN);
             // input_layernorm (standard direct BF16!)
-            encodeRmsNorm(enc, bDfHidden, DL.inNorm, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
+            encodeRmsNorm(enc, bDfHidden, DL.inNorm, bDfNormF32, bDfNormF16, NB, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
 
             // attention_conv: kernel_projection [1664, 6656] + input side=0 conv
-            encodeBf16Gemm(enc, DL.attnConvProj, noBias, bDfNormF16, bDfConvDyn, nil, DF_BLOCK_SIZE, 4u * DF_CONV_NGROUPS, MUSE_H, 0, false);
+            encodeBf16Gemm(enc, DL.attnConvProj, noBias, bDfNormF16, bDfConvDyn, nil, NB, 4u * DF_CONV_NGROUPS, MUSE_H, 0, false);
             {
-                DFlashConvParams cp{ DL.attnConvBase.byteOff, DF_BLOCK_SIZE, DF_BLOCK_SIZE, MUSE_H, DF_CONV_NGROUPS, 0u, 1u, 0u };
+                DFlashConvParams cp{ DL.attnConvBase.byteOff, NB, blkLen, MUSE_H, DF_CONV_NGROUPS, 0u, 1u, 0u };
                 [enc setComputePipelineState:pDfConv];
                 [enc setBuffer:bDfNormF32 offset:0 atIndex:0];
                 [enc setBuffer:bDfConvDyn offset:0 atIndex:1];
@@ -4867,18 +4926,18 @@ struct MuseEngine {
                 [enc setBuffer:bDfConvF32 offset:0 atIndex:3];
                 [enc setBuffer:bDfConvF16 offset:0 atIndex:4];
                 [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(MUSE_H, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                [enc dispatchThreads:MTLSizeMake(MUSE_H, NB, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
 
             // Q, K, V projections
-            encodeFq4Mat(enc, DL.qProj, bDfConvF32, bDfConvF16, bDfQ, nil, DF_BLOCK_SIZE, 0, MUSE_HQ * MUSE_HD, MUSE_HQ * MUSE_HD, 0, 0);
-            encodeFq4Mat(enc, DL.kProj, bDfConvF32, bDfConvF16, bDfK, nil, DF_BLOCK_SIZE, 0, DF_HKV * MUSE_HD,  DF_HKV * MUSE_HD,  0, 0);
-            encodeFq4Mat(enc, DL.vProj, bDfConvF32, bDfConvF16, bDfV, nil, DF_BLOCK_SIZE, 0, DF_HKV * MUSE_HD,  DF_HKV * MUSE_HD,  0, 0);
+            encodeFq4Mat(enc, DL.qProj, bDfConvF32, bDfConvF16, bDfQ, nil, NB, 0, MUSE_HQ * MUSE_HD, MUSE_HQ * MUSE_HD, 0, 0);
+            encodeFq4Mat(enc, DL.kProj, bDfConvF32, bDfConvF16, bDfK, nil, NB, 0, DF_HKV * MUSE_HD,  DF_HKV * MUSE_HD,  0, 0);
+            encodeFq4Mat(enc, DL.vProj, bDfConvF32, bDfConvF16, bDfV, nil, NB, 0, DF_HKV * MUSE_HD,  DF_HKV * MUSE_HD,  0, 0);
 
             // Weighted q_norm / k_norm + RoPE(500k), skipKvStore = 1 (draft block KV stays local!)
             {
                 QkRopeKvParams qp{
-                    DL.qNorm.byteOff, DL.kNorm.byteOff, DF_BLOCK_SIZE, MUSE_HQ, DF_HKV, MUSE_HD,
+                    DL.qNorm.byteOff, DL.kNorm.byteOff, NB, MUSE_HQ, DF_HKV, MUSE_HD,
                     1u, 1u, 0u, MUSE_SWA_WIN, MUSE_SWA_STRIDE, 1u, MUSE_ROPE_THETA, MUSE_RMS_EPS
                 };
                 [enc setComputePipelineState:pQkRopeKv];
@@ -4895,12 +4954,12 @@ struct MuseEngine {
                 [enc setBuffer:vGlobPack[0] offset:0 atIndex:10];
                 [enc setBuffer:vGlobMeta[0] offset:0 atIndex:11];
                 [enc setBytes:&qp length:sizeof(qp) atIndex:12];
-                [enc dispatchThreadgroups:MTLSizeMake(DF_BLOCK_SIZE, MUSE_HQ + DF_HKV, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(NB, MUSE_HQ + DF_HKV, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
 
             // Non-Causal SWA Attention over cached context KV + 16 draft block tokens!
             {
-                AttnParams ap{ DF_BLOCK_SIZE, MUSE_HQ, DF_HKV, MUSE_SWA_WIN, MUSE_SWA_STRIDE, 1u, 1.0f / 11.313708498984761f, 1u, DF_BLOCK_SIZE };
+                AttnParams ap{ NB, MUSE_HQ, DF_HKV, MUSE_SWA_WIN, MUSE_SWA_STRIDE, 1u, 1.0f / 11.313708498984761f, 1u, blkLen };
                 [enc setComputePipelineState:pAttnSwa];
                 [enc setBuffer:bDfQ offset:0 atIndex:0];
                 [enc setBuffer:kDfSwa[il] offset:0 atIndex:1];
@@ -4913,21 +4972,21 @@ struct MuseEngine {
                 [enc setBuffer:bPartO offset:0 atIndex:8];
                 [enc setBuffer:bPartML offset:0 atIndex:9];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(1, MUSE_HQ, DF_BLOCK_SIZE) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(1, MUSE_HQ, NB) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
 
             // Cast bDfAttnOut -> FP16, o_proj -> bDfConvF32, attention_conv side=1 + residual add into bDfHidden!
             {
-                uint32_t N = DF_BLOCK_SIZE * MUSE_HQ * MUSE_HD;
+                uint32_t N = NB * MUSE_HQ * MUSE_HD;
                 [enc setComputePipelineState:pF32ToF16];
                 [enc setBuffer:bDfAttnOut offset:0 atIndex:0];
                 [enc setBuffer:bDfAttnF16 offset:0 atIndex:1];
                 [enc setBytes:&N length:4 atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            encodeFq4Mat(enc, DL.oProj, bDfAttnOut, bDfAttnF16, bDfConvF32, nil, DF_BLOCK_SIZE, 0, MUSE_H, MUSE_H, 0, 0);
+            encodeFq4Mat(enc, DL.oProj, bDfAttnOut, bDfAttnF16, bDfConvF32, nil, NB, 0, MUSE_H, MUSE_H, 0, 0);
             {
-                DFlashConvParams cp{ DL.attnConvBase.byteOff, DF_BLOCK_SIZE, DF_BLOCK_SIZE, MUSE_H, DF_CONV_NGROUPS, 1u, 0u, 1u };
+                DFlashConvParams cp{ DL.attnConvBase.byteOff, NB, blkLen, MUSE_H, DF_CONV_NGROUPS, 1u, 0u, 1u };
                 [enc setComputePipelineState:pDfConv];
                 [enc setBuffer:bDfConvF32 offset:0 atIndex:0];
                 [enc setBuffer:bDfConvDyn offset:0 atIndex:1];
@@ -4935,15 +4994,15 @@ struct MuseEngine {
                 [enc setBuffer:bDfHidden offset:0 atIndex:3];
                 [enc setBuffer:bDfConvF16 offset:0 atIndex:4];
                 [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(MUSE_H, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                [enc dispatchThreads:MTLSizeMake(MUSE_H, NB, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
 
             // post_attention_layernorm -> mlp_conv side=0 -> SwiGLU -> mlp_conv side=1 + residual add!
             if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_FFN);
-            encodeRmsNorm(enc, bDfHidden, DL.postAttnNorm, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
-            encodeBf16Gemm(enc, DL.mlpConvProj, noBias, bDfNormF16, bDfConvDyn, nil, DF_BLOCK_SIZE, 4u * DF_CONV_NGROUPS, MUSE_H, 0, false);
+            encodeRmsNorm(enc, bDfHidden, DL.postAttnNorm, bDfNormF32, bDfNormF16, NB, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
+            encodeBf16Gemm(enc, DL.mlpConvProj, noBias, bDfNormF16, bDfConvDyn, nil, NB, 4u * DF_CONV_NGROUPS, MUSE_H, 0, false);
             {
-                DFlashConvParams cp{ DL.mlpConvBase.byteOff, DF_BLOCK_SIZE, DF_BLOCK_SIZE, MUSE_H, DF_CONV_NGROUPS, 0u, 1u, 0u };
+                DFlashConvParams cp{ DL.mlpConvBase.byteOff, NB, blkLen, MUSE_H, DF_CONV_NGROUPS, 0u, 1u, 0u };
                 [enc setComputePipelineState:pDfConv];
                 [enc setBuffer:bDfNormF32 offset:0 atIndex:0];
                 [enc setBuffer:bDfConvDyn offset:0 atIndex:1];
@@ -4951,12 +5010,12 @@ struct MuseEngine {
                 [enc setBuffer:bDfConvF32 offset:0 atIndex:3];
                 [enc setBuffer:bDfConvF16 offset:0 atIndex:4];
                 [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(MUSE_H, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                [enc dispatchThreads:MTLSizeMake(MUSE_H, NB, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
-            encodeFq4Mat(enc, DL.mlpGate, bDfConvF32, bDfConvF16, bFfnGate, nil, DF_BLOCK_SIZE, 0, MUSE_I, MUSE_I, 0, 0);
-            encodeFq4Mat(enc, DL.mlpUp,   bDfConvF32, bDfConvF16, bFfnUp,   nil, DF_BLOCK_SIZE, 0, MUSE_I, MUSE_I, 0, 0);
+            encodeFq4Mat(enc, DL.mlpGate, bDfConvF32, bDfConvF16, bFfnGate, nil, NB, 0, MUSE_I, MUSE_I, 0, 0);
+            encodeFq4Mat(enc, DL.mlpUp,   bDfConvF32, bDfConvF16, bFfnUp,   nil, NB, 0, MUSE_I, MUSE_I, 0, 0);
             {
-                uint32_t N = DF_BLOCK_SIZE * MUSE_I;
+                uint32_t N = NB * MUSE_I;
                 [enc setComputePipelineState:pSwiGlu];
                 [enc setBuffer:bFfnGate offset:0 atIndex:0];
                 [enc setBuffer:bFfnUp offset:0 atIndex:1];
@@ -4965,9 +5024,9 @@ struct MuseEngine {
                 [enc setBytes:&N length:4 atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            encodeFq4Mat(enc, DL.mlpDown, bFfnActF32, bFfnActF16, bDfConvF32, nil, DF_BLOCK_SIZE, 0, MUSE_H, MUSE_H, 0, 0);
+            encodeFq4Mat(enc, DL.mlpDown, bFfnActF32, bFfnActF16, bDfConvF32, nil, NB, 0, MUSE_H, MUSE_H, 0, 0);
             {
-                DFlashConvParams cp{ DL.mlpConvBase.byteOff, DF_BLOCK_SIZE, DF_BLOCK_SIZE, MUSE_H, DF_CONV_NGROUPS, 1u, 0u, 1u };
+                DFlashConvParams cp{ DL.mlpConvBase.byteOff, NB, blkLen, MUSE_H, DF_CONV_NGROUPS, 1u, 0u, 1u };
                 [enc setComputePipelineState:pDfConv];
                 [enc setBuffer:bDfConvF32 offset:0 atIndex:0];
                 [enc setBuffer:bDfConvDyn offset:0 atIndex:1];
@@ -4975,19 +5034,19 @@ struct MuseEngine {
                 [enc setBuffer:bDfHidden offset:0 atIndex:3];
                 [enc setBuffer:bDfConvF16 offset:0 atIndex:4];
                 [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-                [enc dispatchThreads:MTLSizeMake(MUSE_H, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                [enc dispatchThreads:MTLSizeMake(MUSE_H, NB, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
             }
         }
 
         // 3. Final DFlash norm (direct BF16) + CandidateSelector hidden_projection + Target lm_head (RAW: mult=1, no softcap!)
         if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_LMHEAD);
-        encodeRmsNorm(enc, bDfHidden, dfFinalNormW, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
-        encodeBf16Gemm(enc, dfSelHiddenW, noBias, bDfNormF16, bDfSelGate, nil, DF_BLOCK_SIZE, DF_SEL_RANK, MUSE_H, 0, false);
+        encodeRmsNorm(enc, bDfHidden, dfFinalNormW, bDfNormF32, bDfNormF16, NB, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
+        encodeBf16Gemm(enc, dfSelHiddenW, noBias, bDfNormF16, bDfSelGate, nil, NB, DF_SEL_RANK, MUSE_H, 0, false);
 
         uint32_t gpuVocabRows = doAneLm ? (MUSE_V - AneMuseFleet::LM_SLICE_ROWS) : MUSE_V;
         uint64_t lmSigV = 0;
         if (doAneLm) {
-            uint32_t B16 = DF_BLOCK_SIZE, H = MUSE_H, stride = AneMuseFleet::LM_STRIDE_H;
+            uint32_t B16 = NB, H = MUSE_H, stride = AneMuseFleet::LM_STRIDE_H;
             [enc setComputePipelineState:pAnePackLmX];
             [enc setBuffer:bDfNormF16 offset:0 atIndex:0];
             [enc setBuffer:ane.bLmX offset:0 atIndex:1];
@@ -5003,28 +5062,28 @@ struct MuseEngine {
             aneJobs.push_back({ ANE_MUSE_LMHEAD, 0u, wV, lmSigV });
             enc = dprof.newEnc(cb);
         }
-        encodeFq4Mat(enc, lmHeadW, bDfNormF32, bDfNormF16, bLogits, nil, DF_BLOCK_SIZE, 0, gpuVocabRows, MUSE_V, 0, 0);
+        encodeFq4Mat(enc, lmHeadW, bDfNormF32, bDfNormF16, bLogits, nil, NB, 0, gpuVocabRows, MUSE_V, 0, 0);
         if (doAneLm) {
             [enc endEncoding];
             [cb encodeWaitForEvent:ane.mtlEv value:lmSigV];
             enc = dprof.newEnc(cb);
-            AneLmMergeParams mp{ DF_BLOCK_SIZE, MUSE_V, gpuVocabRows, AneMuseFleet::LM_SLICE_ROWS, AneMuseFleet::LM_STRIDE_H, 1.0f, 0.0f };
+            AneLmMergeParams mp{ NB, MUSE_V, gpuVocabRows, AneMuseFleet::LM_SLICE_ROWS, AneMuseFleet::LM_STRIDE_H, 1.0f, 0.0f };
             [enc setComputePipelineState:pAneMergeLm];
             [enc setBuffer:ane.bLmY offset:0 atIndex:0];
             [enc setBuffer:bLogits offset:0 atIndex:1];
             [enc setBytes:&mp length:sizeof(mp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(AneMuseFleet::LM_SLICE_ROWS, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(AneMuseFleet::LM_SLICE_ROWS, NB, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
 
         // 4. Fast 2-Pass GPU Top-16 on [16, 202048] logits!
         if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_TOPK);
-        TopKParams tkp{ DF_BLOCK_SIZE, MUSE_V, 64u };
+        TopKParams tkp{ NB, MUSE_V, 64u };
         [enc setComputePipelineState:pTopK1];
         [enc setBuffer:bLogits offset:0 atIndex:0];
         [enc setBuffer:bDfTopKPV offset:0 atIndex:1];
         [enc setBuffer:bDfTopKPI offset:0 atIndex:2];
         [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(64u, DF_BLOCK_SIZE, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(64u, NB, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc setComputePipelineState:pTopK2];
         [enc setBuffer:bDfTopKPV offset:0 atIndex:0];
@@ -5032,7 +5091,7 @@ struct MuseEngine {
         [enc setBuffer:bDfTopKV offset:0 atIndex:2];
         [enc setBuffer:bDfTopKI offset:0 atIndex:3];
         [enc setBytes:&tkp length:sizeof(tkp) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(DF_BLOCK_SIZE, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(NB, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc endEncoding];
         if (!aneJobs.empty()) ane.submitAsync(std::move(aneJobs));
@@ -5044,11 +5103,16 @@ struct MuseEngine {
         if (doAneLm) ane.waitDone();
         double tLat0 = pf ? nowMs() : 0.0;
 
-        // 5. Fabric 4: 2x CPU AMX CandidateSelector Bigram Lattice Walk (slots 1..15!)
-        const uint32_t *candIds = (const uint32_t *)bDfTopKI.contents + DF_SEL_TOPK; // skip slot 0 (anchor)
-        const float    *uVals   = (const float *)bDfTopKV.contents    + DF_SEL_TOPK;
-        const float    *g256    = (const float *)bDfSelGate.contents  + DF_SEL_RANK;
-        amxSel.walkBlock(anchorTok, candIds, uVals, g256, temperature, rng, outDraft, outCandIds, outProbs, outPickProb);
+        // 5. Fabric 4: 2x CPU AMX CandidateSelector Bigram Lattice Walk (positions 1..blkLen-1 of each block)
+        for (uint32_t k = 0; k < nBlk; ++k) {
+            const uint32_t r0 = k * blkLen + 1u;   // skip the anchor row
+            const uint32_t *candIds = (const uint32_t *)bDfTopKI.contents + (size_t)r0 * DF_SEL_TOPK;
+            const float    *uVals   = (const float *)bDfTopKV.contents    + (size_t)r0 * DF_SEL_TOPK;
+            const float    *g256    = (const float *)bDfSelGate.contents  + (size_t)r0 * DF_SEL_RANK;
+            amxSel.walkBlock(anchorTok[k], candIds, uVals, g256, temps[k], rng, outDraft[k],
+                             outCandIds ? outCandIds[k] : nullptr, outProbs ? outProbs[k] : nullptr,
+                             outPickProb ? outPickProb[k] : nullptr, blkLen - 1u);
+        }
         if (pf) dprof.latticeMs += nowMs() - tLat0;
     }
 
@@ -5121,10 +5185,11 @@ struct MuseEngine {
                            const float    (*draftProbs)[DF_SEL_TOPK],
                            const float    *draftPickProb,
                            float temp, int topK,
-                           uint32_t &outAccepted, uint32_t &outBonusTok, bool &outHitStop) {
+                           uint32_t &outAccepted, uint32_t &outBonusTok, bool &outHitStop,
+                           uint32_t K = DF_BLOCK_SIZE - 1u) {
         outAccepted = 0; outBonusTok = 0; outHitStop = false;
         if (temp <= 1e-4f) {
-            for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
+            for (uint32_t i = 0; i < K; ++i) {
                 if (allArgmax[i] == draft[i]) {
                     outAccepted++;
                     if (isStopToken(draft[i])) { outHitStop = true; break; }
@@ -5133,15 +5198,15 @@ struct MuseEngine {
                     return;
                 }
             }
-            if (!outHitStop && outAccepted == DF_BLOCK_SIZE - 1u) {
-                outBonusTok = allArgmax[DF_BLOCK_SIZE - 1u];
+            if (!outHitStop && outAccepted == K) {
+                outBonusTok = allArgmax[K];
             }
             return;
         }
 
         std::uniform_real_distribution<float> uDist(0.0f, 1.0f);
         std::vector<std::pair<uint32_t, float>> pDist;
-        for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
+        for (uint32_t i = 0; i < K; ++i) {
             buildTargetDist(allLogits + (size_t)i * MUSE_V, temp, topK, 0.95f, pDist);
             float p_d = 0.0f;
             for (const auto &kv : pDist) {
@@ -5183,9 +5248,9 @@ struct MuseEngine {
                 return;
             }
         }
-        if (!outHitStop && outAccepted == DF_BLOCK_SIZE - 1u) {
-            outBonusTok = sampleLogits(allLogits + (size_t)(DF_BLOCK_SIZE - 1u) * MUSE_V,
-                                       temp, topK, allArgmax[DF_BLOCK_SIZE - 1u], 0.95f);
+        if (!outHitStop && outAccepted == K) {
+            outBonusTok = sampleLogits(allLogits + (size_t)(K) * MUSE_V,
+                                       temp, topK, allArgmax[K], 0.95f);
         }
     }
 
@@ -5436,7 +5501,9 @@ struct MuseEngine {
 
         // Checkpoint A: Live Head (valid if ring never wrapped OR up to 512 tokens behind head thanks to 2560 stride!)
         size_t lcpLive = std::min<size_t>(rawLcp, slot.pos);
-        if (slot.pos > MUSE_SWA_STRIDE && lcpLive + (MUSE_SWA_STRIDE - MUSE_SWA_WIN) < slot.pos) lcpLive = 0;
+        // Speculative steps write up to DF_BLOCK_SIZE rows past pos (rejected drafts included), which
+        // overwrite the ring entries just behind the reusable window: keep that margin out of reach.
+        if (slot.pos > MUSE_SWA_STRIDE && lcpLive + (MUSE_SWA_STRIDE - MUSE_SWA_WIN - DF_BLOCK_SIZE) < slot.pos) lcpLive = 0;
         if (lcpLive > 0 && hasDFlash && !slot.dflashKvValid && (reqToks.size() - lcpLive) < MUSE_SWA_WIN) lcpLive = 0;
 
         // Checkpoint B: Pre-Decode SWA Snapshot (saved at prefill end BEFORE decode overwrites SWA ring!)
@@ -6044,6 +6111,478 @@ struct MuseEngine {
 
         double lastTelemEmit = nowMs();
 
+        // FRANKENSTEIN_MUSE_ROUTE_TRACE=1: one stderr line per decode step and slot (debugging aid)
+        const bool routeTrace = (getenv("FRANKENSTEIN_MUSE_ROUTE_TRACE") && atoi(getenv("FRANKENSTEIN_MUSE_ROUTE_TRACE")) > 0);
+        // 4a. Single-Slot Decode with Neural Reflex Copy-Drafter + Measured-Cost AdaptiveK + DFlash-2!
+        //     Returns false when AdaptiveK parks the slot on the Mono route (caller runs a plain pass).
+        auto soloSpecStep = [&](MuseSlot &s, int pfSlot) -> bool {
+            if (s.pos + DF_BLOCK_SIZE >= maxCtx) { finishSlot(s, "length"); return true; }
+
+            uint32_t maxRemDrafts = (s.maxTokens > s.genCount + 1u) ? (s.maxTokens - s.genCount - 1u) : 0u;
+            uint32_t maxCopyK = std::min<uint32_t>(DF_BLOCK_SIZE - 1u, maxRemDrafts);
+            uint32_t copyDraft[DF_BLOCK_SIZE] = {0};
+            uint32_t copyGram = 0u;
+            uint32_t copyLen = (maxCopyK >= 2u)
+                ? s.reflexDrafter.propose(s.historyToks, s.nextTok, maxCopyK, copyDraft, &copyGram,
+                                          s.adaptiveK.copyAlpha() >= 0.45f)
+                : 0u;
+
+            bool canDFlash = (hasDFlash && s.specK > 0 && maxRemDrafts >= 1u);
+            frank::AdaptiveKController::Input akIn;
+            akIn.maxModelK     = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
+            akIn.baseModelK    = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
+            akIn.fixedModelK   = true; // DFlash-2 always proposes a fixed 15-token parallel block (B=16)
+            akIn.maxCopyK      = maxCopyK;
+            akIn.copyLen       = copyLen;
+            akIn.copyMatchGram = copyGram;
+            akIn.maxDrafts     = std::max(maxRemDrafts, canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u);
+            auto akChoice = s.adaptiveK.decide(akIn);
+            s.lastRoute = akChoice.route;
+
+            if (akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 2u && copyLen >= akChoice.k) {
+                // ZERO-COST PROMPT-SUFFIX COPY SPECULATION (skips 5L DFlash-2 + LM_HEAD + AMX walk completely!)
+                uint32_t K = akChoice.k;
+                uint32_t Bver = K + 1u;
+                s.lastSpecK = K;
+                lastCopySpecK = K;
+                double tStep0 = nowMs();
+
+                uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
+                verToks[0] = s.nextTok;
+                verPos[0]  = s.pos;
+                verSlot[0] = (uint32_t)s.slotId;
+                for (uint32_t i = 0; i < K; ++i) {
+                    verToks[i + 1u] = copyDraft[i];
+                    verPos[i + 1u]  = s.pos + 1u + i;
+                    verSlot[i + 1u] = (uint32_t)s.slotId;
+                }
+                forwardTargetBatch(verToks, verPos, verSlot, Bver, hasDFlash, true, false);
+
+                const float    *allLogits = (const float *)bLogits.contents;
+                const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+                uint32_t accepted = 0, bonusTok = 0;
+                bool hitStop = false;
+                verifyCopyDraftBlock(allLogits, allArgmax, copyDraft, K, s.temp, s.topK, accepted, bonusTok, hitStop);
+
+                uint32_t nCommitted = 1u + accepted;
+                if (routeTrace) fprintf(stderr, "[Route] %s pos=%u solo copy K=%u acc=%u B=%u\n", s.reqId.c_str(), s.pos, K, accepted, Bver);
+                for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
+                if (hasDFlash) dflash2InjectContext(verPos, verSlot, nCommitted);
+                s.pos += nCommitted;
+                s.dflashPos = s.pos;
+
+                dfDraftedTot.fetch_add(K);
+                dfAcceptedTot.fetch_add(accepted);
+
+                uint32_t emittedNow = 0;
+                bool finished = false;
+                const char *finReason = "stop";
+                for (uint32_t i = 0; i < accepted; ++i) {
+                    uint32_t t = copyDraft[i];
+                    if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
+                    printf("TOK %s %u M\n", s.reqId.c_str(), t);
+                    s.genCount++; emittedNow++;
+                    if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
+                }
+                if (!finished) {
+                    if (isStopToken(bonusTok)) {
+                        finished = true; finReason = "stop";
+                    } else {
+                        printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
+                        s.genCount++; emittedNow++;
+                        s.nextTok = bonusTok;
+                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                    }
+                }
+                fflush(stdout);
+                totalTokGen.fetch_add(emittedNow);
+
+                double roundMs = std::max(nowMs() - tStep0, 0.1);
+                s.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, K, accepted, (float)roundMs });
+                reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
+                reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
+                reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
+
+                s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
+                lastDecodeTps = s.decodeTps;
+
+                if (finished) {
+                    finishSlot(s, finReason);
+                    bool anyStillActive = false;
+                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                    emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
+                    lastTelemEmit = nowMs();
+                } else if (nowMs() - lastTelemEmit >= 120.0) {
+                    emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
+                    lastTelemEmit = nowMs();
+                }
+                return true;
+            }
+
+            if (akChoice.route == frank::AdaptiveKController::Route::Model && canDFlash) {
+                s.lastSpecK = DF_BLOCK_SIZE - 1u;
+                double tStep0 = nowMs();
+                if (dprof.level) { dprofStep = true; dprof.stepBegin(); }
+                uint32_t draft[DF_BLOCK_SIZE - 1u];
+                uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                float    draftPickP[DF_BLOCK_SIZE - 1u];
+                dflash2ProposeBlock((uint32_t)s.slotId, s.pos, s.nextTok, s.temp, draft, draftCands, draftProbs, draftPickP);
+
+                // Target B=16 parallel verify pass (reads 14.36 GB weights ONCE for all 16 tokens!)
+                uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
+                verToks[0] = s.nextTok;
+                verPos[0]  = s.pos;
+                verSlot[0] = (uint32_t)s.slotId;
+                for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
+                    verToks[i + 1u] = draft[i];
+                    verPos[i + 1u]  = s.pos + 1u + i;
+                    verSlot[i + 1u] = (uint32_t)s.slotId;
+                }
+                forwardTargetBatch(verToks, verPos, verSlot, DF_BLOCK_SIZE, true, true, false);
+
+                // Exact unbiased speculative verification (greedy OR exact rejection sampling at temp + top_p=0.95!)
+                const float    *allLogits = (const float *)bLogits.contents;
+                const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+                uint32_t accepted = 0, bonusTok = 0;
+                bool hitStop = false;
+                double tAcc0 = dprof.level ? nowMs() : 0.0;
+                verifyDFlashBlock(allLogits, allArgmax, draft, draftCands, draftProbs, draftPickP,
+                                  s.temp, s.topK, accepted, bonusTok, hitStop);
+                if (dprof.level) dprof.acceptMs += nowMs() - tAcc0;
+
+                // Commit accepted+1 tokens (anchor + accepted drafts) into history & inject into DFlash-2 KV!
+                uint32_t nCommitted = 1u + accepted;
+                if (routeTrace) fprintf(stderr, "[Route] %s pos=%u solo model K=15 acc=%u B=16\n", s.reqId.c_str(), s.pos, accepted);
+                for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
+                dflash2InjectContext(verPos, verSlot, nCommitted);
+                s.pos += nCommitted;
+                s.dflashPos = s.pos;
+
+                dfDraftedTot.fetch_add(DF_BLOCK_SIZE - 1u);
+                dfAcceptedTot.fetch_add(accepted);
+
+                // Stream emitted tokens (accepted drafts as 'M', target bonus as 'T')
+                uint32_t emittedNow = 0;
+                bool finished = false;
+                const char *finReason = "stop";
+                for (uint32_t i = 0; i < accepted; ++i) {
+                    uint32_t t = draft[i];
+                    if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
+                    printf("TOK %s %u M\n", s.reqId.c_str(), t);
+                    s.genCount++; emittedNow++;
+                    if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
+                }
+                if (!finished) {
+                    if (isStopToken(bonusTok)) {
+                        finished = true; finReason = "stop";
+                    } else {
+                        printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
+                        s.genCount++; emittedNow++;
+                        s.nextTok = bonusTok;
+                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                    }
+                }
+                fflush(stdout);
+                totalTokGen.fetch_add(emittedNow);
+
+                double roundMs = std::max(nowMs() - tStep0, 0.1);
+                s.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, DF_BLOCK_SIZE - 1u, accepted, (float)roundMs });
+                if (dprof.level) { dprof.stepEnd(accepted, emittedNow); dprofStep = false; }
+                reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
+                reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
+                reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
+
+                s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
+                lastDecodeTps = s.decodeTps;
+
+                if (finished) {
+                    finishSlot(s, finReason);
+                    bool anyStillActive = false;
+                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+                    emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
+                    lastTelemEmit = nowMs();
+                } else if (nowMs() - lastTelemEmit >= 120.0) {
+                    emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
+                    lastTelemEmit = nowMs();
+                }
+                return true;
+            }
+            // Route::Mono falls through cleanly to 4b single-step decode (recording costMs[0]!)
+            s.lastSpecK = 0u;
+            return false;
+        };
+
+        // 4b. One batched plain-decode pass over slots ds (one token per slot; Mono B=1 when parked by
+        //     AdaptiveK or without DFlash). Returns false once no slot is active any more.
+        auto denseOnce = [&](const std::vector<int> &ds) -> bool {
+            double tStep0 = nowMs();
+            uint32_t B = (uint32_t)ds.size();
+            uint32_t tokBuf[16], posBuf[16], slotBuf[16];
+            for (uint32_t i = 0; i < B; ++i) {
+                auto &s = slots[ds[i]];
+                tokBuf[i]  = s.nextTok;
+                posBuf[i]  = s.pos;
+                slotBuf[i] = (uint32_t)s.slotId;
+            }
+            dprofB1 = (dprof.level > 0 && B == 1u);
+            forwardTargetBatch(tokBuf, posBuf, slotBuf, B, hasDFlash, true, false);
+            if (dprofB1) { dprof.b1WallMs += nowMs() - tStep0; dprof.b1Passes++; dprofB1 = false; }
+            if (hasDFlash) dflash2InjectContext(posBuf, slotBuf, B);
+
+            const float    *allLogits = (const float *)bLogits.contents;
+            const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+            double roundMs = std::max(nowMs() - tStep0, 0.1);
+            double dtStep = roundMs / 1000.0;
+            if (B == 1u) {
+                auto &s = slots[ds[0]];
+                s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)roundMs });
+                reflexCalib.costMs[0]      = s.adaptiveK.costMs[0];
+                reflexCalib.pricedRound[0] = s.adaptiveK.pricedRound[0];
+            }
+            uint32_t emittedTot = 0;
+
+            for (uint32_t i = 0; i < B; ++i) {
+                auto &s = slots[ds[i]];
+                if (routeTrace) fprintf(stderr, "[Route] %s pos=%u dense B=%u\n", s.reqId.c_str(), s.pos, B);
+                s.historyToks.push_back(s.nextTok);
+                s.pos++;
+                s.dflashPos = s.pos;
+                uint32_t tok = sampleLogits(allLogits + (size_t)i * MUSE_V, s.temp, s.topK, allArgmax[i]);
+                if (isStopToken(tok)) {
+                    finishSlot(s, "stop");
+                } else if (s.pos + 2u >= maxCtx) {
+                    finishSlot(s, "length");
+                } else {
+                    printf("TOK %s %u T\n", s.reqId.c_str(), tok);
+                    s.genCount++; emittedTot++;
+                    s.nextTok = tok;
+                    s.decodeTps = 1.0 / dtStep;
+                    if (s.genCount >= s.maxTokens) finishSlot(s, "length");
+                }
+            }
+            fflush(stdout);
+            totalTokGen.fetch_add(emittedTot);
+            lastDecodeTps = (double)B / dtStep;
+            bool anyStillActive = false;
+            for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+            if (!anyStillActive) { emitTelemetry("IDLE"); lastTelemEmit = nowMs(); return false; }
+            if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry("FUSED"); lastTelemEmit = nowMs(); }
+            return true;
+        };
+
+        // Multi-slot decode strategy (profile knob museFusedSpec; FRANKENSTEIN_MUSE_FUSED_SPEC):
+        //   off = 4b batched plain decode, on = 4c fused speculation for 2..4 decoding slots.
+        const bool fusedSpec = hasDFlash && hw.profile.museFusedSpec;
+        // Attention keeps upstream's kernel choice (tiled from tiledAttnMinB = 8 rows, per-token below),
+        // so single-request output is unchanged. A fused segment can therefore round differently from
+        // the same rows in a solo step, and greedy streams may fork at near-ties, as upstream's batched
+        // multi-slot decode already did. (Forcing tiled kernels for all multi-row passes made short
+        // contexts match but changed solo output, and past 8K routed short solo passes through sparse
+        // attention; tiled results also depend on pair/split boundaries past 2K, so it could not
+        // guarantee alone == concurrent anyway.)
+        if (const char *e = getenv("FRANKENSTEIN_MUSE_TILED_MIN_B")) tiledAttnMinB = (uint32_t)std::max(1, atoi(e));
+        // Fused split of the 16-row verify: slots x block (2 x 8, 3 x 5, 4 x 4). Up to 4 slots; with more
+        // than 4 decoding slots the blocks get too short to pay for the drafter, and 4b takes over.
+        static constexpr uint32_t MULTI_SPEC_MAX_SLOTS = 4u;
+        uint32_t fusedBlkOverride = 0u;
+        if (const char *e = getenv("FRANKENSTEIN_MUSE_FUSED_BLOCK")) fusedBlkOverride = (uint32_t)std::max(0, atoi(e));
+        auto fusedBlockLen = [&](uint32_t n) -> uint32_t {
+            uint32_t b = DF_BLOCK_SIZE / std::max(1u, n);
+            if (fusedBlkOverride >= 2u) b = std::min(b, fusedBlkOverride);
+            return std::max(2u, b);
+        };
+        // Fused-step accounting for the stderr summary (finishSlot reports per request via dprof).
+        uint64_t fusedSteps = 0, fusedRows = 0, fusedEmitted = 0;
+        double fusedMsTot = 0.0;
+
+        auto pollCancels = [&]() {
+            for (auto &s : slots) {
+                if (s.active && checkCancelled(s.reqId)) {
+                    { std::lock_guard<std::mutex> lk(reqMtx); cancelMap.erase(s.reqId); }
+                    finishSlot(s, "cancelled");
+                }
+            }
+        };
+
+        // 4c. Fused multi-slot speculation (Stage B). One step for all decoding slots ds:
+        //   1. per slot, a draft of up to blkLen-1 tokens: a prompt-suffix copy draft when its expected
+        //      accepted length beats the model's, else DFlash-2 (all model-drafted slots share ONE drafter
+        //      pass of nBlk blocks x blkLen rows, each block with its own anchor, position and draft KV);
+        //   2. ONE target verify pass over all slots' rows (<= 16): the FQ4 GEMMs and LM head read the
+        //      weights once for every slot; attention runs per slot segment over that slot's own KV;
+        //   3. per slot: exact greedy / rejection-sampling acceptance, KV commit (pos advance), stream.
+        //   4. ONE DFlash-2 context injection for every verify row (rows past a slot's accepted prefix sit
+        //      at positions >= its new head, which no draft reads before they are rewritten).
+        auto fusedSpecStep = [&](const std::vector<int> &ds, int pfSlot) {
+            using AK = frank::AdaptiveKController;
+            struct FS {
+                MuseSlot *s = nullptr;
+                uint32_t K = 0, row0 = 0;
+                AK::Route route = AK::Route::Mono;
+                uint32_t draft[DF_BLOCK_SIZE - 1u] = {};
+                uint32_t cands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                float    probs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
+                float    pick[DF_BLOCK_SIZE - 1u];
+            };
+            const uint32_t blkLen = fusedBlockLen((uint32_t)ds.size());
+            FS fs[MULTI_SPEC_MAX_SLOTS];
+            uint32_t nf = 0;
+            double tStep0 = nowMs();
+            for (int si : ds) {
+                auto &s = slots[si];
+                if (!(s.active && !s.prefilling && s.hasNextTok) || nf >= MULTI_SPEC_MAX_SLOTS) continue;
+                if (s.pos + DF_BLOCK_SIZE >= maxCtx) { finishSlot(s, "length"); continue; }
+                FS &f = fs[nf++];
+                f.s = &s;
+                uint32_t maxRem = (s.maxTokens > s.genCount + 1u) ? (s.maxTokens - s.genCount - 1u) : 0u;
+                uint32_t kMax = std::min(blkLen - 1u, maxRem);
+                bool canModel = (hasDFlash && s.specK > 0 && kMax >= 1u);
+                if (kMax >= 2u) {
+                    uint32_t gram = 0u;
+                    uint32_t copyLen = s.reflexDrafter.propose(s.historyToks, s.nextTok, kMax, f.draft, &gram,
+                                                               s.adaptiveK.copyAlpha() >= 0.45f);
+                    float ac = s.adaptiveK.copyAlpha();
+                    if (copyLen >= 2u && (gram >= 4u || (gram == 3u && ac >= 0.50f))) {
+                        if (gram >= 5u) ac = std::max(ac, 0.88f);
+                        else if (gram == 4u) ac = std::max(ac, 0.78f);
+                        float am = canModel ? s.adaptiveK.alpha() : 0.0f;
+                        if (AK::expectedTokens(ac, copyLen) >= AK::expectedTokens(am, canModel ? kMax : 0u)) {
+                            f.route = AK::Route::Copy;
+                            f.K = copyLen;
+                        }
+                    }
+                }
+                if (f.route == AK::Route::Mono && canModel) { f.route = AK::Route::Model; f.K = kMax; }
+            }
+            if (nf == 0u) return;
+
+            if (dprof.level) { dprofStep = true; dprof.stepBegin(); }
+            // 1. One drafter pass for every model-drafted slot
+            {
+                uint32_t nB = 0, bSlot[MULTI_SPEC_MAX_SLOTS], bPos[MULTI_SPEC_MAX_SLOTS], bTok[MULTI_SPEC_MAX_SLOTS];
+                float bTemp[MULTI_SPEC_MAX_SLOTS];
+                uint32_t *bDraft[MULTI_SPEC_MAX_SLOTS];
+                uint32_t (*bCands[MULTI_SPEC_MAX_SLOTS])[DF_SEL_TOPK];
+                float (*bProbs[MULTI_SPEC_MAX_SLOTS])[DF_SEL_TOPK];
+                float *bPick[MULTI_SPEC_MAX_SLOTS];
+                for (uint32_t i = 0; i < nf; ++i) {
+                    if (fs[i].route != AK::Route::Model) continue;
+                    MuseSlot &s = *fs[i].s;
+                    bSlot[nB] = (uint32_t)s.slotId; bPos[nB] = s.pos; bTok[nB] = s.nextTok; bTemp[nB] = s.temp;
+                    bDraft[nB] = fs[i].draft; bCands[nB] = fs[i].cands; bProbs[nB] = fs[i].probs; bPick[nB] = fs[i].pick;
+                    nB++;
+                }
+                if (nB > 0u) dflash2ProposeBlocks(nB, blkLen, bSlot, bPos, bTok, bTemp, bDraft, bCands, bProbs, bPick);
+            }
+
+            // 2. One verify pass: slot segments [anchor, drafts...]
+            uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
+            AttnSegs segs;
+            uint32_t B = 0;
+            for (uint32_t i = 0; i < nf; ++i) {
+                FS &f = fs[i];
+                MuseSlot &s = *f.s;
+                f.row0 = B;
+                segs.start[segs.n++] = B;
+                verToks[B] = s.nextTok; verPos[B] = s.pos; verSlot[B] = (uint32_t)s.slotId; B++;
+                for (uint32_t k = 0; k < f.K; ++k) {
+                    verToks[B] = f.draft[k]; verPos[B] = s.pos + 1u + k; verSlot[B] = (uint32_t)s.slotId; B++;
+                }
+            }
+            segs.start[segs.n] = B;
+            forwardTargetBatch(verToks, verPos, verSlot, B, true, true, false, nil, 0u, nullptr, &segs);
+
+            // 3. Per-slot acceptance + commit + stream
+            const float    *allLogits = (const float *)bLogits.contents;
+            const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
+            uint32_t accSum = 0, emitSum = 0;
+            double tAcc0 = dprof.level ? nowMs() : 0.0;
+            uint32_t accepted[MULTI_SPEC_MAX_SLOTS], bonus[MULTI_SPEC_MAX_SLOTS];
+            for (uint32_t i = 0; i < nf; ++i) {
+                FS &f = fs[i];
+                MuseSlot &s = *f.s;
+                const float *lg = allLogits + (size_t)f.row0 * MUSE_V;
+                const uint32_t *am = allArgmax + f.row0;
+                bool hitStop = false;
+                accepted[i] = 0u; bonus[i] = 0u;
+                if (f.route == AK::Route::Copy) {
+                    verifyCopyDraftBlock(lg, am, f.draft, f.K, s.temp, s.topK, accepted[i], bonus[i], hitStop);
+                } else if (f.route == AK::Route::Model) {
+                    verifyDFlashBlock(lg, am, f.draft, f.cands, f.probs, f.pick, s.temp, s.topK, accepted[i], bonus[i], hitStop, f.K);
+                } else {
+                    bonus[i] = sampleLogits(lg, s.temp, s.topK, am[0]);
+                }
+            }
+            if (dprof.level) dprof.acceptMs += nowMs() - tAcc0;
+            for (uint32_t i = 0; i < nf; ++i) {
+                FS &f = fs[i];
+                MuseSlot &s = *f.s;
+                uint32_t nCommitted = 1u + accepted[i];
+                if (routeTrace) fprintf(stderr, "[Route] %s pos=%u fused route=%d K=%u acc=%u row0=%u B=%u\n", s.reqId.c_str(), s.pos,
+                                        (int)f.route, f.K, accepted[i], f.row0, B);
+                for (uint32_t k = 0; k < nCommitted; ++k) s.historyToks.push_back(verToks[f.row0 + k]);
+                s.pos += nCommitted;
+                s.dflashPos = s.pos;
+            }
+            // 4. One DFlash-2 injection for all rows (see above)
+            dflash2InjectContext(verPos, verSlot, B);
+
+            double stepMs = std::max(nowMs() - tStep0, 0.1);
+            for (uint32_t i = 0; i < nf; ++i) {
+                FS &f = fs[i];
+                MuseSlot &s = *f.s;
+                if (f.route != AK::Route::Mono && f.K > 0u) {
+                    dfDraftedTot.fetch_add(f.K);
+                    dfAcceptedTot.fetch_add(accepted[i]);
+                    // acceptance only: roundMs 0 leaves the solo-step cost calibration untouched
+                    s.adaptiveK.observe({ f.route, f.K, accepted[i], 0.0f });
+                    reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
+                    if (f.route == AK::Route::Copy) lastCopySpecK = f.K;
+                }
+                s.lastRoute = f.route;
+                s.lastSpecK = f.K;
+                accSum += accepted[i];
+                uint32_t emittedNow = 0;
+                bool finished = false;
+                const char *finReason = "stop";
+                for (uint32_t k = 0; k < accepted[i]; ++k) {
+                    uint32_t t = f.draft[k];
+                    if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
+                    printf("TOK %s %u M\n", s.reqId.c_str(), t);
+                    s.genCount++; emittedNow++;
+                    if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
+                }
+                if (!finished) {
+                    if (isStopToken(bonus[i])) {
+                        finished = true; finReason = "stop";
+                    } else {
+                        printf("TOK %s %u T\n", s.reqId.c_str(), bonus[i]);
+                        s.genCount++; emittedNow++;
+                        s.nextTok = bonus[i];
+                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                    }
+                }
+                emitSum += emittedNow;
+                s.decodeTps = (double)std::max(emittedNow, 1u) / (stepMs / 1000.0);
+                if (finished) finishSlot(s, finReason);
+            }
+            fflush(stdout);
+            totalTokGen.fetch_add(emitSum);
+            if (dprof.level) { dprof.stepEnd(accSum, emitSum); dprofStep = false; }
+            lastDecodeTps = (double)emitSum / (stepMs / 1000.0);
+            fusedSteps++; fusedRows += B; fusedEmitted += emitSum; fusedMsTot += stepMs;
+            if (dprof.level && (fusedSteps % 64u) == 0u) {
+                fprintf(stderr, "[Muse Fused] %llu steps: %.1f rows, %.2f tok emitted, %.1f ms per step (%.1f tok/s aggregate)\n",
+                        (unsigned long long)fusedSteps, (double)fusedRows / fusedSteps, (double)fusedEmitted / fusedSteps,
+                        fusedMsTot / fusedSteps, 1000.0 * fusedEmitted / std::max(fusedMsTot, 1.0));
+            }
+            bool anyStillActive = false;
+            for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
+            if (!anyStillActive) { emitTelemetry("IDLE"); lastTelemEmit = nowMs(); }
+            else if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE"); lastTelemEmit = nowMs(); }
+        };
+
         while (!quitFlag.load()) {
             // 1. Admit queued requests into idle slots
             {
@@ -6356,201 +6895,26 @@ struct MuseEngine {
                 continue;
             }
 
-            // 4a. Single-Slot Decode with Neural Reflex Copy-Drafter + Measured-Cost AdaptiveK + DFlash-2!
             if (decSlots.size() == 1u) {
-                auto &s = slots[decSlots[0]];
-                if (s.pos + DF_BLOCK_SIZE >= maxCtx) { finishSlot(s, "length"); continue; }
-
-                uint32_t maxRemDrafts = (s.maxTokens > s.genCount + 1u) ? (s.maxTokens - s.genCount - 1u) : 0u;
-                uint32_t maxCopyK = std::min<uint32_t>(DF_BLOCK_SIZE - 1u, maxRemDrafts);
-                uint32_t copyDraft[DF_BLOCK_SIZE] = {0};
-                uint32_t copyGram = 0u;
-                uint32_t copyLen = (maxCopyK >= 2u)
-                    ? s.reflexDrafter.propose(s.historyToks, s.nextTok, maxCopyK, copyDraft, &copyGram,
-                                              s.adaptiveK.copyAlpha() >= 0.45f)
-                    : 0u;
-
-                bool canDFlash = (hasDFlash && s.specK > 0 && maxRemDrafts >= 1u);
-                frank::AdaptiveKController::Input akIn;
-                akIn.maxModelK     = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
-                akIn.baseModelK    = canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u;
-                akIn.fixedModelK   = true; // DFlash-2 always proposes a fixed 15-token parallel block (B=16)
-                akIn.maxCopyK      = maxCopyK;
-                akIn.copyLen       = copyLen;
-                akIn.copyMatchGram = copyGram;
-                akIn.maxDrafts     = std::max(maxRemDrafts, canDFlash ? (DF_BLOCK_SIZE - 1u) : 0u);
-                auto akChoice = s.adaptiveK.decide(akIn);
-                s.lastRoute = akChoice.route;
-
-                if (akChoice.route == frank::AdaptiveKController::Route::Copy && akChoice.k >= 2u && copyLen >= akChoice.k) {
-                    // ZERO-COST PROMPT-SUFFIX COPY SPECULATION (skips 5L DFlash-2 + LM_HEAD + AMX walk completely!)
-                    uint32_t K = akChoice.k;
-                    uint32_t Bver = K + 1u;
-                    s.lastSpecK = K;
-                    lastCopySpecK = K;
-                    double tStep0 = nowMs();
-
-                    uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
-                    verToks[0] = s.nextTok;
-                    verPos[0]  = s.pos;
-                    verSlot[0] = (uint32_t)s.slotId;
-                    for (uint32_t i = 0; i < K; ++i) {
-                        verToks[i + 1u] = copyDraft[i];
-                        verPos[i + 1u]  = s.pos + 1u + i;
-                        verSlot[i + 1u] = (uint32_t)s.slotId;
-                    }
-                    forwardTargetBatch(verToks, verPos, verSlot, Bver, hasDFlash, true, false);
-
-                    const float    *allLogits = (const float *)bLogits.contents;
-                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                    uint32_t accepted = 0, bonusTok = 0;
-                    bool hitStop = false;
-                    verifyCopyDraftBlock(allLogits, allArgmax, copyDraft, K, s.temp, s.topK, accepted, bonusTok, hitStop);
-
-                    uint32_t nCommitted = 1u + accepted;
-                    for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
-                    if (hasDFlash) dflash2InjectContext(verPos, verSlot, nCommitted);
-                    s.pos += nCommitted;
-                    s.dflashPos = s.pos;
-
-                    dfDraftedTot.fetch_add(K);
-                    dfAcceptedTot.fetch_add(accepted);
-
-                    uint32_t emittedNow = 0;
-                    bool finished = false;
-                    const char *finReason = "stop";
-                    for (uint32_t i = 0; i < accepted; ++i) {
-                        uint32_t t = copyDraft[i];
-                        if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
-                        printf("TOK %s %u M\n", s.reqId.c_str(), t);
-                        s.genCount++; emittedNow++;
-                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
-                    }
-                    if (!finished) {
-                        if (isStopToken(bonusTok)) {
-                            finished = true; finReason = "stop";
-                        } else {
-                            printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
-                            s.genCount++; emittedNow++;
-                            s.nextTok = bonusTok;
-                            if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
+                if (soloSpecStep(slots[decSlots[0]], pfSlot)) continue;
+            } else if (fusedSpec && decSlots.size() <= MULTI_SPEC_MAX_SLOTS) {
+                // 4c. Fused multi-slot speculation: every decoding slot keeps DFlash-2 (and prompt-suffix
+                //     copy) drafting; all slots' blocks are drafted in one drafter pass and verified in one
+                //     B<=16 target pass. With a prefill pending, run a short burst (about the time the dense path's
+                //     6-pass burst takes) between prefill chunks so decoding sessions don't starve.
+                const int burstMax = (pfSlot >= 0) ? 4 : 1;
+                for (int bi = 0; bi < burstMax; ++bi) {
+                    if (bi > 0) {
+                        pollCancels();
+                        decSlots.clear();
+                        for (int i = 0; i < (int)slots.size(); ++i) {
+                            if (slots[i].active && !slots[i].prefilling && slots[i].hasNextTok) decSlots.push_back(i);
                         }
+                        if (decSlots.size() < 2u) break;
                     }
-                    fflush(stdout);
-                    totalTokGen.fetch_add(emittedNow);
-
-                    double roundMs = std::max(nowMs() - tStep0, 0.1);
-                    s.adaptiveK.observe({ frank::AdaptiveKController::Route::Copy, K, accepted, (float)roundMs });
-                    reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
-                    reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
-                    reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
-
-                    s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
-                    lastDecodeTps = s.decodeTps;
-
-                    if (finished) {
-                        finishSlot(s, finReason);
-                        bool anyStillActive = false;
-                        for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
-                        emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
-                        lastTelemEmit = nowMs();
-                    } else if (nowMs() - lastTelemEmit >= 120.0) {
-                        emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
-                        lastTelemEmit = nowMs();
-                    }
-                    continue;
+                    fusedSpecStep(decSlots, pfSlot);
                 }
-
-                if (akChoice.route == frank::AdaptiveKController::Route::Model && canDFlash) {
-                    s.lastSpecK = DF_BLOCK_SIZE - 1u;
-                    double tStep0 = nowMs();
-                    if (dprof.level) { dprofStep = true; dprof.stepBegin(); }
-                    uint32_t draft[DF_BLOCK_SIZE - 1u];
-                    uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
-                    float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
-                    float    draftPickP[DF_BLOCK_SIZE - 1u];
-                    dflash2ProposeBlock((uint32_t)s.slotId, s.pos, s.nextTok, s.temp, draft, draftCands, draftProbs, draftPickP);
-
-                    // Target B=16 parallel verify pass (reads 14.36 GB weights ONCE for all 16 tokens!)
-                    uint32_t verToks[DF_BLOCK_SIZE], verPos[DF_BLOCK_SIZE], verSlot[DF_BLOCK_SIZE];
-                    verToks[0] = s.nextTok;
-                    verPos[0]  = s.pos;
-                    verSlot[0] = (uint32_t)s.slotId;
-                    for (uint32_t i = 0; i < DF_BLOCK_SIZE - 1u; ++i) {
-                        verToks[i + 1u] = draft[i];
-                        verPos[i + 1u]  = s.pos + 1u + i;
-                        verSlot[i + 1u] = (uint32_t)s.slotId;
-                    }
-                    forwardTargetBatch(verToks, verPos, verSlot, DF_BLOCK_SIZE, true, true, false);
-
-                    // Exact unbiased speculative verification (greedy OR exact rejection sampling at temp + top_p=0.95!)
-                    const float    *allLogits = (const float *)bLogits.contents;
-                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                    uint32_t accepted = 0, bonusTok = 0;
-                    bool hitStop = false;
-                    double tAcc0 = dprof.level ? nowMs() : 0.0;
-                    verifyDFlashBlock(allLogits, allArgmax, draft, draftCands, draftProbs, draftPickP,
-                                      s.temp, s.topK, accepted, bonusTok, hitStop);
-                    if (dprof.level) dprof.acceptMs += nowMs() - tAcc0;
-
-                    // Commit accepted+1 tokens (anchor + accepted drafts) into history & inject into DFlash-2 KV!
-                    uint32_t nCommitted = 1u + accepted;
-                    for (uint32_t i = 0; i < nCommitted; ++i) s.historyToks.push_back(verToks[i]);
-                    dflash2InjectContext(verPos, verSlot, nCommitted);
-                    s.pos += nCommitted;
-                    s.dflashPos = s.pos;
-
-                    dfDraftedTot.fetch_add(DF_BLOCK_SIZE - 1u);
-                    dfAcceptedTot.fetch_add(accepted);
-
-                    // Stream emitted tokens (accepted drafts as 'M', target bonus as 'T')
-                    uint32_t emittedNow = 0;
-                    bool finished = false;
-                    const char *finReason = "stop";
-                    for (uint32_t i = 0; i < accepted; ++i) {
-                        uint32_t t = draft[i];
-                        if (isStopToken(t)) { finished = true; finReason = "stop"; break; }
-                        printf("TOK %s %u M\n", s.reqId.c_str(), t);
-                        s.genCount++; emittedNow++;
-                        if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; break; }
-                    }
-                    if (!finished) {
-                        if (isStopToken(bonusTok)) {
-                            finished = true; finReason = "stop";
-                        } else {
-                            printf("TOK %s %u T\n", s.reqId.c_str(), bonusTok);
-                            s.genCount++; emittedNow++;
-                            s.nextTok = bonusTok;
-                            if (s.genCount >= s.maxTokens) { finished = true; finReason = "length"; }
-                        }
-                    }
-                    fflush(stdout);
-                    totalTokGen.fetch_add(emittedNow);
-
-                    double roundMs = std::max(nowMs() - tStep0, 0.1);
-                    s.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, DF_BLOCK_SIZE - 1u, accepted, (float)roundMs });
-                    if (dprof.level) { dprof.stepEnd(accepted, emittedNow); dprofStep = false; }
-                    reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
-                    reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
-                    reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
-
-                    s.decodeTps = (double)std::max(emittedNow, 1u) / (roundMs / 1000.0);
-                    lastDecodeTps = s.decodeTps;
-
-                    if (finished) {
-                        finishSlot(s, finReason);
-                        bool anyStillActive = false;
-                        for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
-                        emitTelemetry(anyStillActive ? (pfSlot >= 0 ? "PREFILL" : "FUSED") : "IDLE");
-                        lastTelemEmit = nowMs();
-                    } else if (nowMs() - lastTelemEmit >= 120.0) {
-                        emitTelemetry(pfSlot >= 0 ? "FUSED" : "DECODE");
-                        lastTelemEmit = nowMs();
-                    }
-                    continue;
-                }
-                // Route::Mono falls through cleanly to 4b single-step decode (recording costMs[0]!)
-                s.lastSpecK = 0u;
+                continue;
             }
             {
                 // 4b. Multi-Slot Batched Dense Decode (OR Mono B=1 when parked by AdaptiveK / without DFlash):
@@ -6564,58 +6928,7 @@ struct MuseEngine {
                     }
                     if (decSlots.empty()) break;
                     if (bi > 0 && decSlots.size() == 1u) break;
-
-                    double tStep0 = nowMs();
-                    uint32_t B = (uint32_t)decSlots.size();
-                    uint32_t tokBuf[16], posBuf[16], slotBuf[16];
-                    for (uint32_t i = 0; i < B; ++i) {
-                        auto &s = slots[decSlots[i]];
-                        tokBuf[i]  = s.nextTok;
-                        posBuf[i]  = s.pos;
-                        slotBuf[i] = (uint32_t)s.slotId;
-                    }
-                    dprofB1 = (dprof.level > 0 && B == 1u);
-                    forwardTargetBatch(tokBuf, posBuf, slotBuf, B, hasDFlash, true, false);
-                    if (dprofB1) { dprof.b1WallMs += nowMs() - tStep0; dprof.b1Passes++; dprofB1 = false; }
-                    if (hasDFlash) dflash2InjectContext(posBuf, slotBuf, B);
-
-                    const float    *allLogits = (const float *)bLogits.contents;
-                    const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
-                    double roundMs = std::max(nowMs() - tStep0, 0.1);
-                    double dtStep = roundMs / 1000.0;
-                    if (B == 1u) {
-                        auto &s = slots[decSlots[0]];
-                        s.adaptiveK.observe({ frank::AdaptiveKController::Route::Mono, 0u, 0u, (float)roundMs });
-                        reflexCalib.costMs[0]      = s.adaptiveK.costMs[0];
-                        reflexCalib.pricedRound[0] = s.adaptiveK.pricedRound[0];
-                    }
-                    uint32_t emittedTot = 0;
-
-                    for (uint32_t i = 0; i < B; ++i) {
-                        auto &s = slots[decSlots[i]];
-                        s.historyToks.push_back(s.nextTok);
-                        s.pos++;
-                        s.dflashPos = s.pos;
-                        uint32_t tok = sampleLogits(allLogits + (size_t)i * MUSE_V, s.temp, s.topK, allArgmax[i]);
-                        if (isStopToken(tok)) {
-                            finishSlot(s, "stop");
-                        } else if (s.pos + 2u >= maxCtx) {
-                            finishSlot(s, "length");
-                        } else {
-                            printf("TOK %s %u T\n", s.reqId.c_str(), tok);
-                            s.genCount++; emittedTot++;
-                            s.nextTok = tok;
-                            s.decodeTps = 1.0 / dtStep;
-                            if (s.genCount >= s.maxTokens) finishSlot(s, "length");
-                        }
-                    }
-                    fflush(stdout);
-                    totalTokGen.fetch_add(emittedTot);
-                    lastDecodeTps = (double)B / dtStep;
-                    bool anyStillActive = false;
-                    for (const auto &sl : slots) if (sl.active) { anyStillActive = true; break; }
-                    if (!anyStillActive) { emitTelemetry("IDLE"); lastTelemEmit = nowMs(); break; }
-                    else if (nowMs() - lastTelemEmit >= 120.0) { emitTelemetry("FUSED"); lastTelemEmit = nowMs(); }
+                    if (!denseOnce(decSlots)) break;
                 }
             }
         }
