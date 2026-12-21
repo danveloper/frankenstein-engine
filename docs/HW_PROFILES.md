@@ -330,13 +330,15 @@ work one token at a time (8 query heads sharing a 256-dimension KV head), with g
 `FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a per-step breakdown to stderr when a
 decode finishes. It is off by default; when off, each hook is a single branch and the command
 buffers are unchanged.
-In the daemon, only DFlash-2 (model-draft) steps are profiled; steps that the adaptive
-controller routes to prompt-suffix copy drafts or plain B=1 decode are not counted.
+In the daemon, DFlash-2 (model-draft) steps and single-slot B=1 passes (the adaptive controller's
+Mono route) are profiled; steps routed to prompt-suffix copy drafts are not counted. B=1 passes
+(also the CLI with `--no-dflash`) get their own block in the report, per pass, with `b1.*` sections.
 
 - Level 1: GPU time of each command buffer (`GPUStartTime`/`GPUEndTime`) for the draft, verify
   and inject passes, CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, CPU time in
   the draft lattice walk and in acceptance/sampling, and an accepted-drafts histogram.
-- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`). The draft
+- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`), and the
+  weight bytes each section's GEMVs/GEMMs read, so each section reports GB/s. The draft
   and verify command buffers are split into one encoder per section (attention projections,
   attention core, o_proj, FFN gate+up, FFN down, LM head), which costs about 2% of the step.
 

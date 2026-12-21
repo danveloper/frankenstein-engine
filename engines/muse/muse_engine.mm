@@ -1579,22 +1579,29 @@ struct QueuedReq {
 //   2 = level 1 plus GPU timestamps at compute-encoder boundaries. The draft and verify command
 //       buffers are split into extra encoders (one per section) so their GPU time can be
 //       attributed to attention / FFN / LM head; the splits add a little GPU time themselves.
+//       Each section also counts the weight bytes its GEMVs/GEMMs read, and the report gives GB/s.
+// B=1 passes (CLI --no-dflash, daemon Mono route and single-slot plain decode) are reported in
+// their own block, per pass, with their own b1.* sections.
 // When off, every hook is one predictable branch and the command buffers are unchanged.
 // ============================================================================
 struct DecodeProfiler {
-    enum Phase : int { P_DRAFT = 0, P_VERIFY, P_INJECT, P_COUNT };
+    enum Phase : int { P_DRAFT = 0, P_VERIFY, P_INJECT, P_B1, P_COUNT };
     enum Sec : int {
         S_NONE = 0,
         S_D_EMBED, S_D_ATTN, S_D_FFN, S_D_LMHEAD, S_D_TOPK,
         S_V_EMBED, S_V_ATTN_PROJ, S_V_ATTN_CORE, S_V_OPROJ, S_V_FFN_GATEUP, S_V_FFN_DOWN, S_V_LMHEAD, S_V_ARGMAX,
         S_INJECT,
+        S_B1_EMBED, S_B1_ATTN_PROJ, S_B1_ATTN_CORE, S_B1_OPROJ, S_B1_FFN_GATEUP, S_B1_FFN_DOWN, S_B1_LMHEAD, S_B1_ARGMAX,
         S_COUNT
     };
+    static constexpr int B1_SEC_OFF = S_B1_EMBED - S_V_EMBED;   // verify section + B1_SEC_OFF = same section of a B=1 pass
     static const char *secName(int s) {
         static const char *n[S_COUNT] = {
             "-", "draft.embed", "draft.attn(5L)", "draft.ffn(5L)", "draft.lm_head", "draft.topk",
             "verify.embed", "verify.attn.qkvg_proj", "verify.attn.core", "verify.attn.o_proj",
-            "verify.ffn.gate_up", "verify.ffn.down", "verify.lm_head", "verify.argmax", "inject"
+            "verify.ffn.gate_up", "verify.ffn.down", "verify.lm_head", "verify.argmax", "inject",
+            "b1.embed", "b1.attn.qkvg_proj", "b1.attn.core", "b1.attn.o_proj", "b1.ffn.gate_up", "b1.ffn.down",
+            "b1.lm_head", "b1.argmax"
         };
         return (s >= 0 && s < S_COUNT) ? n[s] : "?";
     }
@@ -1608,6 +1615,10 @@ struct DecodeProfiler {
     // Level 2: encoder-boundary GPU timestamps
     double secMs[S_COUNT] = {}, secGapMs[S_COUNT] = {};
     uint64_t secEnc[S_COUNT] = {};
+    double secBytes[S_COUNT] = {};   // weight bytes read by the section's GEMVs/GEMMs (level 2)
+    // B=1 passes, counted separately from speculative steps
+    uint64_t b1Passes = 0;
+    double b1WallMs = 0;
     id<MTLCounterSampleBuffer> sbuf = nil;
     static constexpr uint32_t MAX_ENC = 1024;
     uint32_t nEnc = 0;
@@ -1641,6 +1652,7 @@ struct DecodeProfiler {
         fprintf(stderr, "[DecodeProf] enabled, level %d\n", level);
     }
     bool on() const { return level > 0; }
+    void addBytes(double b) { if (capturing) secBytes[curSec] += b; }
     // Same clock as MTLCommandBuffer GPUStartTime/GPUEndTime (mach_absolute_time in seconds).
     static double hostSeconds() {
         static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
@@ -1713,33 +1725,41 @@ struct DecodeProfiler {
     }
 
     void report(const char *tag) {
-        if (!level || steps == 0) return;
+        if (!level || (steps == 0 && b1Passes == 0)) return;
+        auto secLine = [&](int s, double n, double wall) {
+            double ms = secMs[s] / n;
+            char gbs[32] = "";
+            if (secBytes[s] > 0 && secMs[s] > 0) snprintf(gbs, sizeof(gbs), "  %6.0f MB %5.0f GB/s", secBytes[s] / n * 1e-6, secBytes[s] / (secMs[s] * 1e6));
+            fprintf(stderr, "[DecodeProf]   %-24s %7.2f ms (%5.1f%%)  waits-before %5.2f ms  (%llu enc/pass)%s\n",
+                    secName(s), ms, 100.0 * ms / std::max(wall, 1e-9), secGapMs[s] / n, (unsigned long long)(secEnc[s] / (uint64_t)n), gbs);
+        };
+        if (b1Passes > 0) {
+            double n = (double)b1Passes;
+            fprintf(stderr, "[DecodeProf] ===== %s: %llu B=1 passes, %.2f ms/pass wall | GPU %.2f ms | CPU encode %.2f | commit->GPU start %.2f | GPU end->wake %.2f =====\n",
+                    tag, (unsigned long long)b1Passes, b1WallMs / n, gpuMs[P_B1] / n, encMs[P_B1] / n, submitMs[P_B1] / n, wakeMs[P_B1] / n);
+            if (level >= 2) for (int s = S_B1_EMBED; s <= S_B1_ARGMAX; ++s) if (secEnc[s]) secLine(s, n, b1WallMs / n);
+        }
+        if (steps == 0) { reset(); return; }
         double n = (double)steps;
         auto pct = [&](double ms) { return 100.0 * ms / std::max(stepWallMs, 1e-9); };
         fprintf(stderr, "[DecodeProf] ===== %s: %llu steps, %.2f ms/step wall, %.2f tok/step emitted, acc %.2f/%u drafts (%.1f%%) =====\n",
                 tag, (unsigned long long)steps, stepWallMs / n, (double)emitTot / n, (double)accTot / n,
                 DF_BLOCK_SIZE - 1u, 100.0 * (double)accTot / (n * (DF_BLOCK_SIZE - 1u)));
-        const char *pn[P_COUNT] = { "draft", "verify", "inject" };
+        const char *pn[P_COUNT] = { "draft", "verify", "inject", "b1" };
         double gpuSum = 0, cpuSum = 0;
-        for (int p = 0; p < P_COUNT; ++p) {
+        for (int p = 0; p < P_B1; ++p) {
             fprintf(stderr, "[DecodeProf] %-7s GPU %7.2f ms (%5.1f%%) | CPU encode %5.2f | commit->GPU start %5.2f | GPU end->wake %5.2f | commit->wake %7.2f\n",
                     pn[p], gpuMs[p] / n, pct(gpuMs[p]), encMs[p] / n, submitMs[p] / n, wakeMs[p] / n, cbWallMs[p] / n);
             gpuSum += gpuMs[p];
             cpuSum += encMs[p] + (cbWallMs[p] - gpuMs[p]);
         }
         double other = stepWallMs - gpuSum - latticeMs - acceptMs;
-        for (int p = 0; p < P_COUNT; ++p) other -= (encMs[p] + cbWallMs[p] - gpuMs[p]);
+        for (int p = 0; p < P_B1; ++p) other -= (encMs[p] + cbWallMs[p] - gpuMs[p]);
         fprintf(stderr, "[DecodeProf] CPU: draft lattice walk %.2f ms | accept/sample %.2f ms | encode+sync (non-GPU) %.2f ms | other %.2f ms\n",
                 latticeMs / n, acceptMs / n, cpuSum / n, other / n);
         fprintf(stderr, "[DecodeProf] GPU busy %.2f ms/step (%.1f%%), GPU idle %.2f ms/step (%.1f%%)\n",
                 gpuSum / n, pct(gpuSum), (stepWallMs - gpuSum) / n, 100.0 - pct(gpuSum));
-        if (level >= 2) {
-            for (int s = 1; s < S_COUNT; ++s) {
-                if (!secEnc[s]) continue;
-                fprintf(stderr, "[DecodeProf]   %-24s %7.2f ms (%5.1f%%)  waits-before %5.2f ms  (%llu enc/step)\n",
-                        secName(s), secMs[s] / n, pct(secMs[s]), secGapMs[s] / n, (unsigned long long)(secEnc[s] / steps));
-            }
-        }
+        if (level >= 2) for (int s = 1; s < S_B1_EMBED; ++s) if (secEnc[s]) secLine(s, n, stepWallMs / n);
         fprintf(stderr, "[DecodeProf] accepted-drafts histogram:");
         for (uint32_t i = 0; i < DF_BLOCK_SIZE; ++i) fprintf(stderr, " %u:%llu", i, (unsigned long long)accHist[i]);
         fprintf(stderr, "\n");
@@ -1751,7 +1771,8 @@ struct DecodeProfiler {
         latticeMs = acceptMs = stepWallMs = 0;
         steps = accTot = emitTot = 0;
         for (auto &h : accHist) h = 0;
-        for (int s = 0; s < S_COUNT; ++s) { secMs[s] = secGapMs[s] = 0; secEnc[s] = 0; }
+        for (int s = 0; s < S_COUNT; ++s) { secMs[s] = secGapMs[s] = secBytes[s] = 0; secEnc[s] = 0; }
+        b1Passes = 0; b1WallMs = 0;
         level = lv; sbuf = sb;
     }
 };
@@ -1870,6 +1891,7 @@ struct MuseEngine {
     } workInterval;
     DecodeProfiler dprof;
     bool dprofStep = false; // true inside a profiled speculative decode step
+    bool dprofB1 = false;   // true around a profiled B=1 decode pass
     id<MTLAccelerationStructure> rtBvh = nil;
 
     // Hardware profile (chip detection + per-chip fabric tuning)
@@ -2805,6 +2827,7 @@ struct MuseEngine {
                       uint32_t postOp, float logitMult = 1.0f, float softcap = 0.0f, uint32_t kLimit = 0u,
                       NSUInteger xOffBytes = 0, NSUInteger yOffBytes = 0) {
         Fq4MatParams p{ w.packOff, w.scaleOff, w.offOff, B, w.M, w.K, kLimit, rowStart, rowCount, outStride, outColOff, postOp, logitMult, softcap };
+        if (dprof.capturing) dprof.addBytes((double)rowCount * (double)((kLimit > 0u) ? kLimit : w.K) * (0.5 + 4.0 / 256.0));
         id<MTLBuffer> shPack  = shards[w.shardIdx].mtlBuf;
         id<MTLBuffer> shScale = shards[w.scaleShardIdx].mtlBuf;
         id<MTLBuffer> shOff   = shards[w.offShardIdx].mtlBuf;
@@ -2950,6 +2973,7 @@ struct MuseEngine {
             wu.packOff, wu.scaleOff, wu.offOff,
             B, wg.K, rowStart, rowCount, outStride
         };
+        if (dprof.capturing) dprof.addBytes(2.0 * (double)rowCount * (double)wg.K * (0.5 + 4.0 / 256.0));
         bool tops = (pFusedGuTops != nil) && (wg.K % 32u == 0u);
         [enc setComputePipelineState:(tops ? pFusedGuTops : pFusedGuChunk)];
         [enc setBuffer:shards[wg.shardIdx].mtlBuf      offset:0 atIndex:0];
@@ -2983,6 +3007,7 @@ struct MuseEngine {
                        id<MTLBuffer> xF16, id<MTLBuffer> yF32, id<MTLBuffer> yF16,
                        uint32_t B, uint32_t M, uint32_t K, uint32_t actOp = 0u, bool writeF16 = false) {
         Bf16GemmParams p{ wRef.byteOff, bRef.valid() ? bRef.byteOff : 0ULL, B, M, K, bRef.valid() ? 1u : 0u, actOp, yF32 != nil ? 1u : 0u, (writeF16 && yF16 != nil) ? 1u : 0u };
+        if (dprof.capturing) dprof.addBytes(2.0 * (double)M * (double)K);
         [enc setComputePipelineState:pBf16Gemm];
         [enc setBuffer:shards[wRef.shardIdx].mtlBuf offset:0 atIndex:0];
         [enc setBuffer:xF16 offset:0 atIndex:1];
@@ -3428,8 +3453,9 @@ struct MuseEngine {
                             id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr) {
         if (B <= 16u) workInterval.beginStep();
         else          workInterval.leave();
-        const bool pf = (dprof.level > 0 && dprofStep && B <= 16u);
-        if (pf) dprof.cbBegin(true, DecodeProfiler::S_V_EMBED);
+        const bool pf = (dprof.level > 0 && B <= 16u && (dprofStep || (dprofB1 && B == 1u)));
+        const int so = (B == 1u) ? DecodeProfiler::B1_SEC_OFF : 0;   // B=1 passes get their own b1.* sections
+        if (pf) dprof.cbBegin(true, DecodeProfiler::S_V_EMBED + so);
         memcpy(bTokIds.contents,  tokIds,  B * 4ULL);
         memcpy(bPosArr.contents,  posArr,  B * 4ULL);
         memcpy(bSlotArr.contents, slotArr, B * 4ULL);
@@ -3661,7 +3687,7 @@ struct MuseEngine {
                 continue;
             }
 
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_PROJ);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_PROJ + so);
             bool useStatFfnL  = (canStat512 && ane.staticFfnReady[il].load(std::memory_order_acquire) && pAnePackXCh && pMergeAneAmx);
             bool useStatGateL = (canStat512 && ane.staticGateReady[il].load(std::memory_order_acquire) && pAnePackXCh && pAttnGateAneCh);
             bool useAmxL      = (useStatFfnL && useAmx && amxFfn.ready && amxFfn.AMX_DIM > 0u);
@@ -3722,7 +3748,7 @@ struct MuseEngine {
             }
 
             // QK-Norm + RoPE (SWA only) + KV Store (FP16 SWA ring or QAT fractional_q4 Global)
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_CORE);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_CORE + so);
             {
                 uint32_t idx = isGlob ? museGlobalIdx(il) : museSwaIdx(il);
                 QkRopeKvParams qp{
@@ -4002,7 +4028,7 @@ struct MuseEngine {
             }
 
             // o_proj -> bProjOut (Split GPU [0..4095] + Raw AMX_FMA16 [4096..6655] when B>=320!) + Post-Attn RMSNorm + Residual Add!
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_OPROJ);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_OPROJ + so);
             uint64_t amxOWaitV = 0, amxODoneV = 0;
             if (useAmxL) {
                 [enc endEncoding];
@@ -4020,7 +4046,7 @@ struct MuseEngine {
             encodeRmsNorm(enc, bProjOut, L.postAttnNorm, bHidden, nil, B, MUSE_H, 1u, MUSE_POST_EPS, false, true);
 
             // Pre-FFN RMSNorm (eps=1e-5, 1+w) -> writes shared bNormF16 (zero-copy CPU AMX input!)
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_GATEUP);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_GATEUP + so);
             encodeRmsNorm(enc, bHidden, L.preFfnNorm, bNormF32, bNormF16, B, MUSE_H, 1u, MUSE_RMS_EPS, (B > 1u), false);
 
             // =========================================================================
@@ -4124,7 +4150,7 @@ struct MuseEngine {
                 [enc setBytes:&N length:4 atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_DOWN);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_DOWN + so);
             encodeFq4Mat(enc, L.mlpDown, bFfnActF32, bFfnActF16, bProjOut, nil, B, 0, MUSE_H, MUSE_H, 0, 0, 1.0f, 0.0f, (gpuFfnRows < MUSE_I) ? gpuFfnRows : 0u);
 
             if (useStatFfnL) {
@@ -4160,7 +4186,7 @@ struct MuseEngine {
 
         // 3. Final RMSNorm (DIRECT BF16 weight — NO +1.0 offset!) + LM_HEAD + Output Multiplier + Softcap(20.0)
         if (computeLogits) {
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_LMHEAD);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_LMHEAD + so);
             id<MTLBuffer> normIn = bHidden;
             uint64_t normInOff = logitsOnlyLast ? (uint64_t)(B - 1u) * MUSE_H * 4ULL : 0ULL;
             RmsNormParams fnp{ finalNormW.byteOff, logitB, MUSE_H, 2u, MUSE_RMS_EPS, (logitB > 1u || doAneLmHead) ? 1u : 0u, 0u };
@@ -4208,7 +4234,7 @@ struct MuseEngine {
             }
 
             // Argmax for greedy fast path
-            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ARGMAX);
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ARGMAX + so);
             [enc setComputePipelineState:pArgmax];
             [enc setBuffer:bLogits offset:0 atIndex:0];
             [enc setBuffer:bArgmax offset:0 atIndex:1];
@@ -4224,7 +4250,7 @@ struct MuseEngine {
         if (pf) dprof.cbCommit();
         [cb commit];
         [cb waitUntilCompleted];
-        if (pf) dprof.cbDone(DecodeProfiler::P_VERIFY, cb);
+        if (pf) dprof.cbDone((B == 1u) ? DecodeProfiler::P_B1 : DecodeProfiler::P_VERIFY, cb);
         workInterval.endStep();
         if (!aneJobs.empty()) ane.waitDone();
         if (!amxJobs.empty()) amxFfn.waitDone();
@@ -5575,7 +5601,7 @@ struct MuseEngine {
     }
 
     void finishSlot(MuseSlot &s, const char *reason) {
-        if (dprof.level) dprof.report(("daemon req " + s.reqId).c_str()); // DFlash-route steps only
+        if (dprof.level) dprof.report(("daemon req " + s.reqId).c_str()); // DFlash-route steps and B=1 passes
         double dtDec = std::max((nowMs() - s.decodeStartMs) / 1000.0, 1e-3);
         if (s.genCount > 0 && s.decodeStartMs > 0) s.decodeTps = (double)s.genCount / dtDec;
         printf("DONE %s %s %zu %u %u %.2f %.2f\n",
@@ -6405,7 +6431,9 @@ struct MuseEngine {
                         posBuf[i]  = s.pos;
                         slotBuf[i] = (uint32_t)s.slotId;
                     }
+                    dprofB1 = (dprof.level > 0 && B == 1u);
                     forwardTargetBatch(tokBuf, posBuf, slotBuf, B, hasDFlash, true, false);
+                    if (dprofB1) { dprof.b1WallMs += nowMs() - tStep0; dprof.b1Passes++; dprofB1 = false; }
                     if (hasDFlash) dflash2InjectContext(posBuf, slotBuf, B);
 
                     const float    *allLogits = (const float *)bLogits.contents;
@@ -6592,7 +6620,10 @@ struct MuseEngine {
                 if (dprof.level) { dprof.stepEnd(acc, acc + (stopped ? 0u : 1u)); dprofStep = false; }
             } else {
                 uint32_t pArr[1] = { pos }, sArr[1] = { 0u };
+                double tb0 = dprof.level ? nowMs() : 0.0;
+                dprofB1 = (dprof.level > 0);
                 forwardTargetBatch(&curTok, pArr, sArr, 1u, false, true, true);
+                if (dprofB1) { dprof.b1WallMs += nowMs() - tb0; dprof.b1Passes++; dprofB1 = false; }
                 pos++;
                 curTok = ((const uint32_t *)bArgmax.contents)[0];
                 generated.push_back(curTok);
