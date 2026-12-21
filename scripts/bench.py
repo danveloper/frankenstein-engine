@@ -11,8 +11,8 @@ talks to it over the same stdin/stdout protocol the HUD uses. For each configura
 
 Every request uses a different variant of its prompt (one token of the system message is
 replaced, so requests share at most a 3-8 token prefix) and Muse and Nemotron run with
---no-disk-cache, so no prefix or KV cache can hit. Nemotron has no hardware-profile knobs, so
-for it --set/--configs only change the shared FRANKENSTEIN_* settings it reads (if any). Muse also runs with --wait-ane, so the ANE
+--no-disk-cache, so no prefix or KV cache can hit. Nemotron's hardware-profile knobs are
+NEM_WIDE_GEMV and NEM_WIDE_MOE (decode / verify kernels). Muse also runs with --wait-ane, so the ANE
 fleet is loaded (and compiled, the first time a tile count is used) before READY.
 
 Prompt token files are generated on first use from this repository's own source text with the
@@ -92,7 +92,7 @@ MODELS = {
 # engines/common/hw_profile.h.
 KNOBS = ["MUSE_ANE_FFN_TILES", "MUSE_AMX_FFN_DIM", "MUSE_AMX_FFN_DIM_2S", "MUSE_TWO_STEP",
          "MUSE_AMX_OPROJ_DIM", "MUSE_FABRIC_MIN_B", "AMX_WORKERS", "MUSE_TENSOR_OPS",
-         "MUSE_B16_SPLITK", "MUSE_B16_COOP", "MUSE_TENSOR_ATTN",
+         "MUSE_B16_SPLITK", "MUSE_B16_COOP", "MUSE_TENSOR_ATTN", "NEM_WIDE_GEMV", "NEM_WIDE_MOE",
          "QWEN_MTP_K", "QWEN_ANE", "QWEN_AMX", "GPU_PEAK_TFLOPS", "MEM_BW_GBS"]
 
 DECODE_PROMPT = ("Write a Python function that parses an ISO-8601 duration string like 'P3DT4H12M' "

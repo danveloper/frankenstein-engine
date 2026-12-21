@@ -1171,6 +1171,11 @@ struct NemotronEngine {
     id<MTLComputePipelineState> pMoeFc1DecFast = nil, pMoeFc2DecSplit = nil, pMoeFc2DecReduce = nil;
     id<MTLComputePipelineState> pMoeBucketVer = nil, pMoeTopkBucketVer = nil, pMoeFc1Ver = nil, pMoeFc2Ver = nil;
     id<MTLComputePipelineState> pMoeBucket = nil, pMoeFc1Pre = nil, pMoeFc2Pre = nil;
+    // Line-coalesced decode/verify GEMVs (profile knobs nemWideGemv / nemWideMoe; see selfTestWide()).
+    id<MTLComputePipelineState> pW8Seg16[4] = {nil};  // 8-bit dense, B = 1..3 (4 rows/TG)
+    id<MTLComputePipelineState> pW8Quad[9] = {nil};   // 8-bit dense, B = 1..8 (8 rows/TG)
+    id<MTLComputePipelineState> pMoeFc1DecW4q = nil, pMoeFc2DecW4q = nil, pMoeFc1VerW4q = nil, pMoeFc2VerW4q = nil;
+    bool wideGemvOn = false, wideMoeOn = false;
     id<MTLComputePipelineState> pMoeInvMap = nil, pMoeScatter = nil, pAddF16 = nil;
     id<MTLComputePipelineState> pKvWrite = nil, pAttnBq8 = nil, pAttnMma = nil;
     id<MTLComputePipelineState> pSparseSel = nil, pAttnSparseBq8 = nil, pAttnSparseMma = nil;
@@ -1469,6 +1474,14 @@ struct NemotronEngine {
         pMoeTopkBucketVer = makePso("k_nem_moe_topk_bucket_ver");
         pMoeFc1Ver        = makePso("k_nem_moe_fc1_verify");
         pMoeFc2Ver      = makePso("k_nem_moe_fc2_verify");
+        for (uint32_t b = 1u; b <= 8u; ++b) {
+            if (b <= 3u) pW8Seg16[b] = makePso(("k_nem_w8_seg16_b" + std::to_string(b)).c_str());
+            pW8Quad[b] = makePso(("k_nem_w8_quad_b" + std::to_string(b)).c_str());
+        }
+        pMoeFc1DecW4q = makePso("k_nem_moe_fc1_decode_w4q");
+        pMoeFc2DecW4q = makePso("k_nem_moe_fc2_decode_w4q");
+        pMoeFc1VerW4q = makePso("k_nem_moe_fc1_verify_w4q");
+        pMoeFc2VerW4q = makePso("k_nem_moe_fc2_verify_w4q");
         pMoeBucket    = makePso("k_nem_moe_bucket");
         pMoeFc1Pre    = makePso("k_nem_moe_fc1_prefill");
         pMoeFc2Pre    = makePso("k_nem_moe_fc2_prefill");
@@ -1732,11 +1745,228 @@ struct NemotronEngine {
             loadDiskPrefixCache();
         }
 
+        planWideKernels();
+
         dprof.init(dev);
         if (dprof.level >= 2) bProfTopIdx = [dev newBufferWithLength:(size_t)NEM_N_MOE * 8ULL * MOE_TOPK * 4ULL options:MTLResourceStorageModeShared];
 
         prevTelemMs = nowMs();
         return true;
+    }
+
+    // ========================================================================
+    // Line-coalesced decode/verify GEMVs: plan + startup self-test.
+    //   Knobs nemWideGemv (8-bit dense: Mamba in/out, shared expert, attention, LM head, EAGLE-3 head)
+    //   and nemWideMoe (4-bit routed experts: B=1 decode and B=2..8 dedup verify). Both kernel families
+    //   claim bitwise-identical outputs to the stock kernels, so each is checked here on this model's
+    //   real weights for every batch size it will run (B = 1..8); any mismatch disables that family
+    //   for the whole run.
+    // ========================================================================
+    void planWideKernels() {
+        const frank::HwProfile &hp = hw.profile;
+        wideGemvOn = hp.nemWideGemv;
+        wideMoeOn  = hp.nemWideMoe;
+        bool havePso = pW8Seg16[1] && pW8Seg16[2] && pW8Seg16[3];
+        for (uint32_t b = 1u; b <= 8u; ++b) havePso = havePso && pW8Quad[b];
+        if (wideGemvOn && !havePso) { wideGemvOn = false; fprintf(stderr, "[Nemotron HW] wide GEMV kernels missing from metallib; disabled\n"); }
+        if (wideMoeOn && !(pMoeFc1DecW4q && pMoeFc2DecW4q && pMoeFc1VerW4q && pMoeFc2VerW4q)) {
+            wideMoeOn = false; fprintf(stderr, "[Nemotron HW] wide MoE kernels missing from metallib; disabled\n");
+        }
+        if (wideMoeOn) {
+            // Routed-expert tensors are read with 2-byte-aligned 4-byte loads; anything else keeps the stock path.
+            for (uint32_t il = 0; il < NEM_NL; ++il) {
+                const auto &L = layers[il];
+                if (L.kind != LK_MOE) continue;
+                const AffineWeight *ws[2] = { &L.switchFc1, &L.switchFc2 };
+                for (const AffineWeight *w : ws)
+                    if (w->bits != 4u || (w->wOff & 1ull) || (w->sOff & 1ull) || (w->bOff & 1ull)) wideMoeOn = false;
+            }
+            if (!wideMoeOn) fprintf(stderr, "[Nemotron HW] routed experts are not 4-bit / 2-byte aligned; wide MoE disabled\n");
+        }
+        if (wideGemvOn || wideMoeOn) selfTestWide();
+        uint32_t unaligned = 0;
+        if (wideGemvOn) {
+            for (uint32_t il = 0; il < NEM_NL; ++il) {
+                const auto &L = layers[il];
+                const AffineWeight *ws[8] = { &L.inProj, &L.outProj, &L.sharedUp, &L.sharedDown, &L.qProj, &L.kProj, &L.vProj, &L.oProj };
+                for (const AffineWeight *w : ws) if (w->valid() && w->bits == 8u && (w->wOff & 3ull)) ++unaligned;
+            }
+        }
+        std::string gemv = wideGemvOn
+            ? std::string("8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6") +
+              (unaligned ? ", " + std::to_string(unaligned) + " unaligned tensors stock" : "") + ")"
+            : std::string("8-bit dense GEMV stock");
+        std::string moe = wideMoeOn ? "4-bit routed experts line-coalesced (decode B=1, verify B=2-8)" : "4-bit routed experts stock";
+        fprintf(stderr, "[Nemotron HW] decode plan: %s | %s | tensor ops: none used (hw %s)\n",
+                gemv.c_str(), moe.c_str(), hw.hw.hasGpuTensorOps ? "has them" : "lacks them");
+    }
+
+    void selfTestWide() {
+        double t0 = nowMs();
+        const uint32_t maxK = 8192u, maxM = NEM_V;
+        id<MTLBuffer> bx   = [dev newBufferWithLength:(size_t)8 * maxK * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOA  = [dev newBufferWithLength:(size_t)8 * maxM * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOB  = [dev newBufferWithLength:(size_t)8 * maxM * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bH16 = [dev newBufferWithLength:(size_t)8 * maxM * 2 options:MTLResourceStorageModeShared];
+        uint32_t rng = 0x9E3779B9u;
+        auto rnd = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        __fp16 *xh = (__fp16 *)bx.contents;
+        for (uint32_t i = 0; i < 8u * maxK; ++i) xh[i] = (__fp16)(((int)(rnd() % 2001u) - 1000) / 400.0f);
+        auto run = [&](void (^body)(id<MTLComputeCommandEncoder>)) {
+            id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            body(e);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+
+        if (wideGemvOn) {
+            struct Case { const char *name; const AffineWeight *w; };
+            std::vector<Case> cases = {
+                { "mamba.in_proj", &layers[0].inProj }, { "mamba.out_proj", &layers[0].outProj },
+                { "moe.shared_up", &layers[1].sharedUp }, { "moe.shared_down", &layers[1].sharedDown },
+                { "attn.q", &layers[5].qProj }, { "attn.k", &layers[5].kProj }, { "attn.o", &layers[5].oProj },
+                { "lm_head", &lmHeadW },
+                { "e3.fc", &e3Fc }, { "e3.q", &e3QProj }, { "e3.o", &e3OProj }, { "e3.down", &e3DownProj }, { "e3.lm_head", &e3LmHead },
+            };
+            uint32_t nRun = 0, nBad = 0;
+            std::string bad;
+            for (const auto &c : cases) {
+                const AffineWeight &w = *c.w;
+                if (!w.valid() || w.bits != 8u || w.K > maxK || w.M > maxM) continue;
+                for (uint32_t B = 1u; B <= 8u; ++B) {
+                    uint32_t rpt = 0;
+                    if (!wideGemvPso(w, B, w.M, rpt)) continue;
+                    size_t n = (size_t)B * w.M * 4;
+                    memset(bOA.contents, 0xFF, n);
+                    memset(bOB.contents, 0x7F, n);
+                    run(^(id<MTLComputeCommandEncoder> e) {
+                        wideGemvBypass = true;
+                        encodeAffineLinear(e, bx, w, bH16, bOA, B, 1u);
+                        wideGemvBypass = false;
+                        encodeAffineLinear(e, bx, w, bH16, bOB, B, 1u);
+                    });
+                    ++nRun;
+                    if (memcmp(bOA.contents, bOB.contents, n) != 0) {
+                        ++nBad;
+                        const float *a = (const float *)bOA.contents, *b = (const float *)bOB.contents;
+                        size_t nd = 0; double md = 0;
+                        for (size_t i = 0; i < (size_t)B * w.M; ++i) if (memcmp(&a[i], &b[i], 4)) { ++nd; md = std::max(md, (double)fabsf(a[i] - b[i])); }
+                        char buf[160]; snprintf(buf, sizeof(buf), " %s B=%u (%zu/%zu differ, max %.3g)", c.name, B, nd, (size_t)B * w.M, md);
+                        bad += buf;
+                    }
+                }
+            }
+            if (nBad) {
+                wideGemvOn = false;
+                fprintf(stderr, "[Nemotron HW] wide GEMV self-test FAILED on%s -> disabled everywhere\n", bad.c_str());
+            } else {
+                fprintf(stderr, "[Nemotron HW] wide GEMV self-test: %u shape x B cases bit-identical to stock\n", nRun);
+            }
+        }
+
+        if (wideMoeOn) {
+            const auto &L = layers[1];
+            id<MTLBuffer> bTop  = [dev newBufferWithLength:8 * MOE_TOPK * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bTopW = [dev newBufferWithLength:8 * MOE_TOPK * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSTok = [dev newBufferWithLength:8 * MOE_TOPK * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSW   = [dev newBufferWithLength:8 * MOE_TOPK * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bTPos = [dev newBufferWithLength:8 * MOE_TOPK * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bTile = [dev newBufferWithLength:8 * MOE_TOPK * 16 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bInd1 = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bInd2 = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            const size_t midN = (size_t)8 * MOE_TOPK * MOE_INTER, outN = (size_t)8 * MOE_TOPK * NEM_H;
+            id<MTLBuffer> bMidA = [dev newBufferWithLength:midN * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bMidB = [dev newBufferWithLength:midN * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOutA = [dev newBufferWithLength:outN * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOutB = [dev newBufferWithLength:outN * 2 options:MTLResourceStorageModeShared];
+            uint32_t *top = (uint32_t *)bTop.contents;
+            float *topW = (float *)bTopW.contents;
+            // Experts 0 and 7 are shared by every token (tile count = B), the rest overlap pairwise.
+            for (uint32_t t = 0; t < 8u; ++t)
+                for (uint32_t k = 0; k < MOE_TOPK; ++k) {
+                    top[t * MOE_TOPK + k] = (k < 2u) ? k * 7u : (k * 7u + t) % MOE_NE;
+                    topW[t * MOE_TOPK + k] = 0.05f + 0.1f * (float)((t + k) % 5u);
+                }
+            MoeSwitchParams fp1{ L.switchFc1.wOff, L.switchFc1.sOff, L.switchFc1.bOff, 1u, 4u };
+            MoeSwitchParams fp2{ L.switchFc2.wOff, L.switchFc2.sOff, L.switchFc2.bOff, 1u, 4u };
+            id<MTLBuffer> sh1 = shards[L.switchFc1.shardIdx].buf, sh2 = shards[L.switchFc2.shardIdx].buf;
+            uint32_t nRun = 0, nBad = 0;
+            std::string bad;
+            auto cmp = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t nHalf, const char *what, uint32_t B) {
+                ++nRun;
+                if (memcmp(a.contents, b.contents, nHalf * 2) == 0) return;
+                ++nBad;
+                const __fp16 *x = (const __fp16 *)a.contents, *y = (const __fp16 *)b.contents;
+                size_t nd = 0; double md = 0;
+                for (size_t i = 0; i < nHalf; ++i) if (memcmp(&x[i], &y[i], 2)) { ++nd; md = std::max(md, (double)fabsf((float)x[i] - (float)y[i])); }
+                char buf[160]; snprintf(buf, sizeof(buf), " %s B=%u (%zu/%zu differ, max %.3g)", what, B, nd, nHalf, md);
+                bad += buf;
+            };
+            // B = 1 decode kernels (grid z = B; the forward pass only uses this branch at B = 1).
+            for (uint32_t B = 1u; B <= 1u; ++B) {
+                fp1.B = B; fp2.B = B;
+                size_t nMid = (size_t)B * MOE_TOPK * MOE_INTER, nOut = (size_t)B * MOE_TOPK * NEM_H;
+                memset(bMidA.contents, 0xFF, nMid * 2); memset(bMidB.contents, 0x7F, nMid * 2);
+                memset(bOutA.contents, 0xFF, nOut * 2); memset(bOutB.contents, 0x7F, nOut * 2);
+                run(^(id<MTLComputeCommandEncoder> e) {
+                    for (int v = 0; v < 2; ++v) {
+                        [e setComputePipelineState:v ? pMoeFc1DecW4q : pMoeFc1DecFast];
+                        [e setBuffer:bx offset:0 atIndex:0]; [e setBuffer:bTop offset:0 atIndex:1]; [e setBuffer:sh1 offset:0 atIndex:2];
+                        [e setBuffer:v ? bMidB : bMidA offset:0 atIndex:3]; [e setBytes:&fp1 length:sizeof(fp1) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((MOE_INTER + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(v ? 128 : 64, 1, 1)];
+                    }
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    for (int v = 0; v < 2; ++v) {  // both fc2 variants read the stock fc1 output
+                        [e setComputePipelineState:v ? pMoeFc2DecW4q : pMoeFc2DecSplit];
+                        [e setBuffer:bMidA offset:0 atIndex:0]; [e setBuffer:bTop offset:0 atIndex:1]; [e setBuffer:bTopW offset:0 atIndex:2];
+                        [e setBuffer:sh2 offset:0 atIndex:3]; [e setBuffer:v ? bOutB : bOutA offset:0 atIndex:4]; [e setBytes:&fp2 length:sizeof(fp2) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake((NEM_H + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(v ? 128 : 64, 1, 1)];
+                    }
+                });
+                cmp(bMidA, bMidB, nMid, "moe.fc1_decode", B);
+                cmp(bOutA, bOutB, nOut, "moe.fc2_decode", B);
+            }
+            // B = 2..8 dedup verify kernels (tile counts 1..B).
+            for (uint32_t B = 2u; B <= 8u; ++B) {
+                fp1.B = B; fp2.B = B;
+                size_t nMid = (size_t)B * MOE_TOPK * MOE_INTER, nOut = (size_t)B * MOE_TOPK * NEM_H;
+                memset(bMidA.contents, 0xFF, nMid * 2); memset(bMidB.contents, 0x7F, nMid * 2);
+                memset(bOutA.contents, 0xFF, nOut * 2); memset(bOutB.contents, 0x7F, nOut * 2);
+                uint32_t Bc = B;
+                run(^(id<MTLComputeCommandEncoder> e) {
+                    [e setComputePipelineState:pMoeBucketVer];
+                    [e setBuffer:bTop offset:0 atIndex:0]; [e setBuffer:bTopW offset:0 atIndex:1]; [e setBuffer:bSTok offset:0 atIndex:2];
+                    [e setBuffer:bSW offset:0 atIndex:3]; [e setBuffer:bTPos offset:0 atIndex:4]; [e setBuffer:bTile offset:0 atIndex:5];
+                    [e setBuffer:bInd1 offset:0 atIndex:6]; [e setBuffer:bInd2 offset:0 atIndex:7]; [e setBytes:&Bc length:sizeof(Bc) atIndex:8];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    for (int v = 0; v < 2; ++v) {
+                        [e setComputePipelineState:v ? pMoeFc1VerW4q : pMoeFc1Ver];
+                        [e setBuffer:bx offset:0 atIndex:0]; [e setBuffer:bSTok offset:0 atIndex:1]; [e setBuffer:bTile offset:0 atIndex:2];
+                        [e setBuffer:sh1 offset:0 atIndex:3]; [e setBuffer:v ? bMidB : bMidA offset:0 atIndex:4]; [e setBytes:&fp1 length:sizeof(fp1) atIndex:5];
+                        [e dispatchThreadgroupsWithIndirectBuffer:bInd1 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(v ? 128 : 64, 1, 1)];
+                    }
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    for (int v = 0; v < 2; ++v) {
+                        [e setComputePipelineState:v ? pMoeFc2VerW4q : pMoeFc2Ver];
+                        [e setBuffer:bMidA offset:0 atIndex:0]; [e setBuffer:bSW offset:0 atIndex:1]; [e setBuffer:bTile offset:0 atIndex:2];
+                        [e setBuffer:sh2 offset:0 atIndex:3]; [e setBuffer:v ? bOutB : bOutA offset:0 atIndex:4]; [e setBytes:&fp2 length:sizeof(fp2) atIndex:5];
+                        [e dispatchThreadgroupsWithIndirectBuffer:bInd2 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(v ? 128 : 64, 1, 1)];
+                    }
+                });
+                cmp(bMidA, bMidB, nMid, "moe.fc1_verify", B);
+                cmp(bOutA, bOutB, nOut, "moe.fc2_verify", B);
+            }
+            if (nBad) {
+                wideMoeOn = false;
+                fprintf(stderr, "[Nemotron HW] wide MoE self-test FAILED on%s -> disabled everywhere\n", bad.c_str());
+            } else {
+                fprintf(stderr, "[Nemotron HW] wide MoE self-test: %u kernel x B cases bit-identical to stock\n", nRun);
+            }
+        }
+        fprintf(stderr, "[Nemotron HW] wide-kernel self-test took %.0f ms\n", nowMs() - t0);
     }
 
     // ========================================================================
@@ -2174,6 +2404,21 @@ struct NemotronEngine {
     // ========================================================================
     // Metal Dispatch Helpers
     // ========================================================================
+    // Line-coalesced 8-bit GEMV for this call, or nil for the stock kernel. seg16 for B <= 3, quad for B >= 4.
+    // Excluded: M >= 8192 at B >= 6, where the stock NR=2 kernels (gemv2_b6..8) round differently from
+    // every other GEMV path (a few ulp on ~15% of rows), so no wide kernel can reproduce them bit-for-bit.
+    bool wideGemvBypass = false; // selfTestWide: encode the stock reference
+    id<MTLComputePipelineState> wideGemvPso(const AffineWeight &w, uint32_t B, uint32_t M, uint32_t &rowsPerTg) const {
+        if (!wideGemvOn || wideGemvBypass || w.bits != 8u || B == 0u || B > 8u || (w.wOff & 3ull) || (w.K & 63u)) return nil;
+        if (M >= 8192u && B >= 6u) return nil;
+        if (B <= 3u) { rowsPerTg = 4u; return pW8Seg16[B]; }
+        rowsPerTg = 8u;
+        return pW8Quad[B];
+    }
+    bool wideMoeUsable(const NemLayerW &L) const {
+        return wideMoeOn && L.switchFc1.bits == 4u && L.switchFc2.bits == 4u;
+    }
+
     void encodeAffineLinear(id<MTLComputeCommandEncoder> enc,
                             id<MTLBuffer> xF16, const AffineWeight &w,
                             id<MTLBuffer> outF16, id<MTLBuffer> outF32,
@@ -2186,6 +2431,17 @@ struct NemotronEngine {
         AffineGemvParams p{ w.wOff, w.sOff, w.bOff, M, w.K, B, w.bits, postOp, rowStart, stride, outColOff };
         if (w.bits == 4u) {
             tmuOpsAccum.fetch_add((uint64_t)B * M * (w.K >> 1), std::memory_order_relaxed);
+        }
+        uint32_t wideRows = 0;
+        if (id<MTLComputePipelineState> wp = wideGemvPso(w, B, M, wideRows)) {
+            [enc setComputePipelineState:wp];
+            [enc setBuffer:xF16 offset:xOff atIndex:0];
+            [enc setBuffer:shards[w.shardIdx].buf offset:0 atIndex:1];
+            [enc setBuffer:outF16 offset:outF16Off atIndex:2];
+            [enc setBuffer:outF32 offset:outF32Off atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((M + wideRows - 1u) / wideRows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
         }
         if (B == 1u) {
             if (M >= 8192u) {
@@ -2510,24 +2766,25 @@ struct NemotronEngine {
                     psec(NemDecodeProfiler::S_E_ROUTED);
                     // Wave 3 & 4: High-Bandwidth 64-Thread 8-Lane 2-Row/Thread Parallel 6-Expert MoE!
                     MoeSwitchParams fp1{ L.switchFc1.wOff, L.switchFc1.sOff, L.switchFc1.bOff, B, L.switchFc1.bits };
-                    [enc setComputePipelineState:pMoeFc1DecFast];
+                    const bool wMoe = wideMoeUsable(L);
+                    [enc setComputePipelineState:wMoe ? pMoeFc1DecW4q : pMoeFc1DecFast];
                     [enc setBuffer:bNormF16 offset:0 atIndex:0];
                     [enc setBuffer:topBuf offset:topOff atIndex:1];
                     [enc setBuffer:shards[L.switchFc1.shardIdx].buf offset:0 atIndex:2];
                     [enc setBuffer:bMoeMidDec offset:0 atIndex:3];
                     [enc setBytes:&fp1 length:sizeof(fp1) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((MOE_INTER + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((MOE_INTER + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(wMoe ? 128 : 64, 1, 1)];
                     barrierIfConc();
 
                     MoeSwitchParams fp2{ L.switchFc2.wOff, L.switchFc2.sOff, L.switchFc2.bOff, B, L.switchFc2.bits };
-                    [enc setComputePipelineState:pMoeFc2DecSplit];
+                    [enc setComputePipelineState:wMoe ? pMoeFc2DecW4q : pMoeFc2DecSplit];
                     [enc setBuffer:bMoeMidDec offset:0 atIndex:0];
                     [enc setBuffer:topBuf offset:topOff atIndex:1];
                     [enc setBuffer:bMoeTopW offset:0 atIndex:2];
                     [enc setBuffer:shards[L.switchFc2.shardIdx].buf offset:0 atIndex:3];
                     [enc setBuffer:bMoePartDec offset:0 atIndex:4];
                     [enc setBytes:&fp2 length:sizeof(fp2) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((NEM_H + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake((NEM_H + 15u) / 16u, MOE_TOPK, B) threadsPerThreadgroup:MTLSizeMake(wMoe ? 128 : 64, 1, 1)];
                     barrierIfConc();
 
                     [enc setComputePipelineState:pMoeFc2DecReduce];
@@ -2584,26 +2841,27 @@ struct NemotronEngine {
 
                     // Wave 4: Deduplicated Zero-TG-Mem Multi-Token MoE FC1 (each active expert read ONCE!)
                     MoeSwitchParams fp1{ L.switchFc1.wOff, L.switchFc1.sOff, L.switchFc1.bOff, B, L.switchFc1.bits };
-                    [enc setComputePipelineState:pMoeFc1Ver];
+                    const bool wMoe = wideMoeUsable(L);
+                    [enc setComputePipelineState:wMoe ? pMoeFc1VerW4q : pMoeFc1Ver];
                     [enc setBuffer:bNormF16 offset:0 atIndex:0];
                     [enc setBuffer:bMoeSortedTok offset:0 atIndex:1];
                     [enc setBuffer:bMoeTiles offset:0 atIndex:2];
                     [enc setBuffer:shards[L.switchFc1.shardIdx].buf offset:0 atIndex:3];
                     [enc setBuffer:bMoeSortedMid offset:0 atIndex:4];
                     [enc setBytes:&fp1 length:sizeof(fp1) atIndex:5];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:bMoeIndFc1 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:bMoeIndFc1 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(wMoe ? 128 : 64, 1, 1)];
                     barrierIfConc();
 
                     // Wave 5: Deduplicated Zero-TG-Mem Multi-Token MoE FC2 (each active expert read ONCE!)
                     MoeSwitchParams fp2{ L.switchFc2.wOff, L.switchFc2.sOff, L.switchFc2.bOff, B, L.switchFc2.bits };
-                    [enc setComputePipelineState:pMoeFc2Ver];
+                    [enc setComputePipelineState:wMoe ? pMoeFc2VerW4q : pMoeFc2Ver];
                     [enc setBuffer:bMoeSortedMid offset:0 atIndex:0];
                     [enc setBuffer:bMoeSortedW offset:0 atIndex:1];
                     [enc setBuffer:bMoeTiles offset:0 atIndex:2];
                     [enc setBuffer:shards[L.switchFc2.shardIdx].buf offset:0 atIndex:3];
                     [enc setBuffer:bMoeSortedOut offset:0 atIndex:4];
                     [enc setBytes:&fp2 length:sizeof(fp2) atIndex:5];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:bMoeIndFc2 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc dispatchThreadgroupsWithIndirectBuffer:bMoeIndFc2 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(wMoe ? 128 : 64, 1, 1)];
                     barrierIfConc();
 
                     // Wave 6: Deterministic Scatter-Add into bHidden!

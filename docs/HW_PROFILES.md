@@ -38,6 +38,7 @@ Both engines log what they picked:
 [Muse HW] Metal 4 tensor-op GEMMs: ENABLED (GPU Neural Accelerators)
 [Muse HW] Metal 4 tensor-op prefill attention: ENABLED (GPU Neural Accelerators)
 [Qwen4 HW] fabrics: ANE=on AMX=on MTP-K=3 (profile)
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6) | 4-bit routed experts line-coalesced (decode B=1, verify B=2-8) | tensor ops: none used (hw has them)
 ```
 
 With a calibrated profile the first line names it, its date and the file:
@@ -68,6 +69,8 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
 | Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
+| Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
+| Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
@@ -78,7 +81,8 @@ If either AMX dimension is 0, Muse skips the AMX prefill path entirely, and does
 FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
-gives bit-identical Muse logits to the unmodified upstream build.
+gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
+Derived (untuned) profiles keep the Nemotron knobs off.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
@@ -509,6 +513,232 @@ the decoded text (it differs from the CLI's after about 75 tokens) and lowers ac
 The rest is a step about 4% slower in the daemon (verify 122–124 ms against 118 ms), with the same
 CPU overhead (about 1 ms) and GPU busy 99% of the time. Compare daemon and CLI decode speeds only
 on the same prompt.
+
+## Nemotron decode: where a speculative step goes
+
+Nemotron Cascade-3 (52 layers: 23 Mamba-2, 23 MoE with 128 experts and top-6, 6 attention) decodes
+with EAGLE-3 and n-gram drafts. One speculative step drafts K tokens and verifies them in one B = K + 1
+forward pass, usually B = 2–5 and at most B = 8. The weights are oQ4e: 8-bit affine for the dense
+matrices (Mamba in/out projections, shared expert, attention, LM head), 4-bit affine for the routed
+experts, bf16 scale and bias per 64 weights.
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a breakdown to stderr when a CLI decode or a
+daemon request finishes. It is off by default; when off, each hook is one branch and the command
+buffers are unchanged.
+
+- Level 1: GPU time of every command buffer, bucketed as B=1 decode passes, draft passes and verify
+  passes by B (2..8), plus CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, and step
+  wall time.
+- Level 2: adds GPU timestamps at compute-encoder boundaries. Each decode-shaped pass is split into
+  one encoder per section (Mamba in_proj / conv / scan / gated norm / out_proj, MoE router + shared
+  expert, routed experts, attention q/k/v / core / o_proj, LM head). Weight bytes per section give
+  GB/s; for the routed experts the pass records each layer's expert IDs and counts the distinct
+  experts actually read.
+
+`FRANKENSTEIN_NEM_FORCE_SPEC=1` (CLI only) is a test hook: it takes the speculative step whenever the
+draft head can run, instead of letting measured step times choose between B=1 and speculative steps.
+With it, and `--sync-ane` so prefill does not depend on how many ANE models finished loading, greedy
+output is the same from run to run, which is what kernel A/B checks need. Without it the CLI output
+can change between runs of the same build.
+
+### Breakdown on M5 Pro, stock kernels
+
+Level 2, ms per forward pass (GB/s of weight streaming). B=1: 300-token greedy story prompt without
+drafting. B=3 and B=8: the 1,567-token refactoring prompt, greedy, forced speculation, 130 and 10
+passes. Same token stream in both columns of every later comparison.
+
+| Section | B=1 | B=3 | B=8 |
+|---|---|---|---|
+| GPU, whole pass | 15.2 | 21.1 | 33.0 |
+| Mamba in_proj (23 layers, 677 MB) | 3.23 (210) | 3.44 (197) | 4.29 (158) |
+| Mamba conv + scan + gated norm | 0.43 | 0.53 | 0.84 |
+| Mamba out_proj (269 MB) | 1.41 (191) | 1.58 (171) | 1.62 (166) |
+| MoE router + shared expert (519 MB) | 2.65 (196) | 2.85 (182) | 3.57 (146) |
+| MoE routed experts (distinct experts read) | 3.77 (775 MB, 205) | 8.88 (1,850 MB, 208) | 18.08 (3,919 MB, 217) |
+| Attention q/k/v + o_proj (149 MB) | 0.79 (188) | 0.87 (172) | 1.02 (146) |
+| Attention KV write + core | 0.19 | 0.53 | 0.99 |
+| LM head (374 MB) | 1.57 (238) | 1.69 (221) | 1.91 (196) |
+| Norms, embedding, argmax | 0.35 | 0.36 | 0.37 |
+
+The draft pass (EAGLE-3 head, 4-bit) takes 1.6–1.7 ms of GPU time. CPU encode is 0.6–0.7 ms per
+pass, submit and wake-up about 0.1 ms each, and the ANE is not used in decode (only in prefill).
+
+What the verify pass costs over a B=1 pass is almost all routed-expert bytes: at B=3 the dedup
+kernels read 2.4 times as many distinct experts (1,850 against 775 MB), which is 5.1 of the extra
+5.8 ms, at the same ~205–215 GB/s. The dense matrices cost the same at B ≤ 4 as at B=1 and only slow
+down at B = 6–8 (in_proj +1.1 ms at B=8). So the verify step is bandwidth-bound, and the lever is
+how fast weights stream, not arithmetic: every weight-streaming section ran at 150–240 GB/s.
+
+### Why the kernels stream at ~200 GB/s
+
+The stock GEMVs give each weight row 8 lanes, and each lane loads 4–8 bytes per group, so one SIMD
+group load instruction touches 32–64 contiguous bytes of a row. A microbenchmark (weights streamed
+from a pool much larger than the SLC; B=1, Mamba in_proj shape 10304 × 2688, 8-bit) shows that what
+matters is how many contiguous bytes of one row a load instruction covers, not how wide each lane's
+load is:
+
+| Lanes per row × bytes per lane | Contiguous bytes per row per load | GB/s |
+|---|---|---|
+| stock `gemv_4row` | 32–64 | 200–216 |
+| 4 × 16, 8 × 8, 16 × 4 | 64 | 217–225 |
+| 8 × 16, 16 × 8, 32 × 4 | 128 | 270–274 |
+| 16 × 16, 32 × 8 | 256 | 284–285 |
+| 32 × 16 | 512 | 291 |
+
+The same holds for the other shapes (q_proj 196 → 252 GB/s, LM head 229 → 281 GB/s). Simply giving
+a row 16 or 32 lanes, however, changes the per-lane partial sums and the reduction tree, which
+changes the FP32 rounding of most outputs (by up to a few ulp) and would flip near-tie tokens.
+
+### Line-coalesced kernels (`NEM_WIDE_GEMV`, `NEM_WIDE_MOE`)
+
+These kernels in `nemotron_kernels.metal` load whole 128-byte lines and then move the words across
+lanes, so that every lane still computes exactly what stock lane L computes: the same per-group
+terms, added in the same order, reduced by the same `sub8_sum` tree. Their outputs are bitwise
+equal to the stock kernels, so greedy output does not change.
+
+- `k_nem_w8_seg16_b{1..3}` (8-bit dense, B = 1–3): 16 lanes per row. Lanes 0–7 load group g and lanes
+  8–15 group g+1 (8 bytes each, one 128-byte line); one `simd_shuffle_down(8)` gives lanes 0–7 the
+  g+1 words.
+- `k_nem_w8_quad_b{1..8}` (8-bit dense, B = 4–8): 4 rows per SIMD group and every lane does
+  arithmetic. Each lane loads 16 bytes of its row's 128-byte line, and two index shuffles hand each
+  lane its stock-lane words for groups g and g+1.
+- `k_nem_moe_{fc1,fc2}_{decode,verify}_w4q` (4-bit routed experts; drop-ins for
+  `fc1_decode_fast` / `fc2_decode_split` at B=1 and the dedup `fc1_verify` / `fc2_verify` at B = 2–8,
+  same grids, 128 threads): a SIMD group owns 4 rows. Lane (q, L) loads row i's word of group 4s+q,
+  so each load instruction covers 128 bytes of one row, and a 4 × 4 transpose across the lane
+  quarters (three `simd_shuffle_xor`) gives lane (q, L) row q's words of groups 4s..4s+3.
+
+Two cases keep the stock kernel. For M ≥ 8192 (Mamba in_proj, LM head) at B ≥ 6, the stock NR=2
+kernels `gemv2_b6..8` round differently from every other GEMV path (up to a few ulp, on a third of
+the outputs of in_proj at B=6), so the line-coalesced kernels cannot reproduce them bit for bit.
+Weights must be 4-byte aligned for the 8-bit kernels
+(all of this checkpoint's are) and 2-byte aligned for the routed experts, which some shards place at
+2 mod 4: 4-byte loads at such addresses return wrong data on the GPU, so the expert kernels load
+pairs of `ushort`.
+
+At startup, after the weights and the EAGLE-3 head are loaded, the engine runs every planned dense
+kernel and B (1–8) against the stock kernel on real weights of each shape (Mamba, shared expert,
+attention, LM head, the EAGLE-3 head's 8-bit matrices; 58–66 cases) and the routed-expert kernels on
+layer 1's experts (B=1 decode, B = 2–8 verify with tile counts 1 to B; 16 cases), and requires bitwise
+equality. A mismatch disables that kernel family for the whole run. The check takes 0.45–0.7 s.
+
+```
+[Nemotron HW] wide GEMV self-test: 66 shape x B cases bit-identical to stock
+[Nemotron HW] wide MoE self-test: 16 kernel x B cases bit-identical to stock
+[Nemotron HW] wide-kernel self-test took 457 ms
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6) | 4-bit routed experts line-coalesced (decode B=1, verify B=2-8) | tensor ops: none used (hw has them)
+```
+
+Microbenchmark, weights streamed from DRAM, ms (GB/s):
+
+| Matrix | B | Stock | Line-coalesced |
+|---|---|---|---|
+| Mamba in_proj 10304 × 2688 | 1 / 3 / 5 | 0.137 (215) / 0.145 (204) / 0.148 (199) | 0.109 (271) / 0.114 (258) / 0.124 (238) |
+| Mamba out_proj 2688 × 4096 | 1 / 3 / 5 / 8 | 0.063 (187) / 0.063 (185) / 0.064 (184) / 0.065 (181) | 0.048 (245) / 0.054 (219) / 0.056 (208) / 0.064 (184) |
+| Shared expert up 3712 × 2688 | 1 | 0.051 (206) | 0.043 (248) |
+| attention k/v 512 × 2688 | 1 / 3 | 0.0150 (49) / 0.0155 (47) | 0.0089 (82) / 0.0132 (55) |
+| LM head 131072 × 2688 | 1 / 3 / 5 | 1.632 (229) / 1.642 (228) / 1.670 (224) | 1.330 (281) / 1.365 (274) / 1.388 (270) |
+| 4-bit expert rows, 16 × (1856 × 2688) | 1 / 3 | 0.196 (229) / 0.212 (212) | 0.158 (283) / 0.173 (259) |
+
+The last row is 16 experts' fc1 rows laid out back to back, the shape of the B=1 routed-expert
+dispatch. At B=8 (each expert seeing several tokens) the 4-bit kernels are compute-bound and both
+reach only 100–134 GB/s. For M ≥ 8192 at B = 6–8 the quad kernel would be much faster than the
+stock NR=2 kernel (LM head at B=7: 2.48 → 1.53 ms; in_proj at B=7: 0.27 → 0.14 ms), but its sums
+differ from it in the last bit on many rows, so it is not used there. Rounding-compatible kernels for
+those cases are the obvious next step, worth roughly 1–2 ms per B = 6–8 verify pass (23 in_proj
+matrices plus the LM head).
+
+### Result: the same token stream, before and after
+
+Level 2, same prompts and runs as the breakdown above (knobs off against on, identical output), ms
+per pass (GB/s):
+
+| Section | B=1 off → on | B=3 off → on | B=8 off → on |
+|---|---|---|---|
+| GPU, whole pass | 15.22 → 13.24 | 21.06 → 17.93 | 32.97 → 29.52 |
+| Mamba in_proj | 3.23 → 2.68 (253) | 3.44 → 2.76 (245) | 4.29 → 4.29 (stock) |
+| Mamba out_proj | 1.41 → 1.21 (223) | 1.58 → 1.30 (207) | 1.62 → 1.57 |
+| MoE router + shared expert | 2.65 → 2.34 (222) | 2.85 → 2.68 | 3.57 → 3.50 |
+| MoE routed experts | 3.77 → 3.09 (251) | 8.88 → 7.25 (255) | 18.08 → 14.80 (265) |
+| Attention q/k/v + o_proj | 0.79 → 0.70 | 0.87 → 0.74 | 1.02 → 0.97 |
+| LM head | 1.57 → 1.39 (270) | 1.69 → 1.42 (263) | 1.91 → 1.91 (stock) |
+| Step wall time (B=1 / speculative) | 16.0 → 14.1 | 24.5 → 21.3 | |
+
+B=1 passes are 13% shorter and B=3 verify passes 15% shorter. The verify pass is still mostly
+routed-expert bytes (7.2 of 17.9 ms at B=3), now at 255 GB/s of the ~290 GB/s the machine sustains.
+
+### Metal 4 tensor ops: not used for Nemotron
+
+Muse's GEMV-style tensor-op kernel (`fq4_gemm_b16_coop`, `matmul2d` on cooperative tensors) is the
+fastest tensor-op design found on this machine. Run on Nemotron-like shapes at B = 2–16 (4-bit FQ4
+weights), it reaches:
+
+| Shape | Tensor-op coop, B = 2–16, GB/s | Line-coalesced SIMT, B = 1–5, GB/s |
+|---|---|---|
+| in_proj-like (10304 rows) | 193–209 | 238–271 |
+| LM head-like (131072 rows) | 211–263 | 270–281 |
+| out_proj-like (2688 rows) | 103–191 | 208–245 |
+
+It does not beat the exact SIMT kernels at any B up to 5. Nemotron's verify passes are B = 2–5 almost
+always, the routed experts (the largest section) see 1–3 tokens per expert even at B=8, and
+everything is bandwidth-bound, so tensor ops have nothing to gain where it matters. They would also
+change numerics: `matmul2d` needs half operands, and the dequantised 8-bit affine weights (an 8-bit
+code times a bf16 scale plus a bf16 bias, exact in FP32) would be rounded to 11 significant bits, so
+near-tie tokens would flip. The one place they could help is in_proj and the LM head at B = 6–8
+(stock 150–200 GB/s), which is under 10% of verify passes, at the cost of bit-identical output. So
+there is no Nemotron tensor-op metallib, and the READY packet keeps `"tensor_ops":false`, which is
+now what the engine does.
+
+### End-to-end
+
+M5 Pro 64 GB, `m5-pro` profile, upstream build (ec2bc61) against this one, same prompts, idle GPU,
+runs serialised under one lock. tok/s, mean of 2 runs.
+
+CLI (`run.sh nemotron`, default adaptive drafting; temp 0 unless noted):
+
+| Run | Before | After | Verify ms/step before → after |
+|---|---|---|---|
+| B=1 decode, no drafting (story, 300 tokens) | 67.6 | 79.6 (+18%) | |
+| Refactor prompt, temp 0 (400 tokens) | 97.9 | 98.1 * | 21.9 → 18.7 |
+| Refactor prompt, temp 1 | 66.6 | 82.2 * | 19.3 → 17.1 |
+| Math, temp 0 | 94.1 | 106.0 (+13%) | 21.4 → 18.8 |
+| Story, temp 0 | 68.6 | 78.6 (+15%) | 18.7 → 16.1 |
+| 5K-token context, decode | 64.8 | 75.2 (+16%) | 19.9 → 16.8 |
+| 16K-token context, decode (64 tokens) | 65.6 | 76.6 (+17%) | 21.5 → 18.3 |
+
+\* Without `FRANKENSTEIN_NEM_FORCE_SPEC`, the CLI picks B=1 or speculative steps from measured step
+times, and prefill output depends on how many ANE models finished loading in the background, so a
+run's token stream (and draft acceptance) can differ between builds and between runs. The refactor
+runs above accepted 2.02 instead of 2.32 tokens per step after the change for that reason. With
+forced speculation and `--sync-ane`, which fix the token stream, the refactor prompt goes from 85.7
+to 99.1 tok/s (temp 0) and 78.5 to 90.7 (temp 1), math from 94.3 to 105.6, story from 67.0 to 76.5
+and the 5K context from 60.7 to 70.2, about +15% each.
+
+Daemon (`scripts/bench.py --model nemotron --long 16k --decode-tokens 256`, 2 runs each):
+
+| | Before | After |
+|---|---|---|
+| Prefill, 2K tokens | 775 | 776 |
+| Prefill, 16K tokens | 713 | 713 |
+| Decode (256 tokens, greedy) | 86.9 | 98.5 (+13%) |
+
+Prefill does not use these kernels and is unchanged. The startup self-test adds 0.45–0.7 s to model
+load.
+
+### Correctness
+
+The kernels are bit-identical to the stock ones, so the greedy token stream is the same, which was
+checked on the generated token IDs:
+
+- Every CLI suite prompt (refactor temp 0 and temp 1, math, story, 5K context) with forced
+  speculation and `--sync-ane`: knobs off and on give identical IDs. Off against off is also
+  identical, so the comparison is meaningful. The same holds at `--eagle-k 7` (B=8 verify passes),
+  and with the profiler on.
+- B=1 decode (no drafting): identical to the upstream build.
+- `--hw-profile m3-max` (knobs off): byte-identical token IDs to the upstream build for B=1 and the
+  refactor prompt, and its decode plan line reads stock kernels.
 
 ## End-to-end results (M5 Pro, 64 GB)
 

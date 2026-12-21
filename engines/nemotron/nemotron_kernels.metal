@@ -4183,3 +4183,344 @@ kernel void k_nem_e3_sample_draft(
         draftMeta[p.outSlot] = float4(prob, gMax, sumTot, float(bi));
     }
 }
+
+// ============================================================================
+// Line-coalesced ("wide") decode/verify GEMVs — bit-identical to the 8-lane-per-row kernels above.
+//
+// The stock kernels give each row 8 lanes x 4-8 B per load, so one simdgroup load touches 32-64 B of
+// a row. On M5 Pro that caps weight streaming at ~200-215 GB/s; when every load instruction covers a
+// full 128 B line of one row the same bytes stream at ~270-290 GB/s (microbenchmarks in
+// docs/HW_PROFILES.md, "Nemotron decode"). These kernels load full lines and then move the words
+// across lanes so that every lane still computes exactly what stock lane L computes (same per-group
+// terms, same order, same sub8_sum tree) — outputs are bitwise equal, which the engine re-checks at
+// startup on real weights (selfTestWide) before it uses them.
+// ============================================================================
+
+inline uint nem_sel4(uint a, uint b, uint c, uint d, uint i) {
+    return (i & 2u) ? ((i & 1u) ? d : c) : ((i & 1u) ? b : a);
+}
+// 4-byte load that is safe at 2-byte alignment (routed-expert tensors sit at 2 mod 4 in some shards).
+inline uint nem_ld4(device const uchar *p) {
+    ushort2 h = ushort2(*(device const packed_ushort2 *)p);
+    return uint(h.x) | (uint(h.y) << 16);
+}
+
+inline void nem_store_post(device half *outF16, device float *outF32, uint postOp, size_t oi, float v) {
+    if (postOp == 0u)      outF16[oi] = half(v);
+    else if (postOp == 1u) outF32[oi] = v;
+    else if (postOp == 2u) outF32[oi] += v;
+    else if (postOp == 3u) outF16[oi] = half(relu2_f32(v));
+}
+
+// --- 8-bit, "seg16": 16 lanes per row, 4 rows per 64-thread TG. Lanes 0..7 load group g, lanes 8..15
+// group g+1 (8 B each = one 128 B line); lanes 0..7 take the g+1 words with one shuffle_down(8).
+// Best for B <= 3. Grid: ceil(M/4) TGs x 64 threads. Needs 4-byte-aligned weights.
+template <uint TB>
+inline void nem_w8_seg16_impl(device const half *X, device const uchar *shard, device half *outF16,
+                              device float *outF32, constant AffineGemvParams &p, uint tgidX, uint tid) {
+    uint nG = p.K >> 6;
+    uint sub = tid >> 4, l16 = tid & 15u, lane8 = l16 & 7u, hi = l16 >> 3;
+    uint lr = tgidX * 4u + sub;
+    if (lr >= p.M) return;
+    uint row = p.rowStart + lr;
+    device const uchar  *w   = shard + p.wOff + (size_t)row * p.K + hi * 64u + lane8 * 8u;
+    device const ushort *sc0 = (device const ushort *)(shard + p.sOff) + (size_t)row * nG;
+    device const ushort *bi0 = (device const ushort *)(shard + p.bOff) + (size_t)row * nG;
+    device const half4  *xBase4 = (device const half4 *)X;
+    uint stride4 = p.K >> 2;
+    float acc[TB];
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) acc[t] = 0.0f;
+    uint g = 0u;
+    for (; g + 1u < nG; g += 2u) {
+        uint2 mine = *(device const uint2 *)(w + g * 64u);
+        uint2 nxt  = simd_shuffle_down(mine, (ushort)8);
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            uint gg = g + h;
+            uint2 v = h ? nxt : mine;
+            float sc = bf16_to_f32(sc0[gg]), bi = bf16_to_f32(bi0[gg]);
+            float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+            float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+            uint idx4 = gg * 16u + lane8 * 2u;
+            #pragma unroll
+            for (uint t = 0u; t < TB; ++t) {
+                device const half4 *xr = xBase4 + (size_t)t * stride4;
+                acc[t] += dot(wv0, float4(xr[idx4 + 0u])) + dot(wv1, float4(xr[idx4 + 1u]));
+            }
+        }
+    }
+    if (g < nG) {
+        uint2 v = (hi == 0u) ? *(device const uint2 *)(w + g * 64u) : uint2(0u);
+        float sc = bf16_to_f32(sc0[g]), bi = bf16_to_f32(bi0[g]);
+        float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+        float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+        uint idx4 = g * 16u + lane8 * 2u;
+        #pragma unroll
+        for (uint t = 0u; t < TB; ++t) {
+            device const half4 *xr = xBase4 + (size_t)t * stride4;
+            acc[t] += dot(wv0, float4(xr[idx4 + 0u])) + dot(wv1, float4(xr[idx4 + 1u]));
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) {
+        float v = sub8_sum(acc[t]);
+        if (l16 == 0u) nem_store_post(outF16, outF32, p.postOp, (size_t)t * p.outStride + (p.outColOff + lr), v);
+    }
+}
+
+// --- 8-bit, "quad": 4 rows per simdgroup, 8 rows per 64-thread TG, every lane does math. Lane j loads
+// 16 B of row (j>>3)'s 128 B line (group g + ((j>>2)&1), bytes 16*(j&3)..); lane (R, L) then takes its
+// stock-lane 8 B of groups g and g+1 with two index shuffles. Best for B >= 4.
+// Grid: ceil(M/8) TGs x 64 threads. Needs 4-byte-aligned weights.
+template <uint TB>
+inline void nem_w8_quad_impl(device const half *X, device const uchar *shard, device half *outF16,
+                             device float *outF32, constant AffineGemvParams &p, uint tgidX, uint tid) {
+    uint nG = p.K >> 6;
+    uint sg = tid >> 5, ln = tid & 31u, R = ln >> 3, L = ln & 7u;
+    uint lr = (tgidX * 2u + sg) * 4u + R;
+    bool valid = lr < p.M;
+    if ((tgidX * 2u + sg) * 4u >= p.M) return;
+    uint row = p.rowStart + (valid ? lr : 0u);
+    device const uchar  *wl  = shard + p.wOff + (size_t)row * p.K + ((ln >> 2) & 1u) * 64u + (ln & 3u) * 16u;
+    device const ushort *sc0 = (device const ushort *)(shard + p.sOff) + (size_t)row * nG;
+    device const ushort *bi0 = (device const ushort *)(shard + p.bOff) + (size_t)row * nG;
+    device const half4  *xBase4 = (device const half4 *)X;
+    uint stride4 = p.K >> 2;
+    ushort srcA = (ushort)(R * 8u + (L >> 1)), srcB = (ushort)(R * 8u + 4u + (L >> 1));
+    bool hiHalf = (L & 1u) != 0u;
+    float acc[TB];
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) acc[t] = 0.0f;
+    uint g = 0u;
+    for (; g + 1u < nG; g += 2u) {
+        uint4 ld = *(device const uint4 *)(wl + g * 64u);
+        uint4 a = simd_shuffle(ld, srcA), b = simd_shuffle(ld, srcB);
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            uint gg = g + h;
+            uint4 c = h ? b : a;
+            uint2 v = hiHalf ? c.zw : c.xy;
+            float sc = bf16_to_f32(sc0[gg]), bi = bf16_to_f32(bi0[gg]);
+            float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+            float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+            uint idx4 = gg * 16u + L * 2u;
+            #pragma unroll
+            for (uint t = 0u; t < TB; ++t) {
+                device const half4 *xr = xBase4 + (size_t)t * stride4;
+                acc[t] += dot(wv0, float4(xr[idx4 + 0u])) + dot(wv1, float4(xr[idx4 + 1u]));
+            }
+        }
+    }
+    if (g < nG) {
+        uint4 ld = (((ln >> 2) & 1u) == 0u) ? *(device const uint4 *)(wl + g * 64u) : uint4(0u);
+        uint4 c = simd_shuffle(ld, srcA);
+        uint2 v = hiHalf ? c.zw : c.xy;
+        float sc = bf16_to_f32(sc0[g]), bi = bf16_to_f32(bi0[g]);
+        float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+        float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+        uint idx4 = g * 16u + L * 2u;
+        #pragma unroll
+        for (uint t = 0u; t < TB; ++t) {
+            device const half4 *xr = xBase4 + (size_t)t * stride4;
+            acc[t] += dot(wv0, float4(xr[idx4 + 0u])) + dot(wv1, float4(xr[idx4 + 1u]));
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) {
+        float v = sub8_sum(acc[t]);
+        if (L == 0u && valid) nem_store_post(outF16, outF32, p.postOp, (size_t)t * p.outStride + (p.outColOff + lr), v);
+    }
+}
+
+#define DEF_NEM_W8(KIND, TB) \
+kernel void k_nem_w8_##KIND##_b##TB( \
+    device const half *X [[buffer(0)]], device const uchar *shard [[buffer(1)]], \
+    device half *outF16 [[buffer(2)]], device float *outF32 [[buffer(3)]], \
+    constant AffineGemvParams &p [[buffer(4)]], \
+    uint tgidX [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    nem_w8_##KIND##_impl<TB>(X, shard, outF16, outF32, p, tgidX, tid); \
+}
+DEF_NEM_W8(seg16, 1) DEF_NEM_W8(seg16, 2) DEF_NEM_W8(seg16, 3)
+DEF_NEM_W8(quad, 1) DEF_NEM_W8(quad, 2) DEF_NEM_W8(quad, 3) DEF_NEM_W8(quad, 4)
+DEF_NEM_W8(quad, 5) DEF_NEM_W8(quad, 6) DEF_NEM_W8(quad, 7) DEF_NEM_W8(quad, 8)
+#undef DEF_NEM_W8
+
+// --- 4-bit routed experts, "quad": one simdgroup owns 4 consecutive rows; lane (q, L) = row q, stock
+// lane L. Per 4-group segment every load instruction reads 128 contiguous bytes of one row (row i,
+// group 4s+q for lane (q, L)); a 4x4 xor-transpose across the lane quarters (3 shuffle_xor) hands each
+// lane row q's words for groups 4s..4s+3. Tail groups are loaded directly.
+// Rows are NG*32 bytes. Requires the row count to be a multiple of 4 (1856 and 2688 are).
+template <uint C, uint NG>
+inline void nem_w4q_core(device const uchar *wQuad, device const ushort *sc, device const ushort *bi,
+                         device const half4 *xb, thread const uint *xo, uint q, uint L, thread float *acc) {
+    constexpr uint RB = NG * 32u;
+    constexpr uint NS = NG / 4u;
+    device const uchar *wl = wQuad + L * 4u;
+    #pragma unroll
+    for (uint i = 0u; i < C; ++i) acc[i] = 0.0f;
+    for (uint s = 0u; s < NS; ++s) {
+        device const uchar *ws = wl + s * 128u + q * 32u;
+        uint w0 = nem_ld4(ws), w1 = nem_ld4(ws + RB), w2 = nem_ld4(ws + 2u * RB), w3 = nem_ld4(ws + 3u * RB);
+        uint r0 = nem_sel4(w0, w1, w2, w3, q);
+        uint r1 = simd_shuffle_xor(nem_sel4(w0, w1, w2, w3, q ^ 1u), (ushort)8);
+        uint r2 = simd_shuffle_xor(nem_sel4(w0, w1, w2, w3, q ^ 2u), (ushort)16);
+        uint r3 = simd_shuffle_xor(nem_sel4(w0, w1, w2, w3, q ^ 3u), (ushort)24);
+        #pragma unroll
+        for (uint gq = 0u; gq < 4u; ++gq) {
+            uint g = s * 4u + gq;
+            uchar4 b = as_type<uchar4>(nem_sel4(r0, r1, r2, r3, q ^ gq));
+            float s0 = bf16_to_f32(sc[g]), z0 = bf16_to_f32(bi[g]);
+            float4 wa = fma(float4(b.x & 0xFu, b.x >> 4u, b.y & 0xFu, b.y >> 4u), float4(s0), float4(z0));
+            float4 wb = fma(float4(b.z & 0xFu, b.z >> 4u, b.w & 0xFu, b.w >> 4u), float4(s0), float4(z0));
+            uint idx4 = g * 16u + L * 2u;
+            #pragma unroll
+            for (uint i = 0u; i < C; ++i) {
+                device const half4 *xr = xb + xo[i];
+                acc[i] += dot(wa, float4(xr[idx4 + 0u])) + dot(wb, float4(xr[idx4 + 1u]));
+            }
+        }
+    }
+    for (uint g = NS * 4u; g < NG; ++g) {
+        uchar4 b = as_type<uchar4>(nem_ld4(wl + q * RB + g * 32u));
+        float s0 = bf16_to_f32(sc[g]), z0 = bf16_to_f32(bi[g]);
+        float4 wa = fma(float4(b.x & 0xFu, b.x >> 4u, b.y & 0xFu, b.y >> 4u), float4(s0), float4(z0));
+        float4 wb = fma(float4(b.z & 0xFu, b.z >> 4u, b.w & 0xFu, b.w >> 4u), float4(s0), float4(z0));
+        uint idx4 = g * 16u + L * 2u;
+        #pragma unroll
+        for (uint i = 0u; i < C; ++i) {
+            device const half4 *xr = xb + xo[i];
+            acc[i] += dot(wa, float4(xr[idx4 + 0u])) + dot(wb, float4(xr[idx4 + 1u]));
+        }
+    }
+    #pragma unroll
+    for (uint i = 0u; i < C; ++i) acc[i] = sub8_sum(acc[i]);
+}
+
+// B = 1..8 decode fc1 (drop-in for k_nem_moe_fc1_decode_fast, 4-bit only). Grid (116, 6, B) x 128.
+kernel void k_nem_moe_fc1_decode_w4q(
+    device const half *X [[buffer(0)]], device const uint *topIdx [[buffer(1)]], device const uchar *shard [[buffer(2)]],
+    device half *moeMid [[buffer(3)]], constant MoeSwitchParams &p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint k = tgid.y, t = tgid.z;
+    if (k >= MOE_TOPK || t >= p.B) return;
+    constexpr uint nG = NEM_H >> 6;
+    uint sg = tid >> 5, ln = tid & 31u, q = ln >> 3, L = ln & 7u;
+    uint r0 = tgid.x * 16u + sg * 4u;
+    if (r0 >= MOE_INTER) return;
+    uint expId = topIdx[(size_t)t * MOE_TOPK + k];
+    size_t rowQ = (size_t)expId * MOE_INTER + r0;
+    device const uchar  *wQuad = shard + p.wOff + rowQ * (NEM_H >> 1);
+    device const ushort *sc = (device const ushort *)(shard + p.sOff) + (rowQ + q) * nG;
+    device const ushort *bi = (device const ushort *)(shard + p.bOff) + (rowQ + q) * nG;
+    uint xo[1] = { t * (NEM_H >> 2) };
+    float acc[1];
+    nem_w4q_core<1u, nG>(wQuad, sc, bi, (device const half4 *)X, xo, q, L, acc);
+    if (L == 0u) moeMid[((size_t)t * MOE_TOPK + k) * MOE_INTER + r0 + q] = half(relu2_f32(acc[0]));
+}
+
+// B = 1..8 decode fc2 (drop-in for k_nem_moe_fc2_decode_split, 4-bit only). Grid (168, 6, B) x 128.
+kernel void k_nem_moe_fc2_decode_w4q(
+    device const half *moeMid [[buffer(0)]], device const uint *topIdx [[buffer(1)]], device const float *topW [[buffer(2)]],
+    device const uchar *shard [[buffer(3)]], device half *partOut [[buffer(4)]], constant MoeSwitchParams &p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint k = tgid.y, t = tgid.z;
+    if (k >= MOE_TOPK || t >= p.B) return;
+    constexpr uint nG = MOE_INTER >> 6;
+    uint sg = tid >> 5, ln = tid & 31u, q = ln >> 3, L = ln & 7u;
+    uint r0 = tgid.x * 16u + sg * 4u;
+    if (r0 >= NEM_H) return;
+    uint expId = topIdx[(size_t)t * MOE_TOPK + k];
+    float wgt = topW[(size_t)t * MOE_TOPK + k];
+    size_t rowQ = (size_t)expId * NEM_H + r0;
+    device const uchar  *wQuad = shard + p.wOff + rowQ * (MOE_INTER >> 1);
+    device const ushort *sc = (device const ushort *)(shard + p.sOff) + (rowQ + q) * nG;
+    device const ushort *bi = (device const ushort *)(shard + p.bOff) + (rowQ + q) * nG;
+    uint xo[1] = { ((uint)t * MOE_TOPK + k) * (MOE_INTER >> 2) };
+    float acc[1];
+    nem_w4q_core<1u, nG>(wQuad, sc, bi, (device const half4 *)moeMid, xo, q, L, acc);
+    if (L == 0u) partOut[((size_t)t * MOE_TOPK + k) * NEM_H + r0 + q] = half(acc[0] * wgt);
+}
+
+// Verify fc1 (drop-in for k_nem_moe_fc1_verify, 4-bit only; same indirect grid (116, nTiles) x 128).
+template <uint C>
+inline void nem_moe_fc1_ver_w4q_impl(device const half *X, device const uint *sortedTok, MoeTileDesc td,
+                                     device const uchar *shard, device half *sortedMid, constant MoeSwitchParams &p,
+                                     uint r0, uint q, uint L) {
+    constexpr uint nG = NEM_H >> 6;
+    size_t rowQ = (size_t)td.expId * MOE_INTER + r0;
+    device const uchar  *wQuad = shard + p.wOff + rowQ * (NEM_H >> 1);
+    device const ushort *sc = (device const ushort *)(shard + p.sOff) + (rowQ + q) * nG;
+    device const ushort *bi = (device const ushort *)(shard + p.bOff) + (rowQ + q) * nG;
+    uint xo[C];
+    #pragma unroll
+    for (uint i = 0u; i < C; ++i) xo[i] = sortedTok[td.startPos + i] * (NEM_H >> 2);
+    float acc[C];
+    nem_w4q_core<C, nG>(wQuad, sc, bi, (device const half4 *)X, xo, q, L, acc);
+    if (L == 0u) {
+        #pragma unroll
+        for (uint i = 0u; i < C; ++i) sortedMid[(size_t)(td.startPos + i) * MOE_INTER + r0 + q] = half(relu2_f32(acc[i]));
+    }
+}
+kernel void k_nem_moe_fc1_verify_w4q(
+    device const half *X [[buffer(0)]], device const uint *sortedTok [[buffer(1)]], device const MoeTileDesc *tiles [[buffer(2)]],
+    device const uchar *shard [[buffer(3)]], device half *sortedMid [[buffer(4)]], constant MoeSwitchParams &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint sg = tid >> 5, ln = tid & 31u, q = ln >> 3, L = ln & 7u;
+    uint r0 = tgid.x * 16u + sg * 4u;
+    if (r0 >= MOE_INTER) return;
+    MoeTileDesc td = tiles[tgid.y];
+    switch (td.count) {
+        case 1u: nem_moe_fc1_ver_w4q_impl<1u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 2u: nem_moe_fc1_ver_w4q_impl<2u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 3u: nem_moe_fc1_ver_w4q_impl<3u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 4u: nem_moe_fc1_ver_w4q_impl<4u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 5u: nem_moe_fc1_ver_w4q_impl<5u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 6u: nem_moe_fc1_ver_w4q_impl<6u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        case 7u: nem_moe_fc1_ver_w4q_impl<7u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+        default: nem_moe_fc1_ver_w4q_impl<8u>(X, sortedTok, td, shard, sortedMid, p, r0, q, L); break;
+    }
+}
+
+// Verify fc2 (drop-in for k_nem_moe_fc2_verify, 4-bit only; same indirect grid (168, nTiles) x 128).
+template <uint C>
+inline void nem_moe_fc2_ver_w4q_impl(device const half *sortedMid, device const float *sortedW, MoeTileDesc td,
+                                     device const uchar *shard, device half *sortedOut, constant MoeSwitchParams &p,
+                                     uint r0, uint q, uint L) {
+    constexpr uint nG = MOE_INTER >> 6;
+    size_t rowQ = (size_t)td.expId * NEM_H + r0;
+    device const uchar  *wQuad = shard + p.wOff + rowQ * (MOE_INTER >> 1);
+    device const ushort *sc = (device const ushort *)(shard + p.sOff) + (rowQ + q) * nG;
+    device const ushort *bi = (device const ushort *)(shard + p.bOff) + (rowQ + q) * nG;
+    uint xo[C];
+    #pragma unroll
+    for (uint i = 0u; i < C; ++i) xo[i] = (td.startPos + i) * (MOE_INTER >> 2);
+    float acc[C];
+    nem_w4q_core<C, nG>(wQuad, sc, bi, (device const half4 *)sortedMid, xo, q, L, acc);
+    if (L == 0u) {
+        #pragma unroll
+        for (uint i = 0u; i < C; ++i) {
+            uint pos = td.startPos + i;
+            sortedOut[(size_t)pos * NEM_H + r0 + q] = half(acc[i] * sortedW[pos]);
+        }
+    }
+}
+kernel void k_nem_moe_fc2_verify_w4q(
+    device const half *sortedMid [[buffer(0)]], device const float *sortedW [[buffer(1)]], device const MoeTileDesc *tiles [[buffer(2)]],
+    device const uchar *shard [[buffer(3)]], device half *sortedOut [[buffer(4)]], constant MoeSwitchParams &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint sg = tid >> 5, ln = tid & 31u, q = ln >> 3, L = ln & 7u;
+    uint r0 = tgid.x * 16u + sg * 4u;
+    if (r0 >= NEM_H) return;
+    MoeTileDesc td = tiles[tgid.y];
+    switch (td.count) {
+        case 1u: nem_moe_fc2_ver_w4q_impl<1u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 2u: nem_moe_fc2_ver_w4q_impl<2u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 3u: nem_moe_fc2_ver_w4q_impl<3u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 4u: nem_moe_fc2_ver_w4q_impl<4u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 5u: nem_moe_fc2_ver_w4q_impl<5u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 6u: nem_moe_fc2_ver_w4q_impl<6u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        case 7u: nem_moe_fc2_ver_w4q_impl<7u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+        default: nem_moe_fc2_ver_w4q_impl<8u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
+    }
+}
