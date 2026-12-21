@@ -80,6 +80,13 @@ GPU Neural Accelerators. On the same machine, that makes the server's prefill 1.
 the stock tuning (16K tokens: 318–352 vs 187–195 tok/s) and decode 1.2× faster. CLI prefill of 2K
 tokens is 2.6× faster. See [docs/HW_PROFILES.md](docs/HW_PROFILES.md).
 
+On a chip without a hand-tuned profile, `./run.sh --calibrate --quick` (about 10–15 minutes for
+Muse) sweeps those knobs on your Mac, checks the winner's prefill output against the baseline (decode
+kernels are guarded by their own startup self-test), and saves it as a
+local calibrated profile (`~/.config/frankenstein-engine/hw_profile.conf`) that both engines then load
+automatically. `./run.sh --calibrate-reset` removes it, and `--hw-profile builtin` ignores it.
+`scripts/bench.py` is the daemon-mode benchmark the calibrator uses; you can run it on its own.
+
 ---
 
 ## Requirements
@@ -163,6 +170,24 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 - `GET /v1/models` — Lists available models (`nemotron-cascade-3-frankenstein`, `muse-glimmer-1.5-frankenstein`, `muse-wonder-1.5-frankenstein`, `qwen4-35b-a3b-frankenstein`)
 - `GET /health` — Server and active engine readiness status
 - `POST /reset_stats` — Resets HUD telemetry counters and peak speedometers live (also wired to the HUD `↻RST` button)
+
+### Codex CLI
+
+Start the local Qwen4 server with `./run.sh --model qwen4 --ctx 16k`, then open Codex from your working directory.
+
+```bash
+codex -m qwen4-35b-a3b-frankenstein \
+  -c 'model_provider="frankenstein"' \
+  -c 'model_providers.frankenstein.name="Frankenstein"' \
+  -c 'model_providers.frankenstein.base_url="http://127.0.0.1:8420/v1"' \
+  -c 'model_providers.frankenstein.wire_api="responses"' \
+  -c 'model_providers.frankenstein.supports_websockets=false' \
+  -c 'model_providers.frankenstein.requires_openai_auth=false' \
+  -c 'web_search="disabled"' \
+  -c 'model_context_window=16384'
+```
+
+`POST /v1/responses` supports stateless text generation and top-level client-side function and custom tool calls over HTTP, with SSE streaming of text and of the model's thinking (as `reasoning` items with `reasoning_text` deltas; `usage.output_tokens_details.reasoning_tokens` counts them). Tool calls are validated before they are sent, then arrive whole. Without `max_output_tokens` a response may use the rest of the context window. Clients send the full conversation and tool results on each request with `store: false`. Hosted tools, tool namespaces, stored responses, and WebSocket transport are outside this endpoint's scope.
 
 ### Pi Coding Agent Integration
 Merge [configs/pi-models.example.json](configs/pi-models.example.json) into `~/.pi/agent/models.json`, then switch models inside Pi with:

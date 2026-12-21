@@ -3326,28 +3326,138 @@ kernel void k_qsa_idx_top512_thresh(device const uint* histBuf [[buffer(0)]], //
     }
 }
 
-// Collect exact Top-512 group indices into selGroups[B * 512]! Grid: (ceil(maxGroupsT / 256), B) x 256 threads
-kernel void k_qsa_idx_top512_collect(device const float* scoresIn  [[buffer(0)]],
-                                     device atomic_uint* metaBuf   [[buffer(1)]], // [B * 4]
-                                     device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
-                                     constant QsaIdxScoreParams& p [[buffer(3)]],
-                                     uint tid   [[thread_index_in_threadgroup]],
-                                     uint2 tgid [[threadgroup_position_in_grid]]) {
+// Deterministic Top-512 group compaction (count + scatter). The old single-pass collect handed out output
+// slots with atomic_fetch_add, so (a) the order of selGroups depended on GPU scheduling, which changed the
+// FP accumulation order in the sparse attention, and (b) when more groups tied in the threshold bin than
+// there were free slots, WHICH ties got in depended on scheduling too. Above 2,048 tokens that made greedy
+// output vary run to run. Now the selection is the strict-above-threshold groups plus the lowest-index
+// threshold-bin groups, written in ascending group order: identical every run.
+//
+// Pass 1: per 256-group block, count strict (bin > th) and tie (bin == th) groups. Packed (strict | tie << 16)
+// into blockCnt[bi * 2048 + block], which reuses the per-query 2048-bin histogram region (dead once the
+// threshold kernel has run; it is re-zeroed before every scoring pass). 1M context = 262,144 groups = 1,024
+// blocks, so it always fits. Grid: (ceil(maxGroupsT / 256), B) x 256 threads.
+// The params only need {baseSeqLen, scoreStride}: QsaIdxScoreParams and QsaIdxSbParams share that prefix.
+inline uint qsa_top512_bin(device const float* scoresRow, uint g) {
+    return min(2047u, as_type<uint>(scoresRow[g]) >> 20u);
+}
+
+kernel void k_qsa_idx_top512_count(device const float* scoresIn  [[buffer(0)]],
+                                   device const uint* metaBuf    [[buffer(1)]], // [B * 4]: threshBin, strictCnt
+                                   device uint* blockCnt         [[buffer(2)]], // [B * 2048] (histogram region)
+                                   constant QsaIdxScoreParams& p [[buffer(3)]],
+                                   uint tid  [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg   [[simdgroup_index_in_threadgroup]],
+                                   uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint sgCnt[8];
     uint bi = tgid.y;
     uint nGroups = (p.baseSeqLen + bi) >> 2u;
     uint g = tgid.x * 256u + tid;
-    if (g >= nGroups) return;
-    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
-    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
-    uint bin = min(2047u, as_type<uint>(scoresIn[(ulong)bi * p.scoreStride + g]) >> 20u);
-    if (bin > th) {
-        uint slot = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], 1u, memory_order_relaxed);
-        if (slot < 512u) selGroupsOut[bi * 512u + slot] = g;
-    } else if (bin == th) {
-        uint eq = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], 1u, memory_order_relaxed);
-        uint slot = strictCnt + eq;
-        if (slot < 512u) selGroupsOut[bi * 512u + slot] = g;
+    uint th = metaBuf[bi * 4u + 0u];
+    uint v = 0u;
+    if (g < nGroups) {
+        uint bin = qsa_top512_bin(scoresIn + (ulong)bi * p.scoreStride, g);
+        v = (bin > th) ? 1u : ((bin == th) ? 0x10000u : 0u);
     }
+    v = simd_sum(v); // <= 32 per field per simdgroup: no carry between the 16-bit halves
+    if (lane == 0u) sgCnt[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint t = 0u;
+        for (uint i = 0u; i < 8u; ++i) t += sgCnt[i];
+        blockCnt[bi * 2048u + tgid.x] = t;
+    }
+}
+
+// Pass 2: each block sums the counts of the blocks before it (exclusive prefix), ranks its own groups with
+// a threadgroup scan and writes them to fixed slots. Grid identical to pass 1.
+// direct = true (k_qsa_idx_top512_select*): no pass 1; each block recounts the scores of the blocks before it.
+// The host uses that up to 32 blocks (8,192 groups, ~32K tokens), so short contexts keep one dispatch.
+inline void qsa_top512_scatter(device const float* scoresRow, device const uint* blockCntRow, device uint* selOut,
+                               uint nGroups, uint th, uint strictCnt, uint blk, bool direct,
+                               uint tid, uint lane, uint sg,
+                               threadgroup uint2* sgTot, threadgroup uint2* sgBase) {
+    // Exclusive prefix over earlier blocks (split fields: the tie total can exceed 16 bits at long context).
+    uint2 acc = uint2(0u);
+    if (direct) {
+        uint end = min(blk * 256u, nGroups);
+        for (uint g = tid; g < end; g += 256u) {
+            uint bin = qsa_top512_bin(scoresRow, g);
+            acc += uint2(bin > th ? 1u : 0u, bin == th ? 1u : 0u);
+        }
+    } else {
+        for (uint j = tid; j < blk; j += 256u) {
+            uint c = blockCntRow[j];
+            acc += uint2(c & 0xFFFFu, c >> 16u);
+        }
+    }
+    acc = uint2(simd_sum(acc.x), simd_sum(acc.y));
+    if (lane == 0u) sgTot[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 base = uint2(0u);
+    for (uint i = 0u; i < 8u; ++i) base += sgTot[i];
+    // Nothing of this block can land in a slot: every strict group before it already used up strictCnt
+    // and the tie slots are full. Uniform across the threadgroup, so the early return is safe.
+    if (base.x >= strictCnt && strictCnt + base.y >= 512u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup); // sgTot is reused below
+
+    uint g = blk * 256u + tid;
+    uint isS = 0u, isE = 0u;
+    if (g < nGroups) {
+        uint bin = qsa_top512_bin(scoresRow, g);
+        isS = (bin > th) ? 1u : 0u;
+        isE = (bin == th) ? 1u : 0u;
+    }
+    uint rS = simd_prefix_exclusive_sum(isS);
+    uint rE = simd_prefix_exclusive_sum(isE);
+    uint2 tot = uint2(simd_sum(isS), simd_sum(isE));
+    if (lane == 0u) sgTot[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint2 run = uint2(0u);
+        for (uint i = 0u; i < 8u; ++i) { sgBase[i] = run; run += sgTot[i]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isS != 0u) {
+        uint slot = base.x + sgBase[sg].x + rS; // < strictCnt < 512
+        if (slot < 512u) selOut[slot] = g;
+    } else if (isE != 0u) {
+        uint slot = strictCnt + base.y + sgBase[sg].y + rE;
+        if (slot < 512u) selOut[slot] = g;
+    }
+}
+
+kernel void k_qsa_idx_top512_scatter(device const float* scoresIn  [[buffer(0)]],
+                                     device const uint* metaBuf    [[buffer(1)]], // [B * 4]
+                                     device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
+                                     constant QsaIdxScoreParams& p [[buffer(3)]],
+                                     device const uint* blockCnt   [[buffer(4)]], // [B * 2048] from pass 1
+                                     uint tid  [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg   [[simdgroup_index_in_threadgroup]],
+                                     uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + bi * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, false,
+                       tid, lane, sg, sgTot, sgBase);
+}
+
+// Single-pass variant (no k_qsa_idx_top512_count before it), for up to 32 blocks.
+kernel void k_qsa_idx_top512_select(device const float* scoresIn  [[buffer(0)]],
+                                    device const uint* metaBuf    [[buffer(1)]], // [B * 4]
+                                    device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
+                                    constant QsaIdxScoreParams& p [[buffer(3)]],
+                                    uint tid  [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg   [[simdgroup_index_in_threadgroup]],
+                                    uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, nullptr, selGroupsOut + bi * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, true,
+                       tid, lane, sg, sgTot, sgBase);
 }
 
 // Unified 1M-Context Sparse FlashDecoding Attention (FP16 / Q8_0 / Q4_0 KV + Exact QSA Top-512 Groups + Tail!)
@@ -4735,28 +4845,36 @@ kernel void k_qsa_idx_score_hist_sb16(device const float* idxQ       [[buffer(0)
     }
 }
 
-kernel void k_qsa_idx_top512_collect_sb(device const float* scoresIn  [[buffer(0)]],
-                                        device atomic_uint* metaBuf   [[buffer(1)]], // [sbLen * 4]
+// Prefill super-block variants of k_qsa_idx_top512_scatter / _select: output rows at tOff + bi.
+kernel void k_qsa_idx_top512_scatter_sb(device const float* scoresIn  [[buffer(0)]],
+                                        device const uint* metaBuf    [[buffer(1)]], // [sbLen * 4]
                                         device uint* selGroupsOut     [[buffer(2)]], // [T * 512]
                                         constant QsaIdxSbParams& p    [[buffer(3)]],
-                                        uint tid   [[thread_index_in_threadgroup]],
+                                        device const uint* blockCnt   [[buffer(4)]], // [sbLen * 2048]
+                                        uint tid  [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg   [[simdgroup_index_in_threadgroup]],
                                         uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
     uint bi = tgid.y;
-    uint nGroups = (p.baseSeqLen + bi) >> 2u;
-    uint g = tgid.x * 256u + tid;
-    if (g >= nGroups) return;
-    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
-    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
-    uint bin = min(2047u, as_type<uint>(scoresIn[(ulong)bi * p.scoreStride + g]) >> 20u);
-    uint outBase = (p.tOff + bi) * 512u;
-    if (bin > th) {
-        uint slot = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], 1u, memory_order_relaxed);
-        if (slot < 512u) selGroupsOut[outBase + slot] = g;
-    } else if (bin == th) {
-        uint eq = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], 1u, memory_order_relaxed);
-        uint slot = strictCnt + eq;
-        if (slot < 512u) selGroupsOut[outBase + slot] = g;
-    }
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + (p.tOff + bi) * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, false,
+                       tid, lane, sg, sgTot, sgBase);
+}
+
+kernel void k_qsa_idx_top512_select_sb(device const float* scoresIn  [[buffer(0)]],
+                                       device const uint* metaBuf    [[buffer(1)]], // [sbLen * 4]
+                                       device uint* selGroupsOut     [[buffer(2)]], // [T * 512]
+                                       constant QsaIdxSbParams& p    [[buffer(3)]],
+                                       uint tid  [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg   [[simdgroup_index_in_threadgroup]],
+                                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, nullptr, selGroupsOut + (p.tOff + bi) * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, true,
+                       tid, lane, sg, sgTot, sgBase);
 }
 
 // Chunked Sparse QSA FlashAttention -> writes row-major half coreOut[T, 4096]!
@@ -4928,15 +5046,13 @@ kernel void k_moe_route_count_chunk(device const float* routerLogits [[buffer(0)
     }
 }
 
-// Step 2: Exclusive prefix sum of expCounts[256] -> expOffs[257] + zero expCursor[256]
+// Step 2: Exclusive prefix sum of expCounts[256] -> expOffs[257]
 // Grid: 1 TG x 256 threads
 kernel void k_moe_prefix_sum_chunk(device const uint* expCounts [[buffer(0)]],
                                    device uint* expOffs         [[buffer(1)]],
-                                   device uint* expCursor       [[buffer(2)]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint cSh[256];
     cSh[tid] = expCounts[tid];
-    expCursor[tid] = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint acc = 0u;
@@ -4949,25 +5065,32 @@ kernel void k_moe_prefix_sum_chunk(device const uint* expCounts [[buffer(0)]],
 }
 
 // Step 3: Scatter token inputs into contiguous per-expert buckets + record tokBucketSlot[t*8 + k]!
+// A bucket holds its tokens in token order: the slot is the number of earlier tokens routed to the same expert
+// (a token's 8 experts are distinct). The order matters, because the first 128 tokens of the heaviest experts
+// run on the ANE and the rest on the GPU, which round differently; with slots handed out by an atomic cursor
+// that split changed from run to run.
 // Grid: (T, 8) x 256 threads
 kernel void k_moe_gather_buckets_chunk(device const half* mixedIn        [[buffer(0)]], // [T, 2048]
-                                       device const uint* topIdx         [[buffer(1)]], // [T, 8]
+                                       device const uint4* topIdx        [[buffer(1)]], // [T, 8]
                                        device const uint* expOffs        [[buffer(2)]], // [257]
-                                       device atomic_uint* expCursor     [[buffer(3)]], // [256]
-                                       device half* moeInBuckets         [[buffer(4)]], // [T*8, 2048]
-                                       device uint* tokBucketSlot        [[buffer(5)]], // [T, 8]
+                                       device half* moeInBuckets         [[buffer(3)]], // [T*8, 2048]
+                                       device uint* tokBucketSlot        [[buffer(4)]], // [T, 8]
                                        uint tid   [[thread_index_in_threadgroup]],
+                                       uint lane  [[thread_index_in_simdgroup]],
+                                       uint sg    [[simdgroup_index_in_threadgroup]],
                                        uint2 tgid [[threadgroup_position_in_grid]]) {
-    threadgroup uint slotSh = 0u;
+    threadgroup uint sgCnt[8];
     uint t = tgid.x, k = tgid.y;
-    if (tid == 0u) {
-        uint eid = topIdx[t * 8u + k];
-        uint pos = expOffs[eid] + atomic_fetch_add_explicit(&expCursor[eid], 1u, memory_order_relaxed);
-        slotSh = pos;
-        tokBucketSlot[t * 8u + k] = pos;
+    uint eid = topIdx[t * 2u + (k >> 2u)][k & 3u];
+    uint c = 0u;
+    for (uint j = tid; j < t; j += 256u) {
+        c += (any(topIdx[j * 2u] == eid) || any(topIdx[j * 2u + 1u] == eid)) ? 1u : 0u;
     }
+    c = simd_sum(c);
+    if (lane == 0u) sgCnt[sg] = c;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint slot = slotSh;
+    uint slot = expOffs[eid] + sgCnt[0] + sgCnt[1] + sgCnt[2] + sgCnt[3] + sgCnt[4] + sgCnt[5] + sgCnt[6] + sgCnt[7];
+    if (tid == 0u) tokBucketSlot[t * 8u + k] = slot;
     device const half4* src = (device const half4*)(mixedIn + (ulong)t * 2048ul);
     device half4*       dst = (device half4*)(moeInBuckets + (ulong)slot * 2048ul);
     dst[tid]        = src[tid];
@@ -8782,7 +8905,8 @@ kernel void k_capture_span_mean_hyper(device const float4* chHyper [[buffer(0)]]
 
 // ============================================================================
 // Section 26: High-Throughput Long-Context Prefill — Apple9 simdgroup_half8x8
-//             QSA Indexer (IDX_SB=64/128, ushort bins) + Fused GQA-8 Sparse Attn
+//             QSA Indexer (IDX_SB=64/128, ushort bins, deterministic Top-512)
+//             + Fused GQA-8 Sparse Attn
 // ============================================================================
 
 // Coalesced 64/128-Query Apple9 simdgroup_half8x8 QSA Indexer Scorer + Histogram:
@@ -8934,49 +9058,116 @@ kernel void k_qsa_idx_score_hist_sg(device const float*  idxQ     [[buffer(0)]],
     }
 }
 
-// SIMD-aggregated Top-512 group collector over compact ushort bins (2x less DRAM, 32x fewer atomics!)
-// Grid: (ceil(sbMaxG / 256), sbLen) x 256 threads
-kernel void k_qsa_idx_top512_collect_u16_sb(device const ushort* binsIn    [[buffer(0)]],
-                                            device atomic_uint*  metaBuf   [[buffer(1)]],
-                                            device uint*         selGroups [[buffer(2)]],
-                                            constant QsaIdxSbParams& p     [[buffer(3)]],
-                                            uint tid   [[thread_index_in_threadgroup]],
-                                            uint lane  [[thread_index_in_simdgroup]],
-                                            uint2 tgid [[threadgroup_position_in_grid]]) {
+// Deterministic Top-512 group compaction over compact ushort bins (2x less DRAM than FP32 scores,
+// 100% deterministic ascending-index ordering matching k_qsa_idx_top512_count / _scatter_sb / _select_sb).
+kernel void k_qsa_idx_top512_count_u16(device const ushort* binsIn    [[buffer(0)]],
+                                       device const uint* metaBuf     [[buffer(1)]], // [sbLen * 4]: threshBin, strictCnt
+                                       device uint* blockCnt          [[buffer(2)]], // [sbLen * 2048] (histogram region)
+                                       constant QsaIdxSbParams& p     [[buffer(3)]],
+                                       uint tid  [[thread_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg   [[simdgroup_index_in_threadgroup]],
+                                       uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint sgCnt[8];
     uint bi = tgid.y;
     uint nGroups = (p.baseSeqLen + bi) >> 2u;
     uint g = tgid.x * 256u + tid;
-    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
-    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
-    bool valid = (g < nGroups);
-    uint bin = valid ? uint(binsIn[(ulong)bi * p.scoreStride + g]) : 0u;
-    bool isGt = valid && (bin > th);
-    bool isEq = valid && (bin == th);
-    uint outBase = (p.tOff + bi) * 512u;
+    uint th = metaBuf[bi * 4u + 0u];
+    uint v = 0u;
+    if (g < nGroups) {
+        uint bin = uint(binsIn[(ulong)bi * p.scoreStride + g]);
+        v = (bin > th) ? 1u : ((bin == th) ? 0x10000u : 0u);
+    }
+    v = simd_sum(v); // <= 32 per field per simdgroup: no carry between the 16-bit halves
+    if (lane == 0u) sgCnt[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint t = 0u;
+        for (uint i = 0u; i < 8u; ++i) t += sgCnt[i];
+        blockCnt[bi * 2048u + tgid.x] = t;
+    }
+}
 
-    uint gtCnt = simd_sum(isGt ? 1u : 0u);
-    uint gtOff = simd_prefix_exclusive_sum(isGt ? 1u : 0u);
-    uint gtBase = 0u;
-    if (gtCnt > 0u && lane == 0u) {
-        gtBase = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], gtCnt, memory_order_relaxed);
+inline void qsa_top512_scatter_u16(device const ushort* binsRow, device const uint* blockCntRow, device uint* selOut,
+                                   uint nGroups, uint th, uint strictCnt, uint blk, bool direct,
+                                   uint tid, uint lane, uint sg,
+                                   threadgroup uint2* sgTot, threadgroup uint2* sgBase) {
+    uint2 acc = uint2(0u);
+    if (direct) {
+        uint end = min(blk * 256u, nGroups);
+        for (uint g = tid; g < end; g += 256u) {
+            uint bin = uint(binsRow[g]);
+            acc += uint2(bin > th ? 1u : 0u, bin == th ? 1u : 0u);
+        }
+    } else {
+        for (uint j = tid; j < blk; j += 256u) {
+            uint c = blockCntRow[j];
+            acc += uint2(c & 0xFFFFu, c >> 16u);
+        }
     }
-    gtBase = simd_broadcast_first(gtBase);
-    if (isGt) {
-        uint slot = gtBase + gtOff;
-        if (slot < 512u) selGroups[outBase + slot] = g;
-    }
+    acc = uint2(simd_sum(acc.x), simd_sum(acc.y));
+    if (lane == 0u) sgTot[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 base = uint2(0u);
+    for (uint i = 0u; i < 8u; ++i) base += sgTot[i];
+    if (base.x >= strictCnt && strictCnt + base.y >= 512u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint eqCnt = simd_sum(isEq ? 1u : 0u);
-    uint eqOff = simd_prefix_exclusive_sum(isEq ? 1u : 0u);
-    uint eqBase = 0u;
-    if (eqCnt > 0u && lane == 0u) {
-        eqBase = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], eqCnt, memory_order_relaxed);
+    uint g = blk * 256u + tid;
+    uint isS = 0u, isE = 0u;
+    if (g < nGroups) {
+        uint bin = uint(binsRow[g]);
+        isS = (bin > th) ? 1u : 0u;
+        isE = (bin == th) ? 1u : 0u;
     }
-    eqBase = simd_broadcast_first(eqBase);
-    if (isEq) {
-        uint slot = strictCnt + eqBase + eqOff;
-        if (slot < 512u) selGroups[outBase + slot] = g;
+    uint rS = simd_prefix_exclusive_sum(isS);
+    uint rE = simd_prefix_exclusive_sum(isE);
+    uint2 tot = uint2(simd_sum(isS), simd_sum(isE));
+    if (lane == 0u) sgTot[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint2 run = uint2(0u);
+        for (uint i = 0u; i < 8u; ++i) { sgBase[i] = run; run += sgTot[i]; }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isS != 0u) {
+        uint slot = base.x + sgBase[sg].x + rS;
+        if (slot < 512u) selOut[slot] = g;
+    } else if (isE != 0u) {
+        uint slot = strictCnt + base.y + sgBase[sg].y + rE;
+        if (slot < 512u) selOut[slot] = g;
+    }
+}
+
+kernel void k_qsa_idx_top512_scatter_u16_sb(device const ushort* binsIn  [[buffer(0)]],
+                                            device const uint* metaBuf   [[buffer(1)]], // [sbLen * 4]
+                                            device uint* selGroupsOut    [[buffer(2)]], // [T * 512]
+                                            constant QsaIdxSbParams& p   [[buffer(3)]],
+                                            device const uint* blockCnt  [[buffer(4)]], // [sbLen * 2048]
+                                            uint tid  [[thread_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint sg   [[simdgroup_index_in_threadgroup]],
+                                            uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter_u16(binsIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + (p.tOff + bi) * 512u,
+                           (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, false,
+                           tid, lane, sg, sgTot, sgBase);
+}
+
+kernel void k_qsa_idx_top512_select_u16_sb(device const ushort* binsIn  [[buffer(0)]],
+                                           device const uint* metaBuf   [[buffer(1)]], // [sbLen * 4]
+                                           device uint* selGroupsOut    [[buffer(2)]], // [T * 512]
+                                           constant QsaIdxSbParams& p   [[buffer(3)]],
+                                           uint tid  [[thread_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]],
+                                           uint sg   [[simdgroup_index_in_threadgroup]],
+                                           uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter_u16(binsIn + (ulong)bi * p.scoreStride, nullptr, selGroupsOut + (p.tOff + bi) * 512u,
+                           (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x, true,
+                           tid, lane, sg, sgTot, sgBase);
 }
 
 // Fused GQA-8 Cooperative Chunked Sparse QSA FlashAttention (8x less KV DRAM & Q4 dequant!)
@@ -9084,3 +9275,226 @@ kernel void k_qsa_attend_sparse_chunk_gqa8(device const float* qIn         [[buf
     dst4[lane * 2u + 0u] = half4(r0.x * sigmoid_f32(g0.x), r0.y * sigmoid_f32(g0.y), r0.z * sigmoid_f32(g0.z), r0.w * sigmoid_f32(g0.w));
     dst4[lane * 2u + 1u] = half4(r1.x * sigmoid_f32(g1.x), r1.y * sigmoid_f32(g1.y), r1.z * sigmoid_f32(g1.z), r1.w * sigmoid_f32(g1.w));
 }
+
+// ============================================================================
+// 4-row ALU-dequant GEMVs for B = 1..4 decode / MTP-verify passes (profile knob QWEN_ALU_GEMV).
+//
+// Drop-in replacements for k_mxfp4_gemv_b, k_mxfp4_gemv_hc_inject_b, k_mxfp4_gemv_conv_silu_b and
+// k_q4_gemv_b (same buffers and params; grid = ceil(M / 32) threadgroups of 256 threads instead of
+// ceil(M / 8)). The stock kernels give each row one SIMD group and dequantize every weight byte with a
+// texture read; on M5 Pro that caps them at 125-170 GB/s, well below the ~290 GB/s DRAM rate, because
+// the texture units, not the loads, are the bottleneck (the loads already cover 512 contiguous bytes of
+// a row each). Here:
+//   - each SIMD group computes 4 rows, so one load of the activation block serves 4 weight rows;
+//   - nibbles are decoded with ALU ops / a 16-entry constant table instead of the texture;
+//   - BN = 1 / 2 kernels carry only the half / half2 lanes a B = 1 / B = 2 pass uses.
+// Each lane still visits blocks b = lane, lane + 32, ... of every row, decodes exactly the same half
+// values as the RG16F texture holds, and runs the same half fma chain and the same float accumulate and
+// simd_sum, so every output is bitwise identical to the stock kernel's (checked at engine startup).
+// ============================================================================
+template <uint BN> struct QwHv;
+template <> struct QwHv<1> { typedef half  T; static half  pick(half4 v) { return v.x;  } static float4 f4(half v)  { return float4(float(v), 0.0f, 0.0f, 0.0f); } };
+template <> struct QwHv<2> { typedef half2 T; static half2 pick(half4 v) { return v.xy; } static float4 f4(half2 v) { return float4(float(v.x), float(v.y), 0.0f, 0.0f); } };
+template <> struct QwHv<4> { typedef half4 T; static half4 pick(half4 v) { return v;    } static float4 f4(half4 v) { return float4(v); } };
+
+// One 32-weight block of 4 rows: pk[r] = row r's 16 packed bytes, xp = the block's 16 H4Pairs.
+// Q4: (nibble - 8) like texQ4Lut, else E2M1 like texE2M1Lut. fma order = mxfp4_block_dot_h4.
+template <uint BN, bool Q4>
+inline void qw_block4(thread const uint4 *pk, device const H4Pair *xp, thread typename QwHv<BN>::T *blk) {
+    typedef QwHv<BN> V;
+    typedef typename V::T hv;
+    for (uint r = 0; r < 4u; ++r) blk[r] = hv(0.0h);
+    for (int i = 0; i < 4; ++i) {
+        int o = i * 4;
+        H4Pair x0 = xp[o + 0], x1 = xp[o + 1], x2 = xp[o + 2], x3 = xp[o + 3];
+        for (uint r = 0; r < 4u; ++r) {
+            uint w = pk[r][i];
+            half d[8];
+            for (uint n = 0; n < 8u; ++n) {
+                uint q = (w >> (4u * n)) & 15u;
+                d[n] = Q4 ? half(int(q) - 8) : E2M1_H[q];
+            }
+            hv bk = blk[r];
+            bk = fma(hv(d[0]), V::pick(x0.a), bk); bk = fma(hv(d[1]), V::pick(x0.b), bk);
+            bk = fma(hv(d[2]), V::pick(x1.a), bk); bk = fma(hv(d[3]), V::pick(x1.b), bk);
+            bk = fma(hv(d[4]), V::pick(x2.a), bk); bk = fma(hv(d[5]), V::pick(x2.b), bk);
+            bk = fma(hv(d[6]), V::pick(x3.a), bk); bk = fma(hv(d[7]), V::pick(x3.b), bk);
+            blk[r] = bk;
+        }
+    }
+}
+
+// MXFP4 rows row0..row0+3 (rows >= M are computed on row M-1 and must not be written).
+template <uint BN>
+inline void qw_mxfp4_rows4(device const uchar* shard, ulong packOff, ulong scaleOff, uint M, uint K,
+                           device const half4* Xh, uint lane, uint row0, thread float4 *v) {
+    typedef QwHv<BN> V;
+    uint Kb = K >> 5u;
+    device const packed_uint4* wp[4];
+    device const uchar* ws[4];
+    for (uint r = 0; r < 4u; ++r) {
+        uint row = min(row0 + r, M - 1u);
+        wp[r] = (device const packed_uint4*)(shard + packOff + (ulong)row * (ulong)(K >> 1u));
+        ws[r] = shard + scaleOff + (ulong)row * (ulong)Kb;
+    }
+    float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };
+    for (uint b = lane; b < Kb; b += 32u) {
+        uint4 pk[4]; float sc[4];
+        for (uint r = 0; r < 4u; ++r) { pk[r] = uint4(wp[r][b]); sc[r] = e8m0_to_f32(ws[r][b]); }
+        typename V::T blk[4];
+        qw_block4<BN, false>(pk, (device const H4Pair*)(Xh + b * 32u), blk);
+        for (uint r = 0; r < 4u; ++r) acc[r] += V::f4(blk[r]) * sc[r];
+    }
+    for (uint r = 0; r < 4u; ++r) v[r] = simd_sum(acc[r]);
+}
+
+#define QW_MXFP4_GEMV_B_R4(BN)                                                                         \
+kernel void k_mxfp4_gemv_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],                       \
+                                    device const half4* Xh         [[buffer(1)]],                       \
+                                    device float* Y                [[buffer(2)]],                       \
+                                    constant Mxfp4GemvBParams& p   [[buffer(3)]],                       \
+                                    uint lane [[thread_index_in_simdgroup]],                            \
+                                    uint sg   [[simdgroup_index_in_threadgroup]],                       \
+                                    uint tg   [[threadgroup_position_in_grid]]) {                       \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 v[4];                                                                                        \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, v);              \
+    if (lane != 0u) return;                                                                             \
+    uint st = (p.pad != 0u) ? p.pad : p.M;                                                              \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        Y[row] = v[r].x;                                                                                \
+        if (p.B > 1u) Y[st + row] = v[r].y;                                                             \
+        if (p.B > 2u) Y[2u * st + row] = v[r].z;                                                        \
+        if (p.B > 3u) Y[3u * st + row] = v[r].w;                                                        \
+    }                                                                                                   \
+}
+QW_MXFP4_GEMV_B_R4(1)
+QW_MXFP4_GEMV_B_R4(2)
+QW_MXFP4_GEMV_B_R4(4)
+
+#define QW_MXFP4_HC_INJECT_B_R4(BN)                                                                    \
+kernel void k_mxfp4_gemv_hc_inject_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],             \
+                                              device const half4* Xh         [[buffer(1)]],             \
+                                              device float* hyperState       [[buffer(2)]],             \
+                                              device const float* injW       [[buffer(3)]],             \
+                                              constant Mxfp4GemvBParams& p   [[buffer(4)]],             \
+                                              uint lane [[thread_index_in_simdgroup]],                  \
+                                              uint sg   [[simdgroup_index_in_threadgroup]],             \
+                                              uint tg   [[threadgroup_position_in_grid]]) {             \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 vv[4];                                                                                       \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, vv);             \
+    if (lane != 0u) return;                                                                             \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        float4 v = vv[r];                                                                               \
+        hyperState[0u * 2048u + row] += v.x * injW[0]; hyperState[1u * 2048u + row] += v.x * injW[1];   \
+        hyperState[2u * 2048u + row] += v.x * injW[2]; hyperState[3u * 2048u + row] += v.x * injW[3];   \
+        if (p.B > 1u) {                                                                                 \
+            hyperState[8192u + 0u * 2048u + row] += v.y * injW[4]; hyperState[8192u + 1u * 2048u + row] += v.y * injW[5]; \
+            hyperState[8192u + 2u * 2048u + row] += v.y * injW[6]; hyperState[8192u + 3u * 2048u + row] += v.y * injW[7]; \
+        }                                                                                               \
+        if (p.B > 2u) {                                                                                 \
+            hyperState[16384u + 0u * 2048u + row] += v.z * injW[8];  hyperState[16384u + 1u * 2048u + row] += v.z * injW[9];  \
+            hyperState[16384u + 2u * 2048u + row] += v.z * injW[10]; hyperState[16384u + 3u * 2048u + row] += v.z * injW[11]; \
+        }                                                                                               \
+        if (p.B > 3u) {                                                                                 \
+            hyperState[24576u + 0u * 2048u + row] += v.w * injW[12]; hyperState[24576u + 1u * 2048u + row] += v.w * injW[13]; \
+            hyperState[24576u + 2u * 2048u + row] += v.w * injW[14]; hyperState[24576u + 3u * 2048u + row] += v.w * injW[15]; \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_MXFP4_HC_INJECT_B_R4(1)
+QW_MXFP4_HC_INJECT_B_R4(2)
+QW_MXFP4_HC_INJECT_B_R4(4)
+
+#define QW_MXFP4_CONV_SILU_B_R4(BN)                                                                    \
+kernel void k_mxfp4_gemv_conv_silu_b_r4_b##BN(device const uchar* shard      [[buffer(0)]],             \
+                                              device const uchar* shardConv  [[buffer(1)]],             \
+                                              device const half4* Xh         [[buffer(2)]],             \
+                                              device float* Y                [[buffer(3)]],             \
+                                              device float* convStates       [[buffer(4)]],             \
+                                              constant Mxfp4ConvBParams& p   [[buffer(5)]],             \
+                                              uint lane [[thread_index_in_simdgroup]],                  \
+                                              uint sg   [[simdgroup_index_in_threadgroup]],             \
+                                              uint tg   [[threadgroup_position_in_grid]]) {             \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    float4 vv[4];                                                                                       \
+    qw_mxfp4_rows4<BN>(shard, p.packByteOff, p.scaleByteOff, p.M, p.K, Xh, lane, row0, vv);             \
+    if (lane != 0u) return;                                                                             \
+    device const packed_ushort4* wAll = (device const packed_ushort4*)(shardConv + p.convWByteOff);     \
+    ulong inBase = (ulong)p.inSlot * 24576ul;                                                           \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = row0 + r;                                                                            \
+        if (row >= p.M) break;                                                                          \
+        ushort4 rw = ushort4(wAll[row]);                                                                \
+        float w0 = bf16_to_f32(rw.x), w1 = bf16_to_f32(rw.y), w2 = bf16_to_f32(rw.z), w3 = bf16_to_f32(rw.w); \
+        float h0 = convStates[inBase + 0u * 8192u + row];                                               \
+        float h1 = convStates[inBase + 1u * 8192u + row];                                               \
+        float h2 = convStates[inBase + 2u * 8192u + row];                                               \
+        float vals[4] = { vv[r].x, vv[r].y, vv[r].z, vv[r].w };                                         \
+        for (uint t = 0u; t < p.B; ++t) {                                                               \
+            float cur = vals[t];                                                                        \
+            Y[t * 8192u + row] = silu_f32(w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur);                      \
+            h0 = h1; h1 = h2; h2 = cur;                                                                 \
+            if (p.writeAll != 0u || t + 1u == p.B) {                                                    \
+                ulong oBase = (ulong)p.outSlots[t] * 24576ul;                                           \
+                convStates[oBase + 0u * 8192u + row] = h0;                                              \
+                convStates[oBase + 1u * 8192u + row] = h1;                                              \
+                convStates[oBase + 2u * 8192u + row] = h2;                                              \
+            }                                                                                           \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_MXFP4_CONV_SILU_B_R4(1)
+QW_MXFP4_CONV_SILU_B_R4(2)
+QW_MXFP4_CONV_SILU_B_R4(4)
+
+// Q4_0-style LM head (uint4 = 32 nibbles, half scale per 32): drop-in for k_q4_gemv_b.
+#define QW_Q4_GEMV_B_R4(BN)                                                                            \
+kernel void k_q4_gemv_b_r4_b##BN(device const uint4* Wq         [[buffer(0)]],                          \
+                                 device const half* Ws          [[buffer(1)]],                          \
+                                 device const half4* Xh         [[buffer(2)]],                          \
+                                 device float* Y                [[buffer(3)]],                          \
+                                 constant QuantGemvBParams& p   [[buffer(4)]],                          \
+                                 uint lane [[thread_index_in_simdgroup]],                               \
+                                 uint sg   [[simdgroup_index_in_threadgroup]],                          \
+                                 uint tg   [[threadgroup_position_in_grid]]) {                          \
+    typedef QwHv<BN> V;                                                                                 \
+    uint row0 = (tg * 8u + sg) * 4u;                                                                    \
+    if (row0 >= p.M) return;                                                                            \
+    uint Kb = p.K >> 5u;                                                                                \
+    device const uint4* wr[4]; device const half* sr[4];                                                \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        uint row = min(row0 + r, p.M - 1u);                                                             \
+        wr[r] = Wq + (ulong)row * (ulong)Kb; sr[r] = Ws + (ulong)row * (ulong)Kb;                       \
+    }                                                                                                   \
+    float4 acc[4] = { float4(0.0f), float4(0.0f), float4(0.0f), float4(0.0f) };                         \
+    for (uint b = lane; b < Kb; b += 32u) {                                                             \
+        uint4 pk[4]; float sc[4];                                                                       \
+        for (uint r = 0; r < 4u; ++r) { pk[r] = wr[r][b]; sc[r] = float(sr[r][b]); }                    \
+        typename V::T blk[4];                                                                           \
+        qw_block4<BN, true>(pk, (device const H4Pair*)(Xh + b * 32u), blk);                             \
+        for (uint r = 0; r < 4u; ++r) acc[r] += V::f4(blk[r]) * sc[r];                                  \
+    }                                                                                                   \
+    uint st = (p.pad != 0u) ? p.pad : p.M;                                                              \
+    for (uint r = 0; r < 4u; ++r) {                                                                     \
+        float4 v = simd_sum(acc[r]);                                                                    \
+        uint row = row0 + r;                                                                            \
+        if (lane == 0u && row < p.M) {                                                                  \
+            Y[row] = v.x;                                                                               \
+            if (p.B > 1u) Y[st + row] = v.y;                                                            \
+            if (p.B > 2u) Y[2u * st + row] = v.z;                                                       \
+            if (p.B > 3u) Y[3u * st + row] = v.w;                                                       \
+        }                                                                                               \
+    }                                                                                                   \
+}
+QW_Q4_GEMV_B_R4(1)
+QW_Q4_GEMV_B_R4(2)
+QW_Q4_GEMV_B_R4(4)
