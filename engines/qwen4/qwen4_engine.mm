@@ -2417,11 +2417,11 @@ public:
             }
             bRtProj = [dev newBufferWithBytes:proj.data() length:proj.size() * 4 options:MTLResourceStorageModeShared];
         }
-        bRtCandBits   = mkPriv((size_t)MAX_B * std::max<uint32_t>(1u, rtBitWords) * 4);
-        bRtCandList   = mkPriv((size_t)MAX_B * RT_MAX_CANDS * 4);
-        bRtCandCount  = mkSh((size_t)MAX_B * 4);
-        bRtCandScores = mkPriv((size_t)MAX_B * RT_MAX_CANDS * 8 * 4);
-        bRtCandGroups = mkPriv((size_t)MAX_B * RT_MAX_CANDS * 8 * 4);
+        bRtCandBits   = mkPriv((size_t)STATE_SLOTS * std::max<uint32_t>(1u, rtBitWords) * 4);
+        bRtCandList   = mkPriv((size_t)STATE_SLOTS * RT_MAX_CANDS * 4);
+        bRtCandCount  = mkSh((size_t)STATE_SLOTS * 4);
+        bRtCandScores = mkPriv((size_t)STATE_SLOTS * RT_MAX_CANDS * 8 * 4);
+        bRtCandGroups = mkPriv((size_t)STATE_SLOTS * RT_MAX_CANDS * 8 * 4);
         if (useRtIndexer) {
             bRtVerts = mkPriv((size_t)4 * rtMaxBlocks * 9 * 4);
         }
@@ -5436,21 +5436,80 @@ public:
 
                 if (sp) {
                     uint32_t nG = (basePos + B) >> 2u;
-                    QsaIdxScoreParams scP = { basePos + 1u, maxGroups };
-                    [enc setComputePipelineState:pQsaIdxScoreHistQ8];
-                    [enc setBuffer:bChQsaIdxQ offset:0 atIndex:0]; [enc setBuffer:bQsaCompKQ[fi] offset:0 atIndex:1];
-                    [enc setBuffer:bQsaCompKS[fi] offset:0 atIndex:2]; [enc setBuffer:bIdxScores offset:0 atIndex:3];
-                    [enc setBuffer:bIdxHist offset:0 atIndex:4]; [enc setBytes:&scP length:sizeof(scP) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake((nG + 63u) / 64u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    memBarrier(enc);
+                    bool runRt = useRtIndexer && (rtBuiltBlocks >= 128u) && (nG >= 81920u) && (rtBvh[fi][0] != nil);
+                    if (runRt) {
+                        uint32_t nBitsZero = B * rtBitWords;
+                        [enc setComputePipelineState:pZeroU32];
+                        [enc setBuffer:bRtCandBits offset:0 atIndex:0];
+                        [enc setBytes:&nBitsZero length:4 atIndex:1];
+                        [enc dispatchThreads:MTLSizeMake(nBitsZero, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setBuffer:bRtCandCount offset:0 atIndex:0];
+                        [enc setBytes:&B length:4 atIndex:1];
+                        [enc dispatchThreads:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        memBarrier(enc);
 
-                    [enc setComputePipelineState:pQsaIdxTop512Thresh];
-                    [enc setBuffer:bIdxHist offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    memBarrier(enc);
+                        RtTraceParams tp = { basePos + 1u, rtBuiltBlocks, rtBitWords, RT_MAX_CANDS, 64u, 0.62f, 4u, 0u };
+                        [enc setComputePipelineState:pQsaRtTraceCands];
+                        [enc setAccelerationStructure:rtBvh[fi][0] atBufferIndex:0];
+                        [enc setAccelerationStructure:rtBvh[fi][1] atBufferIndex:1];
+                        [enc setAccelerationStructure:rtBvh[fi][2] atBufferIndex:2];
+                        [enc setAccelerationStructure:rtBvh[fi][3] atBufferIndex:3];
+                        [enc setBuffer:bChQsaIdxQ offset:0 atIndex:4];
+                        [enc setBuffer:bRtProj offset:0 atIndex:5];
+                        [enc setBuffer:bRtCandBits offset:0 atIndex:6];
+                        [enc setBuffer:bRtCandList offset:0 atIndex:7];
+                        [enc setBuffer:bRtCandCount offset:0 atIndex:8];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:9];
+                        [enc dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        memBarrier(enc);
 
-                    encodeQsaTop512Select(enc, false, bIdxScores, bSelGroups, &scP, sizeof(scP), MTLSizeMake((nG + 255u) / 256u, B, 1));
-                    memBarrier(enc);
+                        RtRerankParams rrp = { basePos + 1u, RT_MAX_CANDS };
+                        [enc setComputePipelineState:pQsaRtRerankHistQ8];
+                        [enc setBuffer:bChQsaIdxQ offset:0 atIndex:0];
+                        [enc setBuffer:bQsaCompKQ[fi] offset:0 atIndex:1];
+                        [enc setBuffer:bQsaCompKS[fi] offset:0 atIndex:2];
+                        [enc setBuffer:bRtCandList offset:0 atIndex:3];
+                        [enc setBuffer:bRtCandCount offset:0 atIndex:4];
+                        [enc setBuffer:bRtCandScores offset:0 atIndex:5];
+                        [enc setBuffer:bRtCandGroups offset:0 atIndex:6];
+                        [enc setBuffer:bIdxHist offset:0 atIndex:7];
+                        [enc setBytes:&rrp length:sizeof(rrp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((RT_MAX_CANDS * 8u + 63u) / 64u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        memBarrier(enc);
+
+                        [enc setComputePipelineState:pQsaIdxTop512Thresh];
+                        [enc setBuffer:bIdxHist offset:0 atIndex:0];
+                        [enc setBuffer:bIdxMeta offset:0 atIndex:1];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        memBarrier(enc);
+
+                        [enc setComputePipelineState:pQsaRtTop512Collect];
+                        [enc setBuffer:bRtCandScores offset:0 atIndex:0];
+                        [enc setBuffer:bRtCandGroups offset:0 atIndex:1];
+                        [enc setBuffer:bRtCandCount offset:0 atIndex:2];
+                        [enc setBuffer:bIdxMeta offset:0 atIndex:3];
+                        [enc setBuffer:bSelGroups offset:0 atIndex:4];
+                        [enc setBytes:&rrp length:sizeof(rrp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((RT_MAX_CANDS * 8u + 255u) / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        memBarrier(enc);
+                        totalRtQueries++;
+                    } else {
+                        QsaIdxScoreParams scP = { basePos + 1u, maxGroups };
+                        [enc setComputePipelineState:pQsaIdxScoreHistQ8];
+                        [enc setBuffer:bChQsaIdxQ offset:0 atIndex:0]; [enc setBuffer:bQsaCompKQ[fi] offset:0 atIndex:1];
+                        [enc setBuffer:bQsaCompKS[fi] offset:0 atIndex:2]; [enc setBuffer:bIdxScores offset:0 atIndex:3];
+                        [enc setBuffer:bIdxHist offset:0 atIndex:4]; [enc setBytes:&scP length:sizeof(scP) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((nG + 63u) / 64u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        memBarrier(enc);
+
+                        [enc setComputePipelineState:pQsaIdxTop512Thresh];
+                        [enc setBuffer:bIdxHist offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
+                        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        memBarrier(enc);
+
+                        encodeQsaTop512Select(enc, false, bIdxScores, bSelGroups, &scP, sizeof(scP), MTLSizeMake((nG + 255u) / 256u, B, 1));
+                        memBarrier(enc);
+                    }
                 }
 
                 QsaAttnSparseParams ap = { basePos + 1u, maxSeq, 2048u, B, kvQuant, 2u };
@@ -5539,14 +5598,41 @@ public:
 
         if (needLogits) {
             encodeHCPreB16(enc1, finalMixer, B, bMsHyper);
-            QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
-            [enc1 setTexture:texQ4Lut atIndex:0];
-            [enc1 setComputePipelineState:pQ4GemvB16];
-            [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0]; [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
-            [enc1 setBuffer:bMsMixedH4 offset:0 atIndex:2];    [enc1 setBuffer:bMsLogits offset:0 atIndex:3];
-            [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc1 setTexture:texE2M1Lut atIndex:0];
+            if (fastQ4 && lmHeadQ8.qBuf != nil) {
+                QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
+                [enc1 setTexture:texQ4Lut atIndex:0];
+                [enc1 setComputePipelineState:pQ4GemvB16];
+                [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0]; [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
+                [enc1 setBuffer:bMsMixedH4 offset:0 atIndex:2];    [enc1 setBuffer:bMsLogits offset:0 atIndex:3];
+                [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
+                [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc1 setTexture:texE2M1Lut atIndex:0];
+            } else if (fastQ8 && lmHeadQ8.qBuf != nil) {
+                uint32_t nG = (B + 3u) >> 2u;
+                for (uint32_t g = 0u; g < nG; g++) {
+                    uint32_t subB = std::min<uint32_t>(4u, B - g * 4u);
+                    QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, subB, 0 };
+                    [enc1 setComputePipelineState:pQ8GemvB];
+                    [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0];
+                    [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
+                    [enc1 setBuffer:bMsMixedH4 offset:(size_t)g * HIDDEN * 8 atIndex:2];
+                    [enc1 setBuffer:bMsLogits offset:(size_t)g * 4 * VOCAB_SIZE * 4 atIndex:3];
+                    [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
+                    [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else {
+                uint32_t nG = (B + 3u) >> 2u;
+                for (uint32_t g = 0u; g < nG; g++) {
+                    uint32_t subB = std::min<uint32_t>(4u, B - g * 4u);
+                    Bf16GemvBParams bp = { lmHead.byteOff, VOCAB_SIZE, HIDDEN, subB };
+                    [enc1 setComputePipelineState:pBf16GemvB];
+                    [enc1 setBuffer:shards[lmHead.shardIdx] offset:0 atIndex:0];
+                    [enc1 setBuffer:bMsMixedH4 offset:(size_t)g * HIDDEN * 8 atIndex:1];
+                    [enc1 setBuffer:bMsLogits offset:(size_t)g * 4 * VOCAB_SIZE * 4 atIndex:2];
+                    [enc1 setBytes:&bp length:sizeof(bp) atIndex:3];
+                    [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
             memBarrier(enc1);
 
             uint32_t V = VOCAB_SIZE;
@@ -7500,28 +7586,60 @@ public:
         memBarrier(enc);
 
         uint32_t nTgs = hc.hasInject ? 260u : 256u;
-        HcDownInjBParams hp = { hc.mixDown.byteOff, hc.hasInject ? hc.blkInject.byteOff : 0ULL, hc.hasInject ? 1u : 0u, B };
-        [enc setComputePipelineState:(B <= 4u ? pHcDownInjQ8B : pHcDownInjQ8B16)];
-        [enc setBuffer:hc.mixDownQ8.qBuf offset:0 atIndex:0];
-        [enc setBuffer:hc.mixDownQ8.sBuf offset:0 atIndex:1];
-        [enc setBuffer:shards[hc.hasInject ? hc.blkInject.shardIdx : 0] offset:0 atIndex:2];
-        [enc setBuffer:bMsHyperNormH4 offset:0 atIndex:3];
-        [enc setBuffer:bMsHcMidH4 offset:0 atIndex:4];
-        [enc setBuffer:bMsInjW offset:0 atIndex:5];
-        [enc setBytes:&hp length:sizeof(hp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(nTgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        memBarrier(enc);
+        bool useQ8 = fastQ8 && (hc.mixDownQ8.qBuf != nil) && (hc.mixUpQ8.qBuf != nil);
+        if (useQ8) {
+            HcDownInjBParams hp = { hc.mixDown.byteOff, hc.hasInject ? hc.blkInject.byteOff : 0ULL, hc.hasInject ? 1u : 0u, B };
+            [enc setComputePipelineState:(B <= 4u ? pHcDownInjQ8B : pHcDownInjQ8B16)];
+            [enc setBuffer:hc.mixDownQ8.qBuf offset:0 atIndex:0];
+            [enc setBuffer:hc.mixDownQ8.sBuf offset:0 atIndex:1];
+            [enc setBuffer:shards[hc.hasInject ? hc.blkInject.shardIdx : 0] offset:0 atIndex:2];
+            [enc setBuffer:bMsHyperNormH4 offset:0 atIndex:3];
+            [enc setBuffer:bMsHcMidH4 offset:0 atIndex:4];
+            [enc setBuffer:bMsInjW offset:0 atIndex:5];
+            [enc setBytes:&hp length:sizeof(hp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(nTgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            memBarrier(enc);
 
-        [enc setComputePipelineState:(B <= 4u ? pHcUpMixQ8B : pHcUpMixQ8B16)];
-        [enc setBuffer:hc.mixUpQ8.qBuf offset:0 atIndex:0];
-        [enc setBuffer:hc.mixUpQ8.sBuf offset:0 atIndex:1];
-        [enc setBuffer:bMsHcMidH4 offset:0 atIndex:2];
-        [enc setBuffer:bMsHyperNorm offset:0 atIndex:3];
-        [enc setBuffer:bMsMixedH4 offset:0 atIndex:4];
-        [enc setBuffer:bMsMixedF16 offset:0 atIndex:5];
-        [enc setBytes:&B length:4 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        memBarrier(enc);
+            [enc setComputePipelineState:(B <= 4u ? pHcUpMixQ8B : pHcUpMixQ8B16)];
+            [enc setBuffer:hc.mixUpQ8.qBuf offset:0 atIndex:0];
+            [enc setBuffer:hc.mixUpQ8.sBuf offset:0 atIndex:1];
+            [enc setBuffer:bMsHcMidH4 offset:0 atIndex:2];
+            [enc setBuffer:bMsHyperNorm offset:0 atIndex:3];
+            [enc setBuffer:bMsMixedH4 offset:0 atIndex:4];
+            [enc setBuffer:bMsMixedF16 offset:0 atIndex:5];
+            [enc setBytes:&B length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            memBarrier(enc);
+        } else {
+            uint32_t nG = (B + 3u) >> 2u;
+            for (uint32_t g = 0u; g < nG; g++) {
+                uint32_t subB = std::min<uint32_t>(4u, B - g * 4u);
+                HcDownInjBParams hp = { hc.mixDown.byteOff, hc.hasInject ? hc.blkInject.byteOff : 0ULL, hc.hasInject ? 1u : 0u, subB };
+                [enc setComputePipelineState:pHcDownInjBf16B];
+                [enc setBuffer:shards[hc.mixDown.shardIdx] offset:0 atIndex:0];
+                [enc setBuffer:shards[hc.hasInject ? hc.blkInject.shardIdx : 0] offset:0 atIndex:1];
+                [enc setBuffer:bMsHyperNormH4 offset:(size_t)g * HC_HIDDEN * 8 atIndex:2];
+                [enc setBuffer:bMsHcMidH4 offset:(size_t)g * 256 * 8 atIndex:3];
+                [enc setBuffer:bMsInjW offset:(size_t)g * 4 * 4 * 4 atIndex:4];
+                [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(nTgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            memBarrier(enc);
+
+            for (uint32_t g = 0u; g < nG; g++) {
+                uint32_t subB = std::min<uint32_t>(4u, B - g * 4u);
+                HcUpBParams up = { hc.mixUp.byteOff, subB, 0u };
+                [enc setComputePipelineState:pHcUpMixB];
+                [enc setBuffer:shards[hc.mixUp.shardIdx] offset:0 atIndex:0];
+                [enc setBuffer:bMsHcMidH4 offset:(size_t)g * 256 * 8 atIndex:1];
+                [enc setBuffer:bMsHyperNorm offset:(size_t)g * 4 * HC_HIDDEN * 4 atIndex:2];
+                [enc setBuffer:bMsMixedH4 offset:(size_t)g * HIDDEN * 8 atIndex:3];
+                [enc setBuffer:bMsMixedF16 offset:(size_t)g * 4 * HIDDEN * 2 atIndex:4];
+                [enc setBytes:&up length:sizeof(up) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            memBarrier(enc);
+        }
     }
 
     void encodeMxfp4B16(id<MTLComputeCommandEncoder> enc, const Mxfp4Ref &w, id<MTLBuffer> xH4, id<MTLBuffer> y, uint32_t B) {
@@ -8754,20 +8872,40 @@ public:
             } else {
                 uint32_t mtpPos = curPos - 1u;
                 uint32_t curHidIdx = 0;
-                uint32_t prevAcc[4] = {0}, prevNum = 0, prevRefPos = 0;
+                id<MTLBuffer> curHidBuf = bHyperState;
+                uint32_t prevAcc[8] = {0}, prevNum = 0, prevRefPos = 0;
                 uint64_t tDraft = 0, tAcc = 0, tCyc = 0;
-                while ((uint32_t)gen < genToks) {
-                    uint32_t K = std::min<uint32_t>(mtpK, genToks - (uint32_t)gen);
-                    uint32_t drafts[4] = {0}, outToks[4] = {0}, outS[4] = {0};
-                    NgramSnapshot ngS[4];
+                while ((uint32_t)gen < genToks && curPos < maxSeq) {
+                    uint32_t remCap = maxSeq - curPos;
+                    uint32_t remGen = genToks - (uint32_t)gen;
+                    if (remCap <= 1u) {
+                        double vMs = 0.0;
+                        auto s0 = std::chrono::high_resolution_clock::now();
+                        tok = forwardToken(tok, curPos++, true, 0.0f, 20, rng, &vMs);
+                        auto s1 = std::chrono::high_resolution_clock::now();
+                        sumGpu += vMs;
+                        stepTps.push_back(1000.0 / std::chrono::duration<double, std::milli>(s1 - s0).count());
+                        gen++; mtpPos++; tCyc++;
+                        break;
+                    }
+                    uint32_t K = std::min<uint32_t>(std::min<uint32_t>(mtpK, 6u), std::min<uint32_t>(remGen, remCap - 1u));
+                    uint32_t drafts[8] = {0}, outToks[8] = {0}, outS[8] = {0};
+                    NgramSnapshot ngS[8];
                     double mMs = 0.0, vMs = 0.0;
                     auto s0 = std::chrono::high_resolution_clock::now();
-                    runMtpRefreshAndDraft(prevAcc, prevNum, prevRefPos, tok, curHidIdx, mtpPos, K, drafts, &mMs);
-                    uint32_t verIn[4] = { tok, drafts[0], drafts[1], drafts[2] };
-                    forwardBatch(verIn, K + 1u, curPos, true, true, outToks, outS, ngS, &vMs);
+                    runMtpRefreshAndDraft(prevAcc, prevNum, prevRefPos, tok, curHidIdx, mtpPos, K, drafts, &mMs, curHidBuf);
+                    uint32_t B = K + 1u;
+                    uint32_t verIn[8] = { tok, drafts[0], drafts[1], drafts[2], drafts[3], drafts[4], drafts[5], 0 };
+                    if (B <= 4u) {
+                        forwardBatch(verIn, B, curPos, true, true, outToks, outS, ngS, &vMs);
+                        curHidBuf = bHyperState;
+                    } else {
+                        forwardBatchSpec8(verIn, B, curPos, true, true, outToks, outS, ngS, &vMs);
+                        curHidBuf = bMsHyper;
+                    }
                     uint32_t na = 0;
                     while (na < K && drafts[na] == outToks[na]) { prevAcc[na] = drafts[na]; na++; }
-                    commitSpeculativeState(outS, K + 1u, na);
+                    commitSpeculativeState(outS, B, na);
                     if (useNgramSSD) restoreNgramSnapshot(ngS[na]);
                     tok = outToks[na];
                     if (na > 0u) recordDraftTokens(drafts, na);
@@ -8799,8 +8937,13 @@ public:
         runDec("B=1  Exact Q8_0 Indexer @1M", false, false);
         if (rtBuiltBlocks >= 128u) runDec("B=1  HW RT-Core 4-Tree BVH @1M", true, false);
         if (useMtp) {
-            runDec("MTP-K2 + ANE + AMX + Exact Q8_0 @1M", false, true);
-            if (rtBuiltBlocks >= 128u) runDec("MTP-K2 + ANE + AMX + HW RT-Core @1M", true, true);
+            std::string mtpTag = "MTP-K" + std::to_string(std::min<uint32_t>(mtpK, 6u));
+            if (useAne) mtpTag += " + ANE";
+            if (useAmx) mtpTag += " + AMX";
+            std::string exactLbl = mtpTag + " + Exact Q8_0 @1M";
+            std::string rtLbl    = mtpTag + " + HW RT-Core @1M";
+            runDec(exactLbl.c_str(), false, true);
+            if (rtBuiltBlocks >= 128u) runDec(rtLbl.c_str(), true, true);
         }
     }
 
@@ -13444,31 +13587,54 @@ int main(int argc, char **argv) {
             // Lossless MTP Speculative Decoding Loop!
             uint32_t mtpPos = pos - 1; // KV[0..mtpPos-1] populated from prompt!
             uint32_t curHidIdx = lastChunkB - 1; // bHyperState[curHidIdx] = true h_{L-1}!
-            uint32_t prevAcceptedToks[4] = {0};
+            id<MTLBuffer> curHidBuf = eng.bHyperState;
+            uint32_t prevAcceptedToks[8] = {0};
             uint32_t prevNumAccept = 0;
             uint32_t prevRefreshPos = 0;
             uint64_t totalDrafted = 0, totalAccepted = 0, totalCycles = 0;
             double sumMtpMs = 0.0, sumVerifyMs = 0.0;
             std::vector<double> cycleTokPerSec;
 
-            while (generated < maxNew && nextTok != 248046 && nextTok != 248044) {
-                uint32_t K = std::min<uint32_t>(mtpK, (uint32_t)std::max(1, maxNew - generated));
-                uint32_t draftToks[4] = {0};
+            while (generated < maxNew && pos < eng.maxSeq && nextTok != 248046 && nextTok != 248044) {
+                uint32_t remCap = eng.maxSeq - pos;
+                uint32_t remGen = (uint32_t)std::max(1, maxNew - generated);
+                if (remCap <= 1u) {
+                    double stepGpuMs = 0.0;
+                    auto cy0 = std::chrono::high_resolution_clock::now();
+                    nextTok = eng.forwardToken(nextTok, pos++, true, temp, topK, rng, &stepGpuMs);
+                    auto cy1 = std::chrono::high_resolution_clock::now();
+                    double cyMs = std::chrono::duration<double, std::milli>(cy1 - cy0).count();
+                    generated++;
+                    totalCycles++;
+                    sumVerifyMs += stepGpuMs;
+                    sumGpuMs += stepGpuMs;
+                    cycleTokPerSec.push_back(1000.0 / cyMs);
+                    std::cout << "TOK " << nextTok << "\n" << std::flush;
+                    break;
+                }
+                uint32_t K = std::min<uint32_t>(std::min<uint32_t>(mtpK, 6u), std::min<uint32_t>(remGen, remCap - 1u));
+                uint32_t draftToks[8] = {0};
                 double mtpMs = 0.0, verMs = 0.0;
                 auto cy0 = std::chrono::high_resolution_clock::now();
 
                 // 1. Refresh MTP KV for previous accepted tokens (if any) + Draft K tokens in 1 CB!
                 eng.runMtpRefreshAndDraft(prevAcceptedToks, prevNumAccept, prevRefreshPos,
-                                          nextTok, curHidIdx, mtpPos, K, draftToks, &mtpMs);
+                                          nextTok, curHidIdx, mtpPos, K, draftToks, &mtpMs, curHidBuf);
 
                 // 2. Verify [nextTok, draft_1, ..., draft_K] in ONE Batched Target Pass (B = K + 1)!
                 uint32_t B = K + 1;
-                uint32_t verIn[4] = { nextTok, draftToks[0], draftToks[1], draftToks[2] };
-                uint32_t targetOut[4] = {0}, outSlots[4] = {0};
-                Qwen4MetalEngine::NgramSnapshot ngSnaps[4];
+                uint32_t verIn[8] = { nextTok, draftToks[0], draftToks[1], draftToks[2], draftToks[3], draftToks[4], draftToks[5], 0 };
+                uint32_t targetOut[8] = {0}, outSlots[8] = {0};
+                Qwen4MetalEngine::NgramSnapshot ngSnaps[8];
                 eng.curSteerMask  = Qwen4MetalEngine::buildSteerMaskForBatch(cliInThink, verIn, B, eng.steerThinkOnly);
                 eng.curSteerDecay = eng.steerDecayFor(cliThinkToks);
-                eng.forwardBatch(verIn, B, pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                if (B <= 4u) {
+                    eng.forwardBatch(verIn, B, pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                    curHidBuf = eng.bHyperState;
+                } else {
+                    eng.forwardBatchSpec8(verIn, B, pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                    curHidBuf = eng.bMsHyper;
+                }
                 eng.curSteerMask = 0u;
                 eng.curSteerDecay = 1.0f;
 
