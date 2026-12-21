@@ -170,6 +170,39 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.qwenAluGemv     = true;   // 4-bit dense GEMVs 125-170 -> 170-295 GB/s in decode / MTP verify (HW_PROFILES.md, "Qwen4 decode")
         v.push_back(p);
     }
+
+    // 3. Apple M4 Pro, 16-core GPU (Apple9), 8P+4E CPU (2 big clusters), 273 GB/s unified memory.
+    //    qwenAluGemv=true avoids M4 Pro's 16-TMU saturation on 4-bit dense GEMVs and Q4 LM head.
+    //    NOTE: Muse ANE/AMX FFN split values below are un-swept estimates (stock M3 Max defaults).
+    {
+        HwProfile p;
+        p.name = "m4-pro-16";
+        p.description = "Apple M4 Pro, 16-core GPU (Apple9), 8P+4E CPU, 273 GB/s";
+        p.gpuPeakTflops   = 7.4;
+        p.memBwGBs        = 273.0;
+        p.gpuCoresHint    = 16;
+        p.amxWorkers      = 8;
+        p.museTensorOps   = false;
+        p.qwenMtpK        = 3;
+        p.qwenAluGemv     = true;
+        v.push_back(p);
+    }
+
+    // 4. Apple M4 Pro, 20-core GPU (Apple9), 10P+4E CPU (2 big clusters), 273 GB/s unified memory.
+    //    NOTE: Muse ANE/AMX FFN split values below are un-swept estimates (stock M3 Max defaults).
+    {
+        HwProfile p;
+        p.name = "m4-pro-20";
+        p.description = "Apple M4 Pro, 20-core GPU (Apple9), 10P+4E CPU, 273 GB/s";
+        p.gpuPeakTflops   = 9.2;
+        p.memBwGBs        = 273.0;
+        p.gpuCoresHint    = 20;
+        p.amxWorkers      = 10;
+        p.museTensorOps   = false;
+        p.qwenMtpK        = 3;
+        p.qwenAluGemv     = true;
+        v.push_back(p);
+    }
     return v;
 }
 
@@ -515,13 +548,25 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     bool found = false;
     if (!want.empty() && want != "auto" && !forceLocal) {
         for (const auto &p : table) if (p.name == want) { c.profile = p; c.how = "forced"; c.source = "forced"; found = true; break; }
+        // Accept chip-slug aliases like "m4-pro" -> prefer matching detected gpuCores, else first "<want>-*".
+        if (!found) {
+            std::string prefix = want + "-";
+            const HwProfile *fallback = nullptr;
+            for (const auto &p : table) {
+                if (p.name.rfind(prefix, 0) != 0) continue;
+                if (!fallback) fallback = &p;
+                if (c.hw.gpuCores && p.gpuCoresHint == c.hw.gpuCores) { fallback = &p; break; }
+            }
+            if (fallback) { c.profile = *fallback; c.how = "forced"; c.source = "forced"; found = true; }
+        }
         if (!found) fprintf(stderr, "[HW] Unknown profile '%s' requested; falling back to auto-detect\n", want.c_str());
     }
     const bool forcedBuiltin = found;
     if (!found) {
         std::string slug = chipSlug(c.hw.chip);
+        std::string slugCores = c.hw.gpuCores ? (slug + "-" + std::to_string(c.hw.gpuCores)) : "";
         for (const auto &p : table) {
-            if (p.name == slug && (c.hw.gpuCores == 0 || c.hw.gpuCores == p.gpuCoresHint)) {
+            if ((p.name == slugCores || p.name == slug) && (c.hw.gpuCores == 0 || c.hw.gpuCores == p.gpuCoresHint)) {
                 c.profile = p; c.how = "matched"; c.source = "builtin"; found = true; break;
             }
         }
