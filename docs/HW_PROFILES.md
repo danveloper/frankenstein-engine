@@ -1140,10 +1140,78 @@ between runs (2.74 against 2.97 in that pair). Prefill does not use these kernel
   knob off, knob on, profiler levels 1 and 2, and `--hw-profile m3-max` on both builds (whose plan
   line reads stock kernels).
 - `--test-multislot`: every parity line EXACT, knob on and off.
-- 2,055-token prompt: the CLI output is not deterministic run to run, already on the upstream build
-  (cause not investigated): 3 of 4 upstream runs gave one stream, one diverged at token 57; knob off
-  gave that stream in 2 of 2 runs and knob on in 3 of 4 (the fourth also diverged at token 57). With
-  `FRANKENSTEIN_QWEN_ANE=0` two upstream runs already differ from each other.
+- 2,055-token prompt: the CLI output was not deterministic run to run, already on the upstream build:
+  3 of 4 upstream runs gave one stream, one diverged at token 57; knob off gave that stream in 2 of 2
+  runs and knob on in 3 of 4 (the fourth also diverged at token 57). With `FRANKENSTEIN_QWEN_ANE=0` two
+  upstream runs already differed from each other. The cause was the QSA Top-512 selection, fixed since
+  (next section).
+
+### Determinism past 2,048 tokens
+
+Up to 2,048 tokens every QSA layer and the MTP head attend densely. Past that (more than 512 complete
+4-token groups) each query attends to 512 groups chosen by the indexer: score every group, build a
+2,048-bin histogram of the scores' top 12 bits, find the threshold bin, then collect the groups above
+it plus as many threshold-bin groups as fit. The collect kernels took their output slots from
+`atomic_fetch_add`, so
+
+- the slot order depended on GPU scheduling, and `k_qsa_attend_sparse_*` accumulates in slot order, so
+  the attention output was rounded differently each run;
+- when the threshold bin held more groups than free slots (common: a bin spans 12.5% of the score),
+  which tied groups got in depended on scheduling too.
+
+This was scheduling-order nondeterminism, not a race: no kernel read data before its producer had
+finished, and every run attended to a valid Top-512 by the indexer's own criterion, just not always
+the same one. In the CLI (2,055-token prompt, K = 3, 256 tokens, upstream 6980030) the last prefill
+logits hashed differently in each of 6 runs, the top-2 gaps of the first verify step varied by up to
+0.15, and the streams split where the margin was small: an MTP draft flip at step 16 changes the verify
+batch alignment from there on (the logits of a position move by ~0.002 with its slot in the B = 4
+batch), and the target flipped at token 57 on a top-2 gap of 0.08. 6 runs gave 3 token streams and
+2 acceptance counts; on a 5,565-token prompt, 6 runs gave 5 streams.
+
+Deterministic kernels now replace the collect at every dispatch site (decode, verify, MTP draft,
+chunked prefill, multi-slot daemon paths, the benchmarks). The selection is now the groups above the
+threshold bin plus the lowest-index threshold-bin groups, in ascending group order. Each 256-group
+block finds its output slots from the strict / tie counts of the blocks before it plus a threadgroup
+scan of its own groups. Up to 32 blocks (8,192 groups, ~32K tokens), `k_qsa_idx_top512_select{,_sb}`
+does this in the same single dispatch the collect used, with each block recounting the scores before
+it. Past that, `k_qsa_idx_top512_count` first stores the per-block counts in the histogram region
+(dead once the threshold is known), and `k_qsa_idx_top512_scatter{,_sb}` follows after a barrier. With
+the two-pass path forced at 2K and 5.5K, the token streams and acceptance were the same; on a
+33,645-token prompt (two-pass for real) two runs were identical.
+
+| Run (CLI, greedy, MTP K = 3, 256 tokens) | Before | After |
+|---|---|---|
+| 2,055-token prompt, 6 runs: token streams / acceptance counts / prefill logit hashes | 3 / 2 / 6 | 1 / 1 / 1 |
+| same, without the logit trace: runs / token streams | 20 / 6 | 12 / 1 |
+| same with `FRANKENSTEIN_QWEN_ANE=0`: runs / token streams | 2 / 2 | 4 / 1 |
+| 5,565-token prompt: runs / token streams | 6 / 5 | 9 / 1 |
+| 1,700-token prompt (dense only) | 1 stream | same stream, same logit hashes per step |
+
+Cost, measured on runs interleaved with upstream under one lock (the GPU was shared with another
+agent's runs, so single figures move by about ±0.5%):
+
+| Measure | Upstream | Deterministic |
+|---|---|---|
+| CLI verify ms per step, 2,055-token prompt (6 + 6 runs) | 18.58 (18.46–18.61) | 18.69 (18.66–18.72), +0.6% |
+| CLI verify ms per step, 5,565-token prompt (3 + 3 runs) | 18.63 | 18.54, −0.5% |
+| CLI MTP draft ms per step, both prompts | 2.81–2.86 | 2.82–2.83 |
+| CLI prefill, 2,055 / 5,565 tokens, tok/s | 602–603 / 573 | 603 / 574 |
+| `bench.py` prefill 2K / 6K, tok/s (9 reps each) | 889 / 809 | 892 / 810 |
+
+A first version always ran the count pass, which meant one more dispatch and barrier per selection:
++0.18 ms per verify step at 2K (+1.0%). That is why there is a single-pass variant up to 32K tokens.
+`bench.py`'s decode figure uses a 60-token prompt and never reaches the sparse path (154.4 vs 155.5
+tok/s, noise).
+
+Still not bit-reproducible run to run:
+
+- The daemon's adaptive controller picks the route and K from measured step times. The token stream
+  depends on the draft acceptance pattern (above), so a different choice can change greedy output.
+- `--rt-indexer` past 8,192 tokens: `k_qsa_rt_trace_cands` and `k_qsa_rt_top512_collect` still hand out
+  slots atomically.
+- `FRANKENSTEIN_QWEN_ANE=0` and `--no-draft-shortlist` are each reproducible, but give a different
+  stream from the default (different shared-expert numerics; different drafts, so different batch
+  alignment).
 
 ## End-to-end results (M5 Pro, 64 GB)
 

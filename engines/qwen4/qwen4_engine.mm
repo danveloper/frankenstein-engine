@@ -1426,7 +1426,7 @@ public:
     id<MTLComputePipelineState> pAneHcInjB, pQsaRtParallel;
     // 1M-Context Exact QSA Indexer & Quantized KV Cache pipelines
     id<MTLComputePipelineState> pQsaPrepQuantB, pQsaIdxUpdateQ8B, pQsaIdxScoreHistQ8, pQsaIdxScoreHistQ8Mb;
-    id<MTLComputePipelineState> pQsaIdxTop512Thresh, pQsaIdxTop512Collect, pQsaAttendSparseB;
+    id<MTLComputePipelineState> pQsaIdxTop512Thresh, pQsaIdxTop512Count, pQsaIdxTop512Scatter, pQsaIdxTop512Select, pQsaAttendSparseB;
     // Section 18: Chunked Multi-Fabric Prefill pipelines (simdgroup_matrix!)
     id<MTLComputePipelineState> pEmbedRep4Chunk, pEmbedSingleChunk, pGroupRmsChunk;
     id<MTLComputePipelineState> pGemmBf16Chunk, pGemmQ8Chunk, pHcUpMixChunk, pGemmMxfp4Chunk, pHcInjectChunk;
@@ -1434,7 +1434,7 @@ public:
     id<MTLComputePipelineState> pDnConvSiluQkChunk, pDnNormQkChunk, pDnConvSiluVChunk, pDnStepChunkFast;
     id<MTLComputePipelineState> pQsaPrepKvOnlyB, pQsaPrepQFromAneB;
     id<MTLComputePipelineState> pQsaIdxQChunk, pQsaIdxKTailChunk, pZeroU32;
-    id<MTLComputePipelineState> pQsaIdxScoreHistSb16, pQsaIdxTop512CollectSb, pQsaAttendSparseChunk;
+    id<MTLComputePipelineState> pQsaIdxScoreHistSb16, pQsaIdxTop512ScatterSb, pQsaIdxTop512SelectSb, pQsaAttendSparseChunk;
     id<MTLComputePipelineState> pMoeRouteCountChunk, pMoePrefixSumChunk, pMoeGatherBucketsChunk;
     id<MTLComputePipelineState> pMoeGateUpChunk, pMoeSharedGateUpChunk, pMoeDownChunk, pMoeSharedDownChunk;
     id<MTLComputePipelineState> pMoeCombineHcInjChunk, pF32ToF16Chunk, pAneUnpackShChunk, pSwigluF32ToF16;
@@ -1768,7 +1768,9 @@ public:
         pQsaIdxScoreHistQ8   = mk(@"k_qsa_idx_score_hist_q8");
         pQsaIdxScoreHistQ8Mb = mk(@"k_qsa_idx_score_hist_q8_mb");
         pQsaIdxTop512Thresh  = mk(@"k_qsa_idx_top512_thresh");
-        pQsaIdxTop512Collect = mk(@"k_qsa_idx_top512_collect");
+        pQsaIdxTop512Count   = mk(@"k_qsa_idx_top512_count");
+        pQsaIdxTop512Scatter = mk(@"k_qsa_idx_top512_scatter");
+        pQsaIdxTop512Select  = mk(@"k_qsa_idx_top512_select");
         pQsaAttendSparseB    = mk(@"k_qsa_attend_sparse_b");
         // Section 18: Chunked Multi-Fabric Prefill pipelines
         pEmbedRep4Chunk        = mk(@"k_embed_repeat4_chunk");
@@ -1793,7 +1795,8 @@ public:
         pQsaIdxKTailChunk      = mk(@"k_qsa_idx_k_tail_chunk");
         pZeroU32               = mk(@"k_zero_u32");
         pQsaIdxScoreHistSb16   = mk(@"k_qsa_idx_score_hist_sb16");
-        pQsaIdxTop512CollectSb = mk(@"k_qsa_idx_top512_collect_sb");
+        pQsaIdxTop512ScatterSb = mk(@"k_qsa_idx_top512_scatter_sb");
+        pQsaIdxTop512SelectSb  = mk(@"k_qsa_idx_top512_select_sb");
         pQsaAttendSparseChunk  = mk(@"k_qsa_attend_sparse_chunk");
         pMoeRouteCountChunk    = mk(@"k_moe_route_count_chunk");
         pMoePrefixSumChunk     = mk(@"k_moe_prefix_sum_chunk");
@@ -2791,6 +2794,36 @@ public:
         }
     }
 
+    // Deterministic QSA Top-512 compaction (replaces the atomic-slot collect; see k_qsa_idx_top512_count).
+    // Runs after k_qsa_idx_top512_thresh + barrier. Up to QSA_SELECT_DIRECT_BLOCKS blocks of 256 groups it is
+    // one dispatch (k_qsa_idx_top512_select*: each block recounts the blocks before it); above that, phase 0
+    // dispatches k_qsa_idx_top512_count and returns true, the caller adds a barrier, and phase 1 dispatches
+    // k_qsa_idx_top512_scatter*. Bindings mirror the old collect; the block counts reuse the bIdxHist region
+    // that pairs with metaOff (16 B meta <-> 8 KiB hist per query).
+    static constexpr uint32_t QSA_SELECT_DIRECT_BLOCKS = 32u; // 8,192 groups (~32K tokens)
+    bool encodeQsaTop512Phase(id<MTLComputeCommandEncoder> enc, int phase, bool sb,
+                              id<MTLBuffer> scores, size_t scoresOff, size_t metaOff,
+                              id<MTLBuffer> sel, size_t selOff, const void *prm, size_t prmLen, MTLSize grid) {
+        bool direct = grid.width <= QSA_SELECT_DIRECT_BLOCKS;
+        if (phase == 0 && direct) return false;
+        id<MTLComputePipelineState> pso = phase == 0 ? pQsaIdxTop512Count
+                                        : direct     ? (sb ? pQsaIdxTop512SelectSb : pQsaIdxTop512Select)
+                                                     : (sb ? pQsaIdxTop512ScatterSb : pQsaIdxTop512Scatter);
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:scores offset:scoresOff atIndex:0];
+        [enc setBuffer:bIdxMeta offset:metaOff atIndex:1];
+        [enc setBuffer:(phase == 0 ? bIdxHist : sel) offset:(phase == 0 ? metaOff * 512u : selOff) atIndex:2];
+        if (phase == 1 && !direct) [enc setBuffer:bIdxHist offset:metaOff * 512u atIndex:4];
+        [enc setBytes:prm length:prmLen atIndex:3];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return phase == 0;
+    }
+    void encodeQsaTop512Select(id<MTLComputeCommandEncoder> enc, bool sb, id<MTLBuffer> scores, id<MTLBuffer> sel,
+                               const void *prm, size_t prmLen, MTLSize grid) {
+        if (encodeQsaTop512Phase(enc, 0, sb, scores, 0, 0, sel, 0, prm, prmLen, grid)) memBarrier(enc);
+        encodeQsaTop512Phase(enc, 1, sb, scores, 0, 0, sel, 0, prm, prmLen, grid);
+    }
+
     static inline void memBarrier(id<MTLComputeCommandEncoder> enc) {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
@@ -3110,12 +3143,7 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
 
-                [enc setComputePipelineState:pQsaIdxTop512Collect];
-                [enc setBuffer:bIdxScores offset:0 atIndex:0];
-                [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                [enc setBuffer:bSelGroups offset:0 atIndex:2];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((maxGroupsT + 255u) / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encodeQsaTop512Select(enc, false, bIdxScores, bSelGroups, &sp, sizeof(sp), MTLSizeMake((maxGroupsT + 255u) / 256u, B, 1));
                 memBarrier(enc);
             }
         }
@@ -5205,10 +5233,7 @@ public:
                     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     memBarrier(enc);
 
-                    [enc setComputePipelineState:pQsaIdxTop512Collect];
-                    [enc setBuffer:bIdxScores offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                    [enc setBuffer:bSelGroups offset:0 atIndex:2]; [enc setBytes:&scP length:sizeof(scP) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake((nG + 255u) / 256u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    encodeQsaTop512Select(enc, false, bIdxScores, bSelGroups, &scP, sizeof(scP), MTLSizeMake((nG + 255u) / 256u, B, 1));
                     memBarrier(enc);
                 }
 
@@ -5988,12 +6013,7 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake(sbLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
 
-                [enc setComputePipelineState:pQsaIdxTop512CollectSb];
-                [enc setBuffer:bIdxScores offset:0 atIndex:0];
-                [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                [enc setBuffer:bSelGroups offset:0 atIndex:2];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 255u) / 256u, sbLen, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encodeQsaTop512Select(enc, true, bIdxScores, bSelGroups, &sp, sizeof(sp), MTLSizeMake((sbMaxG + 255u) / 256u, sbLen, 1));
                 memBarrier(enc);
             }
         }
@@ -7541,10 +7561,7 @@ public:
                     [enc setComputePipelineState:pQsaIdxTop512Thresh];
                     [enc setBuffer:bIdxHist offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
-                    [enc setComputePipelineState:pQsaIdxTop512Collect];
-                    [enc setBuffer:bIdxScores offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                    [enc setBuffer:(fi == 0 ? bSelExact : bSelGroups) offset:0 atIndex:2]; [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake((nGroups + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                    encodeQsaTop512Select(enc, false, bIdxScores, (fi == 0 ? bSelExact : bSelGroups), &sp, sizeof(sp), MTLSizeMake((nGroups + 255u) / 256u, 1, 1)); memBarrier(enc);
                 }
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 exactMs = std::min(exactMs, (cb.GPUEndTime - cb.GPUStartTime) * 1e3);
@@ -8093,10 +8110,7 @@ public:
                         [enc setComputePipelineState:pQsaIdxTop512Thresh];
                         [enc setBuffer:bIdxHist offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
                         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
-                        [enc setComputePipelineState:pQsaIdxTop512Collect];
-                        [enc setBuffer:bIdxScores offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                        [enc setBuffer:bSelGroups offset:0 atIndex:2]; [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake((nG + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                        encodeQsaTop512Select(enc, false, bIdxScores, bSelGroups, &sp, sizeof(sp), MTLSizeMake((nG + 255u) / 256u, 1, 1)); memBarrier(enc);
                     }
                 });
                 // Measure M3 RT-Core 10L indexer at L >= 32K
@@ -8155,10 +8169,7 @@ public:
                         [enc setComputePipelineState:pQsaIdxTop512Thresh];
                         [enc setBuffer:bIdxHist offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
                         [enc dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
-                        [enc setComputePipelineState:pQsaIdxTop512CollectSb];
-                        [enc setBuffer:bIdxScores offset:0 atIndex:0]; [enc setBuffer:bIdxMeta offset:0 atIndex:1];
-                        [enc setBuffer:bSelGroups offset:0 atIndex:2]; [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake((avgG + 255u) / 256u, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                        encodeQsaTop512Select(enc, true, bIdxScores, bSelGroups, &sp, sizeof(sp), MTLSizeMake((avgG + 255u) / 256u, 16, 1)); memBarrier(enc);
                     }
                 });
                 // Fraction of tokens in 0..L that exceed 2048 budget
@@ -9735,17 +9746,17 @@ public:
                         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                     memBarrier(enc);
-                    [enc setComputePipelineState:pQsaIdxTop512Collect];
-                    for (uint32_t si = 0; si < S; si++) {
-                        auto &sl = daemonSlots[slotIdxs[si]];
-                        uint32_t nG = (sl.pos + 1u) >> 2u;
-                        if (nG <= 512u) continue;
-                        QsaIdxScoreParams sp = { sl.pos + 1u, maxGroups };
-                        [enc setBuffer:bIdxScores offset:(size_t)si * maxGroups * 4 atIndex:0];
-                        [enc setBuffer:bIdxMeta   offset:(size_t)si * 16            atIndex:1];
-                        [enc setBuffer:bSelGroups offset:(size_t)si * 512 * 4       atIndex:2];
-                        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake((nG + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bool counted = false;
+                    for (int phase = 0; phase < 2; phase++) {
+                        if (phase == 1 && counted) memBarrier(enc);
+                        for (uint32_t si = 0; si < S; si++) {
+                            auto &sl = daemonSlots[slotIdxs[si]];
+                            uint32_t nG = (sl.pos + 1u) >> 2u;
+                            if (nG <= 512u) continue;
+                            QsaIdxScoreParams sp = { sl.pos + 1u, maxGroups };
+                            counted |= encodeQsaTop512Phase(enc, phase, false, bIdxScores, (size_t)si * maxGroups * 4, (size_t)si * 16,
+                                                            bSelGroups, (size_t)si * 512 * 4, &sp, sizeof(sp), MTLSizeMake((nG + 255u) / 256u, 1, 1));
+                        }
                     }
                     memBarrier(enc);
                 }
@@ -10168,17 +10179,17 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             memBarrier(enc);
-            [enc setComputePipelineState:pQsaIdxTop512Collect];
-            for (uint32_t si = 0; si < 2u; si++) {
-                auto &sl = daemonSlots[pair[si]];
-                uint32_t nG = (sl.mtpPos + 1u) >> 2u;
-                if (nG <= 512u) continue;
-                QsaIdxScoreParams scP = { sl.mtpPos + 1u, maxGroups };
-                [enc setBuffer:bIdxScores offset:(size_t)si * maxGroups * 4 atIndex:0];
-                [enc setBuffer:bIdxMeta   offset:(size_t)si * 16            atIndex:1];
-                [enc setBuffer:bSelGroups offset:(size_t)si * 512 * 4       atIndex:2];
-                [enc setBytes:&scP length:sizeof(scP) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((nG + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            bool counted = false;
+            for (int phase = 0; phase < 2; phase++) {
+                if (phase == 1 && counted) memBarrier(enc);
+                for (uint32_t si = 0; si < 2u; si++) {
+                    auto &sl = daemonSlots[pair[si]];
+                    uint32_t nG = (sl.mtpPos + 1u) >> 2u;
+                    if (nG <= 512u) continue;
+                    QsaIdxScoreParams scP = { sl.mtpPos + 1u, maxGroups };
+                    counted |= encodeQsaTop512Phase(enc, phase, false, bIdxScores, (size_t)si * maxGroups * 4, (size_t)si * 16,
+                                                    bSelGroups, (size_t)si * 512 * 4, &scP, sizeof(scP), MTLSizeMake((nG + 255u) / 256u, 1, 1));
+                }
             }
             memBarrier(enc);
         }
@@ -10548,18 +10559,18 @@ public:
                         [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
                     memBarrier(enc);
-                    [enc setComputePipelineState:pQsaIdxTop512Collect];
-                    for (uint32_t si = 0; si < 2u; si++) {
-                        auto &sl = daemonSlots[pair[si]];
-                        uint32_t nG = (sl.pos + 2u) >> 2u;
-                        if (nG <= 512u) continue;
-                        uint32_t tOff = si * 2u;
-                        QsaIdxScoreParams scP = { sl.pos + 1u, maxGroups };
-                        [enc setBuffer:bIdxScores offset:(size_t)tOff * maxGroups * 4 atIndex:0];
-                        [enc setBuffer:bIdxMeta   offset:(size_t)tOff * 16            atIndex:1];
-                        [enc setBuffer:bSelGroups offset:(size_t)tOff * 512 * 4       atIndex:2];
-                        [enc setBytes:&scP length:sizeof(scP) atIndex:3];
-                        [enc dispatchThreadgroups:MTLSizeMake((nG + 255u) / 256u, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    bool counted = false;
+                    for (int phase = 0; phase < 2; phase++) {
+                        if (phase == 1 && counted) memBarrier(enc);
+                        for (uint32_t si = 0; si < 2u; si++) {
+                            auto &sl = daemonSlots[pair[si]];
+                            uint32_t nG = (sl.pos + 2u) >> 2u;
+                            if (nG <= 512u) continue;
+                            uint32_t tOff = si * 2u;
+                            QsaIdxScoreParams scP = { sl.pos + 1u, maxGroups };
+                            counted |= encodeQsaTop512Phase(enc, phase, false, bIdxScores, (size_t)tOff * maxGroups * 4, (size_t)tOff * 16,
+                                                            bSelGroups, (size_t)tOff * 512 * 4, &scP, sizeof(scP), MTLSizeMake((nG + 255u) / 256u, 2, 1));
+                        }
                     }
                     memBarrier(enc);
                 }
