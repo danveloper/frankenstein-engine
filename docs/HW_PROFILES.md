@@ -69,6 +69,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
 | Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
+| Muse line-coalesced bf16 GEMM for the DFlash-2 draft projections (B ≤ 16) | off | **on** | `MUSE_WIDE_BF16` |
 | Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
 | Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
@@ -83,7 +84,7 @@ FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
 gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
-Derived (untuned) profiles keep the Nemotron knobs and `QWEN_ALU_GEMV` off.
+Derived (untuned) profiles keep the Nemotron knobs, `QWEN_ALU_GEMV` and `MUSE_WIDE_BF16` off.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
@@ -332,13 +333,15 @@ work one token at a time (8 query heads sharing a 256-dimension KV head), with g
 `FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a per-step breakdown to stderr when a
 decode finishes. It is off by default; when off, each hook is a single branch and the command
 buffers are unchanged.
-In the daemon, only DFlash-2 (model-draft) steps are profiled; steps that the adaptive
-controller routes to prompt-suffix copy drafts or plain B=1 decode are not counted.
+In the daemon, DFlash-2 (model-draft) steps and single-slot B=1 passes (the adaptive controller's
+Mono route) are profiled; steps routed to prompt-suffix copy drafts are not counted. B=1 passes
+(also the CLI with `--no-dflash`) get their own block in the report, per pass, with `b1.*` sections.
 
 - Level 1: GPU time of each command buffer (`GPUStartTime`/`GPUEndTime`) for the draft, verify
   and inject passes, CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, CPU time in
   the draft lattice walk and in acceptance/sampling, and an accepted-drafts histogram.
-- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`). The draft
+- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`), and the
+  weight bytes each section's GEMVs/GEMMs read, so each section reports GB/s. The draft
   and verify command buffers are split into one encoder per section (attention projections,
   attention core, o_proj, FFN gate+up, FFN down, LM head), which costs about 2% of the step.
 
@@ -515,6 +518,150 @@ the decoded text (it differs from the CLI's after about 75 tokens) and lowers ac
 The rest is a step about 4% slower in the daemon (verify 122–124 ms against 118 ms), with the same
 CPU overhead (about 1 ms) and GPU busy 99% of the time. Compare daemon and CLI decode speeds only
 on the same prompt.
+
+### Muse decode (B=1)
+
+The Nemotron decode kernels lost 15–25% of the bandwidth because each load instruction covered only
+32–64 contiguous bytes of a weight row ("Nemotron decode" below). This section checks every
+weight-streaming kernel Muse runs during decode for the same problem: the B=1 GEMVs (Mono route
+in the daemon, `--no-dflash` in the CLI), the DFlash-2 drafter (B=16) and the B=16 verify pass.
+During decode the ANE only computes the LM head's last 32,768 rows, in parallel with the GPU's
+169,280; the ANE and AMX FFN slices engage only for prefill chunks of 320 tokens or more. So the
+weight streams below are all GPU work.
+
+**B=1 GEMVs: already at the bound.** `k_muse_fq4_gemv_b1` gives each weight row a whole SIMD
+group: 32 lanes × 4 bytes = one full 128-byte line per row per load instruction, plus a broadcast
+2-byte scale and offset per 256-weight group. A microbenchmark with weights streamed from a pool
+much larger than the SLC:
+
+| Matrix (B=1) | ms | GB/s |
+|---|---|---|
+| gate / up 19968 × K6656 | 0.238 | 288 |
+| down 6656 × K19968 | 0.246 | 279 |
+| o_proj 6656 × K4096 | 0.050 | 279 |
+| q / gate 4096 × K6656 | 0.054 | 262 |
+| k / v 256 × K6656 | 0.0097 | 90 (256 rows: too few to fill the GPU) |
+| LM head GPU rows 169280 × K6656 | 1.984 | 293 |
+
+In the engine (`FRANKENSTEIN_DECODE_PROFILE=2`, CLI `--no-dflash`, coding prompt, 127 B=1 passes;
+section GB/s include the norms, SwiGLU and dispatch gaps in the section):
+
+| Section, per B=1 pass | ms | Weights | GB/s |
+|---|---|---|---|
+| q/k/v/gate projections | 7.61 | 1,553 MB | 204 |
+| attention core | 1.95 | | |
+| o_proj | 4.07 | 731 MB | 180 |
+| FFN gate + up | 26.70 | 7,127 MB | 267 |
+| FFN down | 14.75 | 3,564 MB | 242 |
+| LM head (GPU rows; ANE tail in parallel) | 2.78 | 581 MB | 209 |
+| GPU, whole pass | 59.1 | 13.6 GB | 230 |
+
+The GEMVs themselves run at 262–293 GB/s; what the sections lose on top is the small kernels
+between them (norms, activations, LM-head bookkeeping) and the small k/v GEMVs. The
+line-coalescing fix has nothing to add here.
+
+**B=16 coop GEMMs: not limited by their load pattern.** In `fq4_gemm_b16_coop` the cooperative
+tensor layout gives each weight row 4 lanes, so one load instruction covers 64 of a row's 128
+bytes at KT 256 (4 lanes × 16 bytes at a 32-byte stride), 64 contiguous bytes at KT 128 and 32 at
+KT 64. Three
+variants of the same kernel, same grid, separate the load pattern from the rest
+(microbenchmark, B=16, ms and GB/s):
+
+| GEMM, plan variant | Stock coop | Same loads, no dequantisation or matmul | Full kernel with line-coalesced addresses |
+|---|---|---|---|
+| gate / up, 32/256/4 | 0.295 (232) | 0.243 (282) | 0.304 (226) |
+| down, 32/256/2 split 2 | 0.319 (215) | 0.246 (279) | 0.331 (207) |
+| LM head, 16/256/4 | 2.52 (230) | 2.01 (289) | 2.54 (228) |
+| o_proj, 32/128/4 | 0.069 (204) | 0.091 (154) | 0.069 (205) |
+| q / gate, 32/64/4 split 4 | 0.071 (198) | 0.063 (224) | 0.071 (199) |
+
+The coop kernels' own loads stream at 279–289 GB/s on the large shapes, and making every load
+instruction cover a whole line (the third column: wrong data, right timing) does not make the full
+kernel any faster. Their remaining gap to the bound is the dequantisation and cooperative-tensor
+fill plus the matmuls themselves (`matmul2d` with two cooperative inputs only allows K = 16 or
+32, so there is no deeper matmul to amortise it). Skipping only the dequantisation gives 249 GB/s
+on gate/up. The small o_proj and q shapes do no better with whole-line loads either.
+The verify pass streams its 13.6 GB at about 170 GB/s including the non-GEMM work:
+
+| Section, per verify (B=16, 52 layers) | ms | GB/s |
+|---|---|---|
+| q/k/v/gate projections | 10.96 | 142 |
+| o_proj | 5.03 | 145 |
+| FFN gate + up | 36.26 | 197 |
+| FFN down | 19.34 | 184 |
+| LM head | 3.34 | 174 |
+
+**The drafter: badly coalesced bf16 projections.** Each of the 5 DFlash-2 layers runs two bf16
+"conv kernel" projections (1664 × K6656, 22 MB each) and the candidate selector one more
+(256 × K6656) through `k_bf16_gemm`, a prefill-style tiled GEMM: each lane loads single bf16
+values (4 lanes × 2 bytes of a row per load instruction), and at B=16 its grid is only M/32
+threadgroups walking K with threadgroup barriers on every 32-column tile. It streams at 69 GB/s (12 GB/s for
+the selector) and took 3.5 of the drafter's 14 ms.
+
+`k_bf16_gemm_b16_wide` (`MUSE_WIDE_BF16`) gives each 8-row × 8-token output block its own SIMD
+group (the two token halves of a row group are separate SIMD groups, so there are twice as many
+independent accumulation chains). It loads 128 contiguous bytes of each of 2 rows per load
+instruction (16 lanes × 8 bytes, prefetching the next 64-column step; the bf16 tensors are only
+8-byte aligned, at 120 mod 128), converts them as `k_bf16_gemm` does (bf16 → f32 → half), stages
+them and its 8 X rows in its own threadgroup slice without threadgroup barriers, and runs the
+same chain of `simdgroup_multiply_accumulate` per 8×8 output block as `k_bf16_gemm` (X as the left
+operand, Wᵀ as the right, 8-column k blocks in increasing order from zero), so its output is
+bitwise identical. Microbenchmark, B=16, weights at the checkpoint's alignment:
+
+| Matrix (B=16) | `k_bf16_gemm` | `k_bf16_gemm_b16_wide` |
+|---|---|---|
+| draft conv projection 1664 × K6656 | 0.322 ms (69 GB/s) | 0.097 ms (228 GB/s) |
+| candidate selector 256 × K6656 | 0.292 ms (12 GB/s) | 0.041 ms (83 GB/s) |
+
+With the weights 4 KB-aligned the same kernel reaches 268–272 GB/s (0.082 ms); at the
+checkpoint's 120-mod-128 offset every 128-byte window straddles two lines. Shifting the loads onto
+line boundaries with a column ring buffer helps only at B ≤ 8; at B=16 it gives 0.093 ms
+(238 GB/s), not enough for the extra complexity, so the kernel keeps the simple unaligned windows.
+
+At load the engine runs the new kernel and `k_bf16_gemm` on the real projections (first and last
+layer's conv projections and the selector, B = 16, 9 and 5: 15 cases) and requires every output bit
+to match; any mismatch keeps the stock kernel. The check takes about 0.2 s.
+
+```
+[Muse HW] line-coalesced bf16 draft projections: 15 shape x B cases bit-identical to stock -> ENABLED (198 ms)
+[Muse HW] decode plan: B=1 GEMVs stock k_muse_fq4_gemv_b1 (already one 128-byte line per row per load) | B<=16 FQ4 GEMMs GEMV-style tensor-op (coop) | DFlash-2 bf16 draft projections line-coalesced (B<=16)
+```
+
+Level-2 profile of the drafter, CLI, coding prompt, 256 tokens (same tokens both ways), ms per
+step (GB/s):
+
+| Draft section | `MUSE_WIDE_BF16=0` | `MUSE_WIDE_BF16=1` |
+|---|---|---|
+| attention, 5 layers | 3.39 (84) | 2.29 (125) |
+| FFN, 5 layers | 6.78 (168) | 5.58 (204) |
+| LM head + selector | 3.59 (163) | 3.28 (178) |
+| Draft (GPU) | 13.96 | 11.36 |
+| Step (wall) | 96.6 | 94.5 |
+
+End to end on the same build, `MUSE_WIDE_BF16` off against on (greedy, identical tokens in every
+run):
+
+| M5 Pro | Off | On |
+|---|---|---|
+| CLI decode, coding prompt, 256 tokens (2 runs each) | 36.8, 36.8 tok/s (draft 14.1–14.2 ms/step) | 37.8, 37.8 tok/s (draft 11.6–11.7 ms/step) |
+| `bench.py` daemon decode, 256 tokens (2 daemons each) | 46.4, 47.1 tok/s | 49.8, 49.4 tok/s |
+| `bench.py` prefill 2K / 6K, medians (2 daemons each) | 444–480 / 428–479 tok/s | 475–482 / 470–485 tok/s |
+| `--test-parity` 2K top-5 | 328, 1043, 200023, 200022, 43 | identical, same logits |
+
+The daemon gains more than the CLI (+6% against +2.7%) because its steps on this prompt accept
+more drafts (4.6 tokens per step against 3.5), so the drafter is a larger share of each emitted
+token. The prefill spread is run-to-run noise (the first daemon of the session was the slow one);
+the new kernel never runs in prefill. Greedy token IDs are identical to the unmodified upstream
+build with the knob on and off, with the profiler off and at level 2, and in `--no-dflash`;
+`--hw-profile m3-max` gives the same token IDs and `--test-parity` top-5 as the upstream build.
+In the daemon at level 2 the drafter drops from 14.4 to 11.5 ms per step.
+
+**Summary.** Muse decode on the M5 Pro is not held back by load coalescing: the B=1 GEMVs already
+read whole lines and run at 262–293 GB/s, and the B=16 coop GEMMs are limited by dequantisation
+and matmul issue rate, not by their 64-byte load windows. The one badly coalesced weight stream was
+the drafter's bf16 projections, now 3.3× faster, which takes 2.6 ms (19%) off the drafter and
+2–3% off a CLI step. What remains in a step is the B=16 verify (80 ms of 94), at 170–200 GB/s per
+section.
 
 ## Nemotron decode: where a speculative step goes
 
@@ -957,6 +1104,7 @@ calibration (built-in or derived), one knob group at a time, coarse first:
 | Muse tensor-op GEMMs (only on chips that have them) | toggle | toggle |
 | Muse tensor-op prefill attention (only on chips that have tensor ops) | toggle | toggle |
 | Muse decode B ≤ 16 GEMMs (when tensor-op GEMMs are on) | – | GEMV-style + split-K, split-K only, stock tensor-op |
+| Muse line-coalesced bf16 draft projections (`MUSE_WIDE_BF16`) | – | toggle |
 | Muse AMX split (FFN / o_proj / two-step FFN channels) | off, or 3072/2560/3072 if the baseline has AMX off | off, 2S-only 3072, 3072/2560/3072, 4608/2560/6144 |
 | AMX worker threads (when AMX is on) | – | first CPU cluster, all big cores, profile value |
 | Muse two-step B=1024 daemon prefill | toggle | toggle |

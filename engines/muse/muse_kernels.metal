@@ -2320,6 +2320,104 @@ kernel void k_bf16_gemm(device const uchar* shard  [[buffer(0)]],
     }
 }
 
+// ============================================================================
+// Line-coalesced BF16 GEMM for B <= 16 (DFlash-2 draft conv / selector projections)
+// At B=16, k_bf16_gemm streams its weights at only 12-70 GB/s: each lane loads single bf16
+// values (4 lanes x 2 bytes of a row per load instruction), and its grid is just M/32
+// threadgroups that walk K behind two threadgroup barriers per 32-column tile.
+// Here one SIMD group owns one 8-row x 8-token output block. Each step it loads 64 columns of its
+// 8 weight rows, 16 lanes x 8 bytes per row, so one load instruction covers 128 contiguous bytes
+// of each of 2 rows (8-byte loads: the checkpoint's bf16 tensors are only 8-byte aligned); the
+// next step is prefetched. It converts them exactly like k_bf16_gemm (bf16 -> f32 -> half),
+// stages them and its 8 X rows in its own threadgroup slice (no threadgroup barriers) and runs
+// the same chain of simdgroup_multiply_accumulate per 8x8 output block as k_bf16_gemm: X rows as
+// the left operand, W^T as the right one, k in increasing 8-column blocks, starting from zero.
+// Every output is therefore bitwise identical to k_bf16_gemm (the engine checks this at
+// startup). The two token halves of a row group are separate SIMD groups that read the same
+// weight lines (the second read hits the cache), which doubles the independent accumulation
+// chains. (Aligning the loads to 128-byte lines with a column ring buffer helps only at B <= 8.)
+// Preconditions: B <= 16, M % 8 == 0, K % 64 == 0, weights 8-byte aligned, X 16-byte aligned and
+// readable for ceil(B/8)*8 rows (extra rows are read but their outputs are not written).
+// Grid: M / 8 threadgroups x 64 threads (SIMD group = token half).
+// ============================================================================
+kernel void k_bf16_gemm_b16_wide(device const uchar* shard  [[buffer(0)]],
+                                 device const half*  X      [[buffer(1)]], // [B, K]
+                                 device float*       Yf32   [[buffer(2)]], // [B, M]
+                                 device half*        Yf16   [[buffer(3)]], // [B, M]
+                                 constant Bf16GemmParams& p [[buffer(4)]],
+                                 uint lane  [[thread_index_in_simdgroup]],
+                                 uint sg    [[simdgroup_index_in_threadgroup]],
+                                 uint tgid  [[threadgroup_position_in_grid]]) {
+    constexpr uint KS = 64u, LDW = KS + 8u;   // k columns per step, padded row stride of the staged tiles
+    threadgroup half  sWall[2][8][LDW];
+    threadgroup half  sXall[2][8][LDW];
+    threadgroup float sOall[2][8][8];
+    threadgroup half  (&sW)[8][LDW] = sWall[sg];
+    threadgroup half  (&sX)[8][LDW] = sXall[sg];
+    threadgroup float (&sO)[8][8]   = sOall[sg];
+    uint tb = sg;                             // token half: rows 0-7 or 8-15
+    uint m0 = tgid * 8u;
+    if (m0 >= p.M || tb * 8u >= p.B) return;
+    // W: 8 bytes (4 columns) at column wc of rows wr, wr + 2, wr + 4, wr + 6.
+    // X: 16 bytes (8 columns) at column c0 of this half's token rows r0 and r0 + 4.
+    uint wr = lane >> 4u, wc = (lane & 15u) * 4u;
+    uint r0 = lane >> 3u, c0 = (lane & 7u) * 8u;
+    device const uint2* wp[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) wp[j] = (device const uint2*)(shard + p.wOff + ((ulong)(m0 + wr + 2u * j) * p.K + wc) * 2ul);
+    device const uint4* xp0 = (device const uint4*)(X + (ulong)(tb * 8u + r0) * p.K + c0);
+    device const uint4* xp1 = (device const uint4*)(X + (ulong)(tb * 8u + r0 + 4u) * p.K + c0);
+    simdgroup_float8x8 acc(0.0f);
+    uint nSteps = p.K / KS;
+    uint2 nw[4];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 4u; ++j) nw[j] = wp[j][0];
+    uint4 nx0 = xp0[0], nx1 = xp1[0];
+    for (uint st = 0u; st < nSteps; ++st) {
+        uint2 vw[4];
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) vw[j] = nw[j];
+        uint4 vx0 = nx0, vx1 = nx1;
+        if (st + 1u < nSteps) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) nw[j] = wp[j][(st + 1u) * (KS / 4u)];
+            nx0 = xp0[(st + 1u) * (KS / 8u)]; nx1 = xp1[(st + 1u) * (KS / 8u)];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);   // the previous step's reads of sW / sX are done
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            threadgroup half *dst = &sW[wr + 2u * j][wc];
+            dst[0] = half(bf16_to_f32((ushort)(vw[j].x & 0xFFFFu)));
+            dst[1] = half(bf16_to_f32((ushort)(vw[j].x >> 16u)));
+            dst[2] = half(bf16_to_f32((ushort)(vw[j].y & 0xFFFFu)));
+            dst[3] = half(bf16_to_f32((ushort)(vw[j].y >> 16u)));
+        }
+        *(threadgroup uint4*)&sX[r0][c0] = vx0;
+        *(threadgroup uint4*)&sX[r0 + 4u][c0] = vx1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < KS; kk += 8u) {
+            simdgroup_half8x8 a, b;
+            simdgroup_load(a, &sX[0][kk], LDW);
+            simdgroup_load(b, &sW[0][kk], LDW, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+    }
+    simdgroup_store(acc, &sO[0][0], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device const ushort* biasPtr = (p.hasBias != 0u) ? (device const ushort*)(shard + p.bOff) : nullptr;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < 2u; ++i) {
+        uint e = lane + 32u * i, t = tb * 8u + (e >> 3u), mc = m0 + (e & 7u);
+        if (t >= p.B) continue;
+        float y = sO[e >> 3u][e & 7u];
+        if (biasPtr != nullptr) y += bf16_to_f32(biasPtr[mc]);
+        if (p.actOp == 1u) y = gelu_erf_f32(y);
+        if (p.writeF32 != 0u) Yf32[(ulong)t * p.M + mc] = y;
+        if (p.writeF16 != 0u) Yf16[(ulong)t * p.M + mc] = half(y);
+    }
+}
+
 // Capture target hidden states [B, 6656] into concatenated [B, 5 * 6656] buffer at tapIdx (0..4)
 kernel void k_dflash2_capture_tap(device const float* hidden [[buffer(0)]],
                                   device half*        catOut [[buffer(1)]], // [B, 5 * H]
