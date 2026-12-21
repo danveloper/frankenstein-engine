@@ -105,11 +105,19 @@ struct HwProfile {
     bool     museB16SplitK    = false; // decode-shaped (B<=16) tensor-op GEMMs: split-K + per-shape K-stage (needs tensor ops)
     bool     museB16Coop      = false; // decode-shaped (B<=16) GEMV-style tensor-op GEMMs, no threadgroup staging (needs tensor ops)
     bool     museTensorAttn   = false; // Metal 4 matmul2d FlashAttention for prefill chunks (B >= 128)
+    bool     museWideBf16     = false; // line-coalesced B<=16 bf16 GEMM for the DFlash-2 draft projections (bit-identical; startup self-test)
+
+    // ---- Nemotron decode / speculative verify (B = 1..8) ----
+    bool     nemWideGemv      = false; // line-coalesced 8-bit dense GEMVs (bit-identical to stock; startup self-test)
+    bool     nemWideMoe       = false; // line-coalesced 4-bit routed-expert decode + verify kernels (same)
+    bool     nemWideLargeB    = false; // also M >= 8192 (in_proj, LM head) at B = 6..8 (needs nemWideGemv). Bit-identical
+                                       // with this Metal compiler, else accepted within a tolerance. Opt-in everywhere.
 
     // ---- Qwen4 ----
     uint32_t qwenMtpK         = 3;     // default MTP draft depth (daemon + CLI)
     bool     qwenAne          = true;  // --frankenstein enables the ANE fleet
     bool     qwenAmx          = true;  // --frankenstein enables the AMX PLE offload
+    bool     qwenAluGemv      = false; // B=1..4 MXFP4 dense + Q4 LM head GEMVs: ALU dequant, 4 rows/SIMD group (bit-identical; startup self-test)
 
     // Human-readable fabric labels for telemetry / HUD.
     std::string gpuLabel() const { return std::to_string(gpuCoresHint) + "c-Metal-GPU"; }
@@ -151,7 +159,12 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museB16SplitK   = true;   // DFlash verify GEMMs 119.6 -> 110.7 ms per step, greedy output unchanged (HW_PROFILES.md)
         p.museB16Coop     = true;   // B=16 GEMMs stream 205-225 GB/s instead of 100-180; verify 110.7 -> 90.1 ms per step (HW_PROFILES.md)
         p.museTensorAttn  = true;   // prefill attention 3-3.5x faster (microbenchmark), see docs
+        p.museWideBf16    = true;   // DFlash-2 draft 14.0 -> 11.4 ms per step, same tokens (HW_PROFILES.md, "Muse decode (B=1)")
+        p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
+        p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
+        p.nemWideLargeB   = true;   // in_proj + LM head at B=6..8, bit-identical; ~1-4 ms per such pass (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
+        p.qwenAluGemv     = true;   // 4-bit dense GEMVs 125-170 -> 170-295 GB/s in decode / MTP verify (HW_PROFILES.md, "Qwen4 decode")
         v.push_back(p);
     }
     return v;
@@ -267,9 +280,14 @@ inline const std::vector<KnobDef> &knobTable() {
         {"MUSE_B16_SPLITK",     KnobKind::Bool, nullptr, &HwProfile::museB16SplitK},
         {"MUSE_B16_COOP",       KnobKind::Bool, nullptr, &HwProfile::museB16Coop},
         {"MUSE_TENSOR_ATTN",    KnobKind::Bool, nullptr, &HwProfile::museTensorAttn},
+        {"MUSE_WIDE_BF16",      KnobKind::Bool, nullptr, &HwProfile::museWideBf16},
+        {"NEM_WIDE_GEMV",       KnobKind::Bool, nullptr, &HwProfile::nemWideGemv},
+        {"NEM_WIDE_MOE",        KnobKind::Bool, nullptr, &HwProfile::nemWideMoe},
+        {"NEM_WIDE_LARGE_B",    KnobKind::Bool, nullptr, &HwProfile::nemWideLargeB},
         {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
         {"QWEN_ANE",            KnobKind::Bool, nullptr, &HwProfile::qwenAne},
         {"QWEN_AMX",            KnobKind::Bool, nullptr, &HwProfile::qwenAmx},
+        {"QWEN_ALU_GEMV",       KnobKind::Bool, nullptr, &HwProfile::qwenAluGemv},
         {"GPU_PEAK_TFLOPS",     KnobKind::F64,  nullptr, nullptr, &HwProfile::gpuPeakTflops},
         {"MEM_BW_GBS",          KnobKind::F64,  nullptr, nullptr, &HwProfile::memBwGBs},
     };
@@ -369,6 +387,12 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     p.museB16SplitK = p.museTensorOps && base.museB16SplitK;
     p.museB16Coop   = p.museTensorOps && base.museB16Coop;
     p.museTensorAttn = h.hasGpuTensorOps && base.museTensorAttn;
+    // Untuned chips keep the stock Nemotron and Muse draft kernels (the wide ones were only measured on M5 Pro).
+    p.museWideBf16 = false;
+    p.nemWideGemv = false;
+    p.nemWideMoe  = false;
+    p.qwenAluGemv = false; // likewise the Qwen4 ALU-dequant decode GEMVs
+    p.nemWideLargeB = false;
     return p;
 }
 
@@ -557,6 +581,11 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     // Tensor ops need hardware support no matter what the profile says.
     if (!c.hw.hasGpuTensorOps) { p.museTensorOps = false; p.museTensorAttn = false; }
     if (!p.museTensorOps) { p.museB16SplitK = false; p.museB16Coop = false; }
+    // The large-matrix B = 6..8 kernels are part of the wide GEMV family.
+    if (!p.nemWideGemv && p.nemWideLargeB) {
+        p.nemWideLargeB = false;
+        c.notes.push_back("NEM_WIDE_LARGE_B needs NEM_WIDE_GEMV, which is off in this profile; NEM_WIDE_LARGE_B off");
+    }
     if (c.hw.gpuCores) p.gpuCoresHint = c.hw.gpuCores;
     return c;
 }

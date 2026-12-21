@@ -39,6 +39,7 @@ Both engines log what they picked:
 [Muse HW] Metal 4 tensor-op GEMMs: ENABLED (GPU Neural Accelerators)
 [Muse HW] Metal 4 tensor-op prefill attention: ENABLED (GPU Neural Accelerators)
 [Qwen4 HW] fabrics: ANE=on AMX=on MTP-K=3 (profile)
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6) | 4-bit routed experts line-coalesced (decode B=1, verify B=2-8) | tensor ops: none used (hw has them)
 ```
 
 With a calibrated profile the first line names it, its date and the file:
@@ -69,9 +70,14 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
 | Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
+| Muse line-coalesced bf16 GEMM for the DFlash-2 draft projections (B ≤ 16) | off | **on** | `MUSE_WIDE_BF16` |
+| Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
+| Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
+| Nemotron line-coalesced 8-bit GEMVs also for M ≥ 8192 at B = 6–8 (needs `NEM_WIDE_GEMV`; bit-identical with this Metal compiler, otherwise within a tolerance) | off | **on** | `NEM_WIDE_LARGE_B` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
+| Qwen4 ALU-dequant 4-row dense GEMVs + LM head for decode/verify (B ≤ 4) | off | **on** | `QWEN_ALU_GEMV` |
 | Telemetry GPU peak (TFLOP/s) | 14.3 | 22.0 | `GPU_PEAK_TFLOPS` |
 | Telemetry memory bandwidth (GB/s) | 380 | 300 | `MEM_BW_GBS` |
 
@@ -79,7 +85,8 @@ If either AMX dimension is 0, Muse skips the AMX prefill path entirely, and does
 FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
-gives bit-identical Muse logits to the unmodified upstream build.
+gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
+Derived (untuned) profiles keep the Nemotron knobs, `QWEN_ALU_GEMV` and `MUSE_WIDE_BF16` off.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
@@ -310,8 +317,9 @@ whether the ANE and AMX are on or off. MTP K=2 gives 109 tok/s and K=3 gives 116
 11,154-token prompt, the ANE and AMX help: prefill runs at 525 vs 483 tok/s, and decode at 98 vs
 84–90 tok/s, so they stay on.
 
-Qwen4 keeps the upstream kernels. Its decode is close to memory-bandwidth-bound: a 4-token verify
-spends 7.3 ms in MoE GEMMs, against about 5.7 ms needed just to read the weights. Its prefill does
+Qwen4 keeps the upstream MoE kernels. Its MoE is close to memory-bandwidth-bound: a 4-token verify
+spends 7.1 ms in the routed and shared experts at about 200 GB/s. Its dense decode GEMVs were not, and
+`QWEN_ALU_GEMV` replaces them (see [Qwen4 decode](#qwen4-decode-where-a-speculative-step-goes)). Its prefill does
 about 6 GFLOP per token, so it is not limited by matmul throughput either. Porting its MXFP4 MoE
 kernels to tensor ops is left for later.
 
@@ -327,13 +335,15 @@ work one token at a time (8 query heads sharing a 256-dimension KV head), with g
 `FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a per-step breakdown to stderr when a
 decode finishes. It is off by default; when off, each hook is a single branch and the command
 buffers are unchanged.
-In the daemon, only DFlash-2 (model-draft) steps are profiled; steps that the adaptive
-controller routes to prompt-suffix copy drafts or plain B=1 decode are not counted.
+In the daemon, DFlash-2 (model-draft) steps and single-slot B=1 passes (the adaptive controller's
+Mono route) are profiled; steps routed to prompt-suffix copy drafts are not counted. B=1 passes
+(also the CLI with `--no-dflash`) get their own block in the report, per pass, with `b1.*` sections.
 
 - Level 1: GPU time of each command buffer (`GPUStartTime`/`GPUEndTime`) for the draft, verify
   and inject passes, CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, CPU time in
   the draft lattice walk and in acceptance/sampling, and an accepted-drafts histogram.
-- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`). The draft
+- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`), and the
+  weight bytes each section's GEMVs/GEMMs read, so each section reports GB/s. The draft
   and verify command buffers are split into one encoder per section (attention projections,
   attention core, o_proj, FFN gate+up, FFN down, LM head), which costs about 2% of the step.
 
@@ -511,6 +521,631 @@ The rest is a step about 4% slower in the daemon (verify 122–124 ms against 11
 CPU overhead (about 1 ms) and GPU busy 99% of the time. Compare daemon and CLI decode speeds only
 on the same prompt.
 
+### Muse decode (B=1)
+
+The Nemotron decode kernels lost 15–25% of the bandwidth because each load instruction covered only
+32–64 contiguous bytes of a weight row ("Nemotron decode" below). This section checks every
+weight-streaming kernel Muse runs during decode for the same problem: the B=1 GEMVs (Mono route
+in the daemon, `--no-dflash` in the CLI), the DFlash-2 drafter (B=16) and the B=16 verify pass.
+During decode the ANE only computes the LM head's last 32,768 rows, in parallel with the GPU's
+169,280; the ANE and AMX FFN slices engage only for prefill chunks of 320 tokens or more. So the
+weight streams below are all GPU work.
+
+**B=1 GEMVs: already at the bound.** `k_muse_fq4_gemv_b1` gives each weight row a whole SIMD
+group: 32 lanes × 4 bytes = one full 128-byte line per row per load instruction, plus a broadcast
+2-byte scale and offset per 256-weight group. A microbenchmark with weights streamed from a pool
+much larger than the SLC:
+
+| Matrix (B=1) | ms | GB/s |
+|---|---|---|
+| gate / up 19968 × K6656 | 0.238 | 288 |
+| down 6656 × K19968 | 0.246 | 279 |
+| o_proj 6656 × K4096 | 0.050 | 279 |
+| q / gate 4096 × K6656 | 0.054 | 262 |
+| k / v 256 × K6656 | 0.0097 | 90 (256 rows: too few to fill the GPU) |
+| LM head GPU rows 169280 × K6656 | 1.984 | 293 |
+
+In the engine (`FRANKENSTEIN_DECODE_PROFILE=2`, CLI `--no-dflash`, coding prompt, 127 B=1 passes;
+section GB/s include the norms, SwiGLU and dispatch gaps in the section):
+
+| Section, per B=1 pass | ms | Weights | GB/s |
+|---|---|---|---|
+| q/k/v/gate projections | 7.61 | 1,553 MB | 204 |
+| attention core | 1.95 | | |
+| o_proj | 4.07 | 731 MB | 180 |
+| FFN gate + up | 26.70 | 7,127 MB | 267 |
+| FFN down | 14.75 | 3,564 MB | 242 |
+| LM head (GPU rows; ANE tail in parallel) | 2.78 | 581 MB | 209 |
+| GPU, whole pass | 59.1 | 13.6 GB | 230 |
+
+The GEMVs themselves run at 262–293 GB/s; what the sections lose on top is the small kernels
+between them (norms, activations, LM-head bookkeeping) and the small k/v GEMVs. The
+line-coalescing fix has nothing to add here.
+
+**B=16 coop GEMMs: not limited by their load pattern.** In `fq4_gemm_b16_coop` the cooperative
+tensor layout gives each weight row 4 lanes, so one load instruction covers 64 of a row's 128
+bytes at KT 256 (4 lanes × 16 bytes at a 32-byte stride), 64 contiguous bytes at KT 128 and 32 at
+KT 64. Three
+variants of the same kernel, same grid, separate the load pattern from the rest
+(microbenchmark, B=16, ms and GB/s):
+
+| GEMM, plan variant | Stock coop | Same loads, no dequantisation or matmul | Full kernel with line-coalesced addresses |
+|---|---|---|---|
+| gate / up, 32/256/4 | 0.295 (232) | 0.243 (282) | 0.304 (226) |
+| down, 32/256/2 split 2 | 0.319 (215) | 0.246 (279) | 0.331 (207) |
+| LM head, 16/256/4 | 2.52 (230) | 2.01 (289) | 2.54 (228) |
+| o_proj, 32/128/4 | 0.069 (204) | 0.091 (154) | 0.069 (205) |
+| q / gate, 32/64/4 split 4 | 0.071 (198) | 0.063 (224) | 0.071 (199) |
+
+The coop kernels' own loads stream at 279–289 GB/s on the large shapes, and making every load
+instruction cover a whole line (the third column: wrong data, right timing) does not make the full
+kernel any faster. Their remaining gap to the bound is the dequantisation and cooperative-tensor
+fill plus the matmuls themselves (`matmul2d` with two cooperative inputs only allows K = 16 or
+32, so there is no deeper matmul to amortise it). Skipping only the dequantisation gives 249 GB/s
+on gate/up. The small o_proj and q shapes do no better with whole-line loads either.
+The verify pass streams its 13.6 GB at about 170 GB/s including the non-GEMM work:
+
+| Section, per verify (B=16, 52 layers) | ms | GB/s |
+|---|---|---|
+| q/k/v/gate projections | 10.96 | 142 |
+| o_proj | 5.03 | 145 |
+| FFN gate + up | 36.26 | 197 |
+| FFN down | 19.34 | 184 |
+| LM head | 3.34 | 174 |
+
+**The drafter: badly coalesced bf16 projections.** Each of the 5 DFlash-2 layers runs two bf16
+"conv kernel" projections (1664 × K6656, 22 MB each) and the candidate selector one more
+(256 × K6656) through `k_bf16_gemm`, a prefill-style tiled GEMM: each lane loads single bf16
+values (4 lanes × 2 bytes of a row per load instruction), and at B=16 its grid is only M/32
+threadgroups walking K with threadgroup barriers on every 32-column tile. It streams at 69 GB/s (12 GB/s for
+the selector) and took 3.5 of the drafter's 14 ms.
+
+`k_bf16_gemm_b16_wide` (`MUSE_WIDE_BF16`) gives each 8-row × 8-token output block its own SIMD
+group (the two token halves of a row group are separate SIMD groups, so there are twice as many
+independent accumulation chains). It loads 128 contiguous bytes of each of 2 rows per load
+instruction (16 lanes × 8 bytes, prefetching the next 64-column step; the bf16 tensors are only
+8-byte aligned, at 120 mod 128), converts them as `k_bf16_gemm` does (bf16 → f32 → half), stages
+them and its 8 X rows in its own threadgroup slice without threadgroup barriers, and runs the
+same chain of `simdgroup_multiply_accumulate` per 8×8 output block as `k_bf16_gemm` (X as the left
+operand, Wᵀ as the right, 8-column k blocks in increasing order from zero), so its output is
+bitwise identical. Microbenchmark, B=16, weights at the checkpoint's alignment:
+
+| Matrix (B=16) | `k_bf16_gemm` | `k_bf16_gemm_b16_wide` |
+|---|---|---|
+| draft conv projection 1664 × K6656 | 0.322 ms (69 GB/s) | 0.097 ms (228 GB/s) |
+| candidate selector 256 × K6656 | 0.292 ms (12 GB/s) | 0.041 ms (83 GB/s) |
+
+With the weights 4 KB-aligned the same kernel reaches 268–272 GB/s (0.082 ms); at the
+checkpoint's 120-mod-128 offset every 128-byte window straddles two lines. Shifting the loads onto
+line boundaries with a column ring buffer helps only at B ≤ 8; at B=16 it gives 0.093 ms
+(238 GB/s), not enough for the extra complexity, so the kernel keeps the simple unaligned windows.
+
+At load the engine runs the new kernel and `k_bf16_gemm` on the real projections (first and last
+layer's conv projections and the selector, B = 16, 9 and 5: 15 cases) and requires every output bit
+to match; any mismatch keeps the stock kernel. The check takes about 0.2 s.
+
+```
+[Muse HW] line-coalesced bf16 draft projections: 15 shape x B cases bit-identical to stock -> ENABLED (198 ms)
+[Muse HW] decode plan: B=1 GEMVs stock k_muse_fq4_gemv_b1 (already one 128-byte line per row per load) | B<=16 FQ4 GEMMs GEMV-style tensor-op (coop) | DFlash-2 bf16 draft projections line-coalesced (B<=16)
+```
+
+Level-2 profile of the drafter, CLI, coding prompt, 256 tokens (same tokens both ways), ms per
+step (GB/s):
+
+| Draft section | `MUSE_WIDE_BF16=0` | `MUSE_WIDE_BF16=1` |
+|---|---|---|
+| attention, 5 layers | 3.39 (84) | 2.29 (125) |
+| FFN, 5 layers | 6.78 (168) | 5.58 (204) |
+| LM head + selector | 3.59 (163) | 3.28 (178) |
+| Draft (GPU) | 13.96 | 11.36 |
+| Step (wall) | 96.6 | 94.5 |
+
+End to end on the same build, `MUSE_WIDE_BF16` off against on (greedy, identical tokens in every
+run):
+
+| M5 Pro | Off | On |
+|---|---|---|
+| CLI decode, coding prompt, 256 tokens (2 runs each) | 36.8, 36.8 tok/s (draft 14.1–14.2 ms/step) | 37.8, 37.8 tok/s (draft 11.6–11.7 ms/step) |
+| `bench.py` daemon decode, 256 tokens (2 daemons each) | 46.4, 47.1 tok/s | 49.8, 49.4 tok/s |
+| `bench.py` prefill 2K / 6K, medians (2 daemons each) | 444–480 / 428–479 tok/s | 475–482 / 470–485 tok/s |
+| `--test-parity` 2K top-5 | 328, 1043, 200023, 200022, 43 | identical, same logits |
+
+The daemon gains more than the CLI (+6% against +2.7%) because its steps on this prompt accept
+more drafts (4.6 tokens per step against 3.5), so the drafter is a larger share of each emitted
+token. The prefill spread is run-to-run noise (the first daemon of the session was the slow one);
+the new kernel never runs in prefill. Greedy token IDs are identical to the unmodified upstream
+build with the knob on and off, with the profiler off and at level 2, and in `--no-dflash`;
+`--hw-profile m3-max` gives the same token IDs and `--test-parity` top-5 as the upstream build.
+In the daemon at level 2 the drafter drops from 14.4 to 11.5 ms per step.
+
+**Summary.** Muse decode on the M5 Pro is not held back by load coalescing: the B=1 GEMVs already
+read whole lines and run at 262–293 GB/s, and the B=16 coop GEMMs are limited by dequantisation
+and matmul issue rate, not by their 64-byte load windows. The one badly coalesced weight stream was
+the drafter's bf16 projections, now 3.3× faster, which takes 2.6 ms (19%) off the drafter and
+2–3% off a CLI step. What remains in a step is the B=16 verify (80 ms of 94), at 170–200 GB/s per
+section.
+
+## Nemotron decode: where a speculative step goes
+
+Nemotron Cascade-3 (52 layers: 23 Mamba-2, 23 MoE with 128 experts and top-6, 6 attention) decodes
+with EAGLE-3 and n-gram drafts. One speculative step drafts K tokens and verifies them in one B = K + 1
+forward pass, usually B = 2–5 and at most B = 8. The weights are oQ4e: 8-bit affine for the dense
+matrices (Mamba in/out projections, shared expert, attention, LM head), 4-bit affine for the routed
+experts, bf16 scale and bias per 64 weights.
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a breakdown to stderr when a CLI decode or a
+daemon request finishes. It is off by default; when off, each hook is one branch and the command
+buffers are unchanged.
+
+- Level 1: GPU time of every command buffer, bucketed as B=1 decode passes, draft passes and verify
+  passes by B (2..8), plus CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, and step
+  wall time.
+- Level 2: adds GPU timestamps at compute-encoder boundaries. Each decode-shaped pass is split into
+  one encoder per section (Mamba in_proj / conv / scan / gated norm / out_proj, MoE router + shared
+  expert, routed experts, attention q/k/v / core / o_proj, LM head). Weight bytes per section give
+  GB/s; for the routed experts the pass records each layer's expert IDs and counts the distinct
+  experts actually read.
+
+`FRANKENSTEIN_NEM_FORCE_SPEC=1` (CLI only) is a test hook: it takes the speculative step whenever the
+draft head can run, instead of letting measured step times choose between B=1 and speculative steps.
+With it, and `--sync-ane` so prefill does not depend on how many ANE models finished loading, greedy
+output is the same from run to run, which is what kernel A/B checks need. Without it the CLI output
+can change between runs of the same build.
+
+### Breakdown on M5 Pro, stock kernels
+
+Level 2, ms per forward pass (GB/s of weight streaming). B=1: 300-token greedy story prompt without
+drafting. B=3 and B=8: the 1,567-token refactoring prompt, greedy, forced speculation, 130 and 10
+passes. Same token stream in both columns of every later comparison.
+
+| Section | B=1 | B=3 | B=8 |
+|---|---|---|---|
+| GPU, whole pass | 15.2 | 21.1 | 33.0 |
+| Mamba in_proj (23 layers, 677 MB) | 3.23 (210) | 3.44 (197) | 4.29 (158) |
+| Mamba conv + scan + gated norm | 0.43 | 0.53 | 0.84 |
+| Mamba out_proj (269 MB) | 1.41 (191) | 1.58 (171) | 1.62 (166) |
+| MoE router + shared expert (519 MB) | 2.65 (196) | 2.85 (182) | 3.57 (146) |
+| MoE routed experts (distinct experts read) | 3.77 (775 MB, 205) | 8.88 (1,850 MB, 208) | 18.08 (3,919 MB, 217) |
+| Attention q/k/v + o_proj (149 MB) | 0.79 (188) | 0.87 (172) | 1.02 (146) |
+| Attention KV write + core | 0.19 | 0.53 | 0.99 |
+| LM head (374 MB) | 1.57 (238) | 1.69 (221) | 1.91 (196) |
+| Norms, embedding, argmax | 0.35 | 0.36 | 0.37 |
+
+The draft pass (EAGLE-3 head, 4-bit) takes 1.6–1.7 ms of GPU time. CPU encode is 0.6–0.7 ms per
+pass, submit and wake-up about 0.1 ms each, and the ANE is not used in decode (only in prefill).
+
+What the verify pass costs over a B=1 pass is almost all routed-expert bytes: at B=3 the dedup
+kernels read 2.4 times as many distinct experts (1,850 against 775 MB), which is 5.1 of the extra
+5.8 ms, at the same ~205–215 GB/s. The dense matrices cost the same at B ≤ 4 as at B=1 and only slow
+down at B = 6–8 (in_proj +1.1 ms at B=8). So the verify step is bandwidth-bound, and the lever is
+how fast weights stream, not arithmetic: every weight-streaming section ran at 150–240 GB/s.
+
+### Why the kernels stream at ~200 GB/s
+
+The stock GEMVs give each weight row 8 lanes, and each lane loads 4–8 bytes per group, so one SIMD
+group load instruction touches 32–64 contiguous bytes of a row. A microbenchmark (weights streamed
+from a pool much larger than the SLC; B=1, Mamba in_proj shape 10304 × 2688, 8-bit) shows that what
+matters is how many contiguous bytes of one row a load instruction covers, not how wide each lane's
+load is:
+
+| Lanes per row × bytes per lane | Contiguous bytes per row per load | GB/s |
+|---|---|---|
+| stock `gemv_4row` | 32–64 | 200–216 |
+| 4 × 16, 8 × 8, 16 × 4 | 64 | 217–225 |
+| 8 × 16, 16 × 8, 32 × 4 | 128 | 270–274 |
+| 16 × 16, 32 × 8 | 256 | 284–285 |
+| 32 × 16 | 512 | 291 |
+
+The same holds for the other shapes (q_proj 196 → 252 GB/s, LM head 229 → 281 GB/s). Simply giving
+a row 16 or 32 lanes, however, changes the per-lane partial sums and the reduction tree, which
+changes the FP32 rounding of most outputs (by up to a few ulp) and would flip near-tie tokens.
+
+### Line-coalesced kernels (`NEM_WIDE_GEMV`, `NEM_WIDE_MOE`)
+
+These kernels in `nemotron_kernels.metal` load whole 128-byte lines and then move the words across
+lanes, so that every lane still computes exactly what stock lane L computes: the same per-group
+terms, added in the same order, reduced by the same `sub8_sum` tree. Their outputs are bitwise
+equal to the stock kernels, so greedy output does not change.
+
+- `k_nem_w8_seg16_b{1..3}` (8-bit dense, B = 1–3): 16 lanes per row. Lanes 0–7 load group g and lanes
+  8–15 group g+1 (8 bytes each, one 128-byte line); one `simd_shuffle_down(8)` gives lanes 0–7 the
+  g+1 words.
+- `k_nem_w8_quad_b{1..8}` (8-bit dense, B = 4–8): 4 rows per SIMD group and every lane does
+  arithmetic. Each lane loads 16 bytes of its row's 128-byte line, and two index shuffles hand each
+  lane its stock-lane words for groups g and g+1.
+- `k_nem_moe_{fc1,fc2}_{decode,verify}_w4q` (4-bit routed experts; drop-ins for
+  `fc1_decode_fast` / `fc2_decode_split` at B=1 and the dedup `fc1_verify` / `fc2_verify` at B = 2–8,
+  same grids, 128 threads): a SIMD group owns 4 rows. Lane (q, L) loads row i's word of group 4s+q,
+  so each load instruction covers 128 bytes of one row, and a 4 × 4 transpose across the lane
+  quarters (three `simd_shuffle_xor`) gives lane (q, L) row q's words of groups 4s..4s+3.
+
+Two cases keep the stock kernel. For M ≥ 8192 (Mamba in_proj, LM head) at B ≥ 6, the stock NR=2
+kernels `gemv2_b6..8` round differently from every other GEMV path (up to a few ulp, on a third of
+the outputs of in_proj at B=6), so seg16 and quad cannot reproduce them bit for bit; the opt-in
+`NEM_WIDE_LARGE_B` kernels below do. Weights must be 4-byte aligned for the 8-bit kernels
+(all of this checkpoint's are) and 2-byte aligned for the routed experts, which some shards place at
+2 mod 4: 4-byte loads at such addresses return wrong data on the GPU, so the expert kernels load
+pairs of `ushort`.
+
+At startup, after the weights and the EAGLE-3 head are loaded, the engine runs every planned dense
+kernel and B (1–8) against the stock kernel on real weights of each shape (Mamba, shared expert,
+attention, LM head, the EAGLE-3 head's 8-bit matrices; 58–66 cases) and the routed-expert kernels on
+layer 1's experts (B=1 decode, B = 2–8 verify with tile counts 1 to B; 16 cases), and requires bitwise
+equality. A mismatch disables that kernel family for the whole run. The check takes 0.45–0.7 s.
+
+```
+[Nemotron HW] wide GEMV self-test: 66 shape x B cases bit-identical to stock
+[Nemotron HW] wide MoE self-test: 16 kernel x B cases bit-identical to stock
+[Nemotron HW] wide-kernel self-test took 457 ms
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6) | 4-bit routed experts line-coalesced (decode B=1, verify B=2-8) | tensor ops: none used (hw has them)
+```
+
+Microbenchmark, weights streamed from DRAM, ms (GB/s):
+
+| Matrix | B | Stock | Line-coalesced |
+|---|---|---|---|
+| Mamba in_proj 10304 × 2688 | 1 / 3 / 5 | 0.137 (215) / 0.145 (204) / 0.148 (199) | 0.109 (271) / 0.114 (258) / 0.124 (238) |
+| Mamba out_proj 2688 × 4096 | 1 / 3 / 5 / 8 | 0.063 (187) / 0.063 (185) / 0.064 (184) / 0.065 (181) | 0.048 (245) / 0.054 (219) / 0.056 (208) / 0.064 (184) |
+| Shared expert up 3712 × 2688 | 1 | 0.051 (206) | 0.043 (248) |
+| attention k/v 512 × 2688 | 1 / 3 | 0.0150 (49) / 0.0155 (47) | 0.0089 (82) / 0.0132 (55) |
+| LM head 131072 × 2688 | 1 / 3 / 5 | 1.632 (229) / 1.642 (228) / 1.670 (224) | 1.330 (281) / 1.365 (274) / 1.388 (270) |
+| 4-bit expert rows, 16 × (1856 × 2688) | 1 / 3 | 0.196 (229) / 0.212 (212) | 0.158 (283) / 0.173 (259) |
+
+The last row is 16 experts' fc1 rows laid out back to back, the shape of the B=1 routed-expert
+dispatch. At B=8 (each expert seeing several tokens) the 4-bit kernels are compute-bound and both
+reach only 100–134 GB/s. For M ≥ 8192 at B = 6–8 the quad kernel would be much faster than the
+stock NR=2 kernel (LM head at B=7: 2.48 → 1.53 ms; in_proj at B=7: 0.27 → 0.14 ms), but its sums
+differ from it in the last bit on many rows, so it is not used there. See "Large matrices at B = 6–8"
+below for rounding-compatible kernels.
+
+### Result: the same token stream, before and after
+
+Level 2, same prompts and runs as the breakdown above (knobs off against on, identical output), ms
+per pass (GB/s):
+
+| Section | B=1 off → on | B=3 off → on | B=8 off → on |
+|---|---|---|---|
+| GPU, whole pass | 15.22 → 13.24 | 21.06 → 17.93 | 32.97 → 29.52 |
+| Mamba in_proj | 3.23 → 2.68 (253) | 3.44 → 2.76 (245) | 4.29 → 4.29 (stock) |
+| Mamba out_proj | 1.41 → 1.21 (223) | 1.58 → 1.30 (207) | 1.62 → 1.57 |
+| MoE router + shared expert | 2.65 → 2.34 (222) | 2.85 → 2.68 | 3.57 → 3.50 |
+| MoE routed experts | 3.77 → 3.09 (251) | 8.88 → 7.25 (255) | 18.08 → 14.80 (265) |
+| Attention q/k/v + o_proj | 0.79 → 0.70 | 0.87 → 0.74 | 1.02 → 0.97 |
+| LM head | 1.57 → 1.39 (270) | 1.69 → 1.42 (263) | 1.91 → 1.91 (stock) |
+| Step wall time (B=1 / speculative) | 16.0 → 14.1 | 24.5 → 21.3 | |
+
+B=1 passes are 13% shorter and B=3 verify passes 15% shorter. The verify pass is still mostly
+routed-expert bytes (7.2 of 17.9 ms at B=3), now at 255 GB/s of the ~290 GB/s the machine sustains.
+
+### Metal 4 tensor ops: not used for Nemotron
+
+Muse's GEMV-style tensor-op kernel (`fq4_gemm_b16_coop`, `matmul2d` on cooperative tensors) is the
+fastest tensor-op design found on this machine. Run on Nemotron-like shapes at B = 2–16 (4-bit FQ4
+weights), it reaches:
+
+| Shape | Tensor-op coop, B = 2–16, GB/s | Line-coalesced SIMT, B = 1–5, GB/s |
+|---|---|---|
+| in_proj-like (10304 rows) | 193–209 | 238–271 |
+| LM head-like (131072 rows) | 211–263 | 270–281 |
+| out_proj-like (2688 rows) | 103–191 | 208–245 |
+
+It does not beat the exact SIMT kernels at any B up to 5. Nemotron's verify passes are B = 2–5 almost
+always, the routed experts (the largest section) see 1–3 tokens per expert even at B=8, and
+everything is bandwidth-bound, so tensor ops have nothing to gain where it matters. They would also
+change numerics: `matmul2d` needs half operands, and the dequantised 8-bit affine weights (an 8-bit
+code times a bf16 scale plus a bf16 bias, exact in FP32) would be rounded to 11 significant bits, so
+near-tie tokens would flip. The one place they could have helped is in_proj and the LM head at
+B = 6–8 (stock 150–200 GB/s), at the cost of bit-identical output; `NEM_WIDE_LARGE_B` now covers
+those cases exactly. So
+there is no Nemotron tensor-op metallib, and the READY packet keeps `"tensor_ops":false`, which is
+now what the engine does.
+
+### End-to-end
+
+M5 Pro 64 GB, `m5-pro` profile, upstream build (ec2bc61) against this one, same prompts, idle GPU,
+runs serialised under one lock. tok/s, mean of 2 runs.
+
+CLI (`run.sh nemotron`, default adaptive drafting; temp 0 unless noted):
+
+| Run | Before | After | Verify ms/step before → after |
+|---|---|---|---|
+| B=1 decode, no drafting (story, 300 tokens) | 67.6 | 79.6 (+18%) | |
+| Refactor prompt, temp 0 (400 tokens) | 97.9 | 98.1 * | 21.9 → 18.7 |
+| Refactor prompt, temp 1 | 66.6 | 82.2 * | 19.3 → 17.1 |
+| Math, temp 0 | 94.1 | 106.0 (+13%) | 21.4 → 18.8 |
+| Story, temp 0 | 68.6 | 78.6 (+15%) | 18.7 → 16.1 |
+| 5K-token context, decode | 64.8 | 75.2 (+16%) | 19.9 → 16.8 |
+| 16K-token context, decode (64 tokens) | 65.6 | 76.6 (+17%) | 21.5 → 18.3 |
+
+\* Without `FRANKENSTEIN_NEM_FORCE_SPEC`, the CLI picks B=1 or speculative steps from measured step
+times, and prefill output depends on how many ANE models finished loading in the background, so a
+run's token stream (and draft acceptance) can differ between builds and between runs. The refactor
+runs above accepted 2.02 instead of 2.32 tokens per step after the change for that reason. With
+forced speculation and `--sync-ane`, which fix the token stream, the refactor prompt goes from 85.7
+to 99.1 tok/s (temp 0) and 78.5 to 90.7 (temp 1), math from 94.3 to 105.6, story from 67.0 to 76.5
+and the 5K context from 60.7 to 70.2, about +15% each.
+
+Daemon (`scripts/bench.py --model nemotron --long 16k --decode-tokens 256`, 2 runs each):
+
+| | Before | After |
+|---|---|---|
+| Prefill, 2K tokens | 775 | 776 |
+| Prefill, 16K tokens | 713 | 713 |
+| Decode (256 tokens, greedy) | 86.9 | 98.5 (+13%) |
+
+Prefill does not use these kernels and is unchanged. The startup self-test adds 0.45–0.7 s to model
+load.
+
+### Correctness
+
+The kernels are bit-identical to the stock ones, so the greedy token stream is the same, which was
+checked on the generated token IDs:
+
+- Every CLI suite prompt (refactor temp 0 and temp 1, math, story, 5K context) with forced
+  speculation and `--sync-ane`: knobs off and on give identical IDs. Off against off is also
+  identical, so the comparison is meaningful. The same holds at `--eagle-k 7` (B=8 verify passes),
+  and with the profiler on.
+- B=1 decode (no drafting): identical to the upstream build.
+- `--hw-profile m3-max` (knobs off): byte-identical token IDs to the upstream build for B=1 and the
+  refactor prompt, and its decode plan line reads stock kernels.
+
+### Large matrices at B = 6–8 (`NEM_WIDE_LARGE_B`)
+
+Profile knob, on for `m5-pro` and off for `m3-max` and derived profiles (env
+`FRANKENSTEIN_NEM_WIDE_LARGE_B=0|1`), forced off when `NEM_WIDE_GEMV` is off. It moves Mamba in_proj (10304 rows) and the LM head (131072 rows) at
+B = 6–8 from the stock NR=2 kernels to `k_nem_w8_quadx_b{6,7,8}`.
+
+**Why the stock kernels round differently.** Emulating the stock outputs on the CPU shows that every
+8-bit GEMV path computes the same per-lane terms, two dots per 64-weight group, `d0 = dot(w[0..3],
+x[0..3])` and `d1 = dot(w[4..7], x[4..7])`, each an fma chain over x, y, z, w; they differ only in how
+the two dots go into the accumulator. All other paths add `(acc + d0) + d1`. In `gemv2_b6..8` the
+compiler, under fast math and with 12–16 accumulators per lane, adds `acc + (d0 + d1)` for some tokens:
+tokens 0 and 3 at B=6, every token at B=7, tokens 0 and 4 at B=8. The rest is identical, including the
+`sub8_sum` reduction. (The same register pressure makes those kernels slow, 110–160 GB/s.)
+
+**quadx** keeps the quad layout (whole 128-byte lines per load) and writes the dots and that per-token
+order out explicitly, with `#pragma clang fp reassociate(off)` on those statements, so its outputs are
+bitwise equal to `gemv2_b6..8`. Without the pragma the compiler rewrites `acc + (d0 + d1)` to
+`(acc + d0) + d1` and the outputs match quad instead. It also reads each token's 8 halves of a group
+with one 16-byte load instead of two 8-byte loads; at B = 6–8 these kernels are issue-bound, and that
+is 5–12% faster.
+
+Microbenchmark, weights streamed from DRAM, ms (bit-identical to stock in every case):
+
+| Matrix | B=6 stock → quadx | B=7 | B=8 |
+|---|---|---|---|
+| Mamba in_proj 10304 × 2688 | 0.186 → 0.117 | 0.264 → 0.124 | 0.187 → 0.131 |
+| LM head 131072 × 2688 | 1.86 → 1.35 | 2.47 → 1.46 | 1.95 → 1.61 |
+
+At load the engine compares quadx with the stock kernels on real weights (in_proj, LM head; B = 6–8;
+FP32 outputs). Bit-identical results are logged as such. Because the order reproduced here is
+what this Metal compiler chose for the stock kernels, a different toolchain may differ; then every
+output must be within a relative error of 1e-4 (|quadx − stock| / max(|stock|, RMS of that token's
+outputs); reordering gives ~1e-6, a broken kernel ~1) or the knob is turned off, and the plan line
+says "NOT bit-identical" with the measured error:
+
+```
+[Nemotron HW] NEM_WIDE_LARGE_B self-test: 6 shape x B cases bit-identical to stock (16 ms)
+[Nemotron HW] decode plan: 8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 at B>=6 quadx, bit-identical) | ...
+```
+
+**Per pass.** Level 2, refactor prompt, forced speculation, `--eagle-k 7` (164 B=8 passes), ms:
+in_proj 4.28 → 3.30, LM head 1.89 → 1.56, whole B=8 pass 28.56 → 27.22. Over the suite below the
+saving is 1.2–1.4 ms per B=8 pass, 1.1–1.7 ms per B=6 pass and 3.7–3.9 ms per B=7 pass (the slowest
+stock kernel).
+
+**End to end.** M5 Pro, `m5-pro` profile, knob off against on, temp 0, 400 tokens, `--sync-ane`,
+forced speculation (`FRANKENSTEIN_NEM_FORCE_SPEC=1`, so both arms produce the same token stream), mean
+of 2 runs, tok/s:
+
+| Prompt | `--eagle-k 7` (B=8 almost every step) | default K: B ≥ 6 passes / steps | default K |
+|---|---|---|---|
+| refactor (1,567 tokens) | 71.0 → 74.1 (+4.2%) | 14 / 199 | 99.7 → 100.3 (+0.7%) |
+| math | 85.3 → 88.9 (+4.2%) | 18 / 184 | 105.4 → 106.2 (+0.8%) |
+| story | 45.2 → 47.1 (+4.1%) | 1 / 293 | 76.9 → 77.0 |
+| 2K context | 45.6 → 47.5 (+4.3%) | 3 / 277 | 78.4 → 78.2 |
+| 5K context | 43.0 → 44.7 (+4.0%) | 7 / 298 | 72.1 → 72.0 |
+| 16K context | 41.1 → 42.8 (+4.3%) | 9 / 288 | 72.7 → 72.8 |
+
+Token IDs were identical with the knob off and on in all 24 runs.
+
+How often B = 6–8 happens in normal use (CLI, adaptive drafting, no forced speculation, 4 runs per
+prompt): only n-gram drafts reach K = 5–7, since EAGLE-3's adaptive K stays at 1–3. B ≥ 6 was 7.6% of
+verify passes on the refactor prompt, 8.9% on math, 1.2–1.3% on the 2K and 5K contexts, 6.1% on the
+16K context (1.6% of all passes, most of its steps are B=1) and 0 on the story. Decode speed in that
+mode: refactor 98.7 → 99.3, math 105.7 → 106.4, 16K context 72.3 → 73.6 tok/s, the others within
+±0.5% (run-to-run noise in this mode is larger than that).
+
+**What a non-exact kernel would have done.** To see how much the bit-exactness matters, the same suite
+was run with plain quad in place of quadx (a local build, not committed; its self-test reports `NOT
+bit-identical: max rel err 1.4e-06`, 44.5% of the large-matrix outputs differ by a few ulp), compared
+with stock, greedy, with `FRANKENSTEIN_NEM_TRACE_TOP2` giving the stock run's top-2 logits at the point
+where the outputs part:
+
+| Prompt | K | First differing token | Same of first 400 | Stock top-2 gap there (logits) | Stock vs B=1 decode, first difference |
+|---|---|---|---|---|---|
+| refactor | 7 | 30 | 35 | 0.004 | 30 |
+| refactor | default | none | 400 | | none |
+| math | 7 | 90 | 103 | 0.013 | 199 |
+| math | default | none | 400 | | 90 |
+| story | 7 | 128 | 132 | 0.050 | 109 |
+| story | default | 128 | 130 | 0.084 | 109 |
+| 2K context | 7 | 15 | 43 | 0.093 | 15 |
+| 2K context | default | 283 | 283 | 0.230 | 229 |
+| 5K context | 7 | 45 | 48 | 0.012 | 45 |
+| 5K context | default | 41 | 42 | 0.129 | 41 |
+| 16K context | 7 | 305 | 306 | 0.351 | 14 |
+| 16K context | default | 197 | 197 | 0.196 | 14 |
+
+- Every flip was at a near-tie: a stock top-2 gap of 0.004–0.35 logits, where the median gap over all
+  tokens is 3.4–13.8 and only 1–7 of the 400 tokens per run have a gap under 0.05. After the first
+  different token the texts continue independently (the "same of first 400" column counts positional
+  matches, so it collapses after a divergence), but both read fine: different word choices ("tempfile"
+  imported or not, "($D$): 405 km" against ": $D = 405$ km", "of ships that passed" against "in a steady,
+  disciplined hand"), same structure, no garbage.
+- Rounding changes in B = 6–8 passes also shift the Mamba state and KV the pass writes, so a later
+  B = 2–3 pass can flip (the default-K story, 2K, 5K and 16K rows).
+- Greedy verification accepts a draft only if it equals the target's argmax for that row, and every
+  emitted token is a target argmax (accepted draft or bonus). A different rounding therefore cannot
+  make the engine accept a "wrong" draft: it can only change which of two near-tied tokens is the
+  argmax, and acceptance follows from that. Output changes are near-tie flips, not acceptance errors.
+- The stock engine already has this property: its greedy output depends on the drafting
+  configuration, because the same position computed at B=1 and at B = 6–8 rounds differently (last
+  column: stock at `--eagle-k 7` or default K against stock B=1 decode parts within 14–229 tokens on
+  most prompts).
+
+**`m5-pro`: on.** On this toolchain quadx is bit-identical to the stock kernels, so
+it changes nothing but speed, which is the same standard `NEM_WIDE_GEMV` was enabled under, and the
+startup check keeps that honest (on a toolchain where it stops being exact the knob still only runs
+within 1e-4 and the plan line says so; set the knob off if exact output across builds matters more
+than ~1 ms per B = 6–8 pass). The gain is small in normal use (+0.5–1.7% on the copy-heavy, math and
+long-context prompts, nothing on prose) and +4% when every step verifies 8 tokens.
+
+Not changed: at B = 8 the routed-expert kernels run at 262–265 GB/s inside a real verify pass (each
+distinct expert sees 1–2 tokens on average), close to the ~290 GB/s the machine sustains, so there is
+little left there. The 100–134 GB/s figure above is a microbenchmark with several tokens per expert.
+The mid-sized dense matrices at B = 6–8 (shared expert, out_proj, attention; about 6 ms of a B=8 pass)
+are issue-bound in quad as well; the 16-byte x load changed quad by −4% to +7% on the shared-expert shape and
+was not carried over.
+
+## Qwen4 decode: where a speculative step goes
+
+Qwen4 decodes with its MTP head: the CLI drafts a fixed K = 3 tokens (`QWEN_MTP_K`) and verifies
+them in one B = 4 forward pass; the daemon's adaptive controller picks the route and K from measured
+step times, which in practice is also mostly B = 4. The dense matrices (DeltaNet and QSA projections,
+PLE) are MXFP4, the hyper-connection mixers are re-quantized to Q8 at load, the LM head to Q4
+(`--fast-q4`), and the routed experts are MXFP4.
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1|2` works as for Nemotron (CLI and daemon; one branch per hook when
+off). Level 1 times every MTP draft pass and every forward pass by B, with CPU encode, submit and
+wake-up. Level 2 splits each decode-shaped forward pass into one encoder per section (HC norm / down
+/ up, PLE, DeltaNet projections / recurrent step / out_proj, QSA projections / attention / o_proj,
+router, MoE gate+up, MoE down, LM head) and prints MB and GB/s per section; the MoE sections count the
+distinct experts each layer actually read. Level 2 adds encoder breaks, so its totals run about 2 ms
+slow.
+
+`FRANKENSTEIN_QWEN_FORCE_K=k` (daemon) makes the adaptive controller always draft k tokens, so a
+before/after comparison runs the same verify batch sizes.
+
+### Breakdown on M5 Pro, stock kernels
+
+Level 2, 60-token prompt, 256 greedy tokens, 86 B = 4 verify passes (21.2 distinct experts per
+layer). ms per pass (GB/s of weight streaming):
+
+| Section | Stock | `QWEN_ALU_GEMV` |
+|---|---|---|
+| GPU, whole pass (level 2) | 21.3 | 19.1 |
+| GPU, whole pass (level 1, no section breaks) | 18.7 | 16.6 |
+| HC norm (81×) | 0.47 | 0.48 |
+| HC down + inject, Q8 (186 MB) | 1.08 (171) | 1.08 (172) |
+| HC up + mix, Q8 (181 MB) | 1.08 (166) | 1.09 (166) |
+| DeltaNet qkv/z/a/b, MXFP4 (405 MB) | 3.19 (127) | 2.18 (186) |
+| DeltaNet recurrent step | 1.04 | 1.01 |
+| DeltaNet out_proj + HC inject (134 MB) | 1.22 (110) | 1.16 (115) |
+| QSA q/k/v/idx (107 MB) | 0.85 (126) | 0.50 (216) |
+| QSA attention | 0.31 | 0.31 |
+| QSA o_proj + HC inject (45 MB) | 0.40 (111) | 0.41 (110) |
+| MoE router + dedup (42 MB) | 0.62 (68) | 0.63 (67) |
+| MoE gate+up (943 MB) | 4.54 (208) | 4.55 (208) |
+| MoE down (472 MB) | 2.54 (186) | 2.56 (185) |
+| LM head, Q4 (286 MB) | 1.70 (168) | 0.97 (295) |
+
+The MTP draft pass takes 2.4 ms (bf16 MTP layer plus a 49K-row Q4 shortlist head); encode, submit
+and wake-up add about 0.5 ms to a 21.6 ms step. So the step is GPU-bound, and every weight-streaming section ran well under the
+~290 GB/s the M5 Pro reaches.
+
+### Why the dense GEMVs streamed at 110–170 GB/s
+
+Not because of coalescing: the stock `k_mxfp4_gemv_b` gives each row a SIMD group whose 32 lanes
+load consecutive 16-byte blocks, so one load instruction already covers 512 contiguous bytes. What
+limits it is the dequantization: every weight byte goes through the 256-entry RG16F lookup texture
+(16 texture reads per 32 weights), and each row re-reads its 256 bytes of activations per block. A
+microbenchmark with weights streamed from a 1.2 GB pool, outputs bit-compared to the stock kernel
+(the ALU kernels run at the same speed with the weights mmapped from the safetensors file; the stock
+one is 5% slower there):
+
+| Shape (rows × K) | Stock | 4 rows/SG, texture decode | 4 rows/SG, ALU decode, B=4 | same, B=1 kernel |
+|---|---|---|---|---|
+| 8192 × 2048 (DeltaNet qkv, QSA q) | 133 | 126 | 236 | 252 |
+| 4096 × 2048 (DeltaNet z) | 127 | | 189 | 210 |
+| 2048 × 4096 (out_proj, o_proj) | 125 | | 171 | 191 |
+| 640 × 2048 (QSA idx) | 94 | | 85 | 94 |
+| 248,320 × 2048 Q4 (LM head) | 151 | | 282–290 | 297 |
+
+More rows per SIMD group with the texture decode do not help (126), so the texture units are the
+limit; decoding the nibbles with ALU ops does. Eight rows per SIMD group (204–223), a sign/exponent
+bit-trick decode (185) and a threadgroup-memory table (231) were no better than 4 rows with a
+16-entry constant table.
+
+### ALU-dequant kernels (`QWEN_ALU_GEMV`)
+
+`k_mxfp4_gemv_b_r4_b{1,2,4}`, `k_mxfp4_gemv_hc_inject_b_r4_*`, `k_mxfp4_gemv_conv_silu_b_r4_*` and
+`k_q4_gemv_b_r4_*` in `qwen4_kernels.metal` replace the stock B ≤ 4 kernels at every dispatch site
+(decode, MTP verify and draft refresh, multi-slot decode, the `--profile` microbenchmark). Each SIMD
+group computes 4 rows, so one load of a 32-weight activation block serves 4 weight rows; nibbles are
+decoded to the same half values the texture holds; the B = 1 and B = 2 variants carry only the half /
+half2 lanes they need (B = 3 uses the B = 4 kernel). Each lane still visits the same blocks of a row in
+the same order, with the same half fma chain, float accumulation and `simd_sum`, so the outputs are
+bitwise identical to the stock kernels.
+
+At load the engine runs every kernel × B = 1..4 on this model's real weights (DeltaNet and QSA
+projections, PLE, conv state with and without per-token state writes, HC inject, both LM heads)
+against the stock kernel and compares the outputs bit for bit; any difference disables the family
+for the run. This takes about 40 ms. The log shows the result and the plan:
+
+    [Qwen4 HW] ALU GEMV self-test: 56 kernel x B cases bit-identical to stock (36 ms)
+    [Qwen4 HW] decode plan: 4-bit dense GEMVs + LM head ALU-dequant 4-row (B=1..4) | MoE experts, HC mixers, router: stock
+
+B = 5..8 (`forwardBatchSpec8`, the daemon's copy route) keeps the stock `*_b16` kernels; it ran for
+1–2 steps per 256-token daemon request.
+
+Not changed, after trying:
+
+- MoE gate+up and down (`k_moe_*_dedup`, realistic expert overlap): the stock kernels stream at
+  210–290 GB/s in isolation (185–210 GB/s in the pass). ALU decode (float bit-trick for single-token
+  experts, constant table for multi-token ones) and 2 or 4 rows per SIMD group were all slower
+  (107–250 GB/s).
+- HC down / up (Q8, 2.2 MB per call, 81 calls each): ~200 GB/s in isolation already; 2–8 rows per
+  threadgroup or 2–8 columns per SIMD group sharing the activation loads gave no gain (each call is
+  about 11 µs, mostly launch and tail).
+- out_proj / o_proj (2048 × 4096 + HC inject) gain 37–53 % in isolation but almost nothing in the pass
+  (1.22 → 1.16 ms for 30 calls). Weight placement is not the cause (mmapped and Metal-allocated weights
+  stream alike), so this is left open.
+
+### End-to-end
+
+M5 Pro 64 GB, `m5-pro` profile, upstream f5148d5 against this build, runs serialized under one lock.
+
+| Run | Before | `QWEN_ALU_GEMV=0` | After |
+|---|---|---|---|
+| CLI, 60-token prompt, 256 tokens, MTP K=3: tok/s | 135.7 | 133.5 | 146.3 (+8–10%) |
+| CLI, same: verify ms per step | 18.68 | 18.71 | 16.52 |
+| CLI, 2,055-token prompt, 256 tokens: tok/s (same token stream) | 107.6 | 107.6–107.8 | 117.4–120.3 (+9–12%) |
+| CLI, same: verify ms per step | 20.74 | 20.73–20.75 | 18.61–18.65 |
+| Daemon (`bench.py --long 6144 --decode-tokens 256`), decode, forced K=3 | | 139.3 | 155.1 (+11%) |
+| Daemon, decode, adaptive K | 136.2 | 136.3–136.7 | 137.6–141.0 |
+| Daemon, prefill 2K / 6K tokens | 888 / 810 | 887–896 / 809–811 | 896 / 810–811 |
+| Multi-slot S = 2 fused decode (`--test-multislot`), aggregate tok/s | | 122.8 | 148.9 |
+
+With adaptive K the daemon gains less than its per-step time suggests (19.4 against 21.7 ms wall per
+step in the profiled run) because the chosen K and with it the accepted tokens per step change
+between runs (2.74 against 2.97 in that pair). Prefill does not use these kernels.
+
+### Correctness
+
+- 60-token prompt, 256 tokens (CLI, deterministic run to run): identical token IDs for upstream,
+  knob off, knob on, profiler levels 1 and 2, and `--hw-profile m3-max` on both builds (whose plan
+  line reads stock kernels).
+- `--test-multislot`: every parity line EXACT, knob on and off.
+- 2,055-token prompt: the CLI output is not deterministic run to run, already on the upstream build
+  (cause not investigated): 3 of 4 upstream runs gave one stream, one diverged at token 57; knob off
+  gave that stream in 2 of 2 runs and knob on in 3 of 4 (the fourth also diverged at token 57). With
+  `FRANKENSTEIN_QWEN_ANE=0` two upstream runs already differ from each other.
+
 ## End-to-end results (M5 Pro, 64 GB)
 
 ### Against upstream `78fe8ad` (two-step daemon pipeline)
@@ -590,6 +1225,7 @@ calibration (built-in or derived), one knob group at a time, coarse first:
 | Muse tensor-op GEMMs (only on chips that have them) | toggle | toggle |
 | Muse tensor-op prefill attention (only on chips that have tensor ops) | toggle | toggle |
 | Muse decode B ≤ 16 GEMMs (when tensor-op GEMMs are on) | – | GEMV-style + split-K, split-K only, stock tensor-op |
+| Muse line-coalesced bf16 draft projections (`MUSE_WIDE_BF16`) | – | toggle |
 | Muse AMX split (FFN / o_proj / two-step FFN channels) | off, or 3072/2560/3072 if the baseline has AMX off | off, 2S-only 3072, 3072/2560/3072, 4608/2560/6144 |
 | AMX worker threads (when AMX is on) | – | first CPU cluster, all big cores, profile value |
 | Muse two-step B=1024 daemon prefill | toggle | toggle |

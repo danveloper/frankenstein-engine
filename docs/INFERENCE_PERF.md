@@ -208,3 +208,15 @@ Muse restored all 4,645 cached tokens on both builds. On this newer upstream, th
 token on both builds. The live and restored sequences were identical across builds,
 and the synchronous upstream writer and background writer produced byte-identical
 175,127,196-byte snapshots for the same prompt.
+
+## Merge retest on upstream `6980030`
+
+On M5 Max, the Qwen4 exact-repeat test reused all 5,796 prompt tokens and
+matched all 96 generated tokens. The divergent-prefill cancellation check
+passed with ALU GEMV enabled and disabled. The Q4 fused two-slot check reported
+the same slot 1 divergence on clean upstream and the merged build with either
+setting.
+
+With the upstream Muse startup restore fix from PR #8, the background writer
+saved a 175,127,196-byte snapshot. Restart reused all 4,645 cached prompt tokens
+and matched all 32 continuation tokens from both the live daemon and a cold run.
