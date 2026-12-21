@@ -1265,6 +1265,7 @@ public:
     id<MTLComputePipelineState> pQsaPrepKvOnlyB, pQsaPrepQFromAneB;
     id<MTLComputePipelineState> pQsaIdxQChunk, pQsaIdxKTailChunk, pZeroU32;
     id<MTLComputePipelineState> pQsaIdxScoreHistSb16, pQsaIdxTop512CollectSb, pQsaAttendSparseChunk;
+    id<MTLComputePipelineState> pQsaIdxScoreHistSg = nil, pQsaIdxTop512CollectU16Sb = nil, pQsaAttendSparseChunkGqa8 = nil;
     id<MTLComputePipelineState> pMoeRouteCountChunk, pMoePrefixSumChunk, pMoeGatherBucketsChunk;
     id<MTLComputePipelineState> pMoeGateUpChunk, pMoeSharedGateUpChunk, pMoeDownChunk, pMoeSharedDownChunk;
     id<MTLComputePipelineState> pMoeCombineHcInjChunk, pF32ToF16Chunk, pAneUnpackShChunk, pSwigluF32ToF16;
@@ -1621,6 +1622,7 @@ public:
 
     // Section 18: Chunked Multi-Fabric Prefill Buffers (default chunkSize = 256, max 512!)
     static constexpr uint32_t IDX_SB = 16;
+    uint32_t idxSb = 128;
     uint32_t chunkSize = 256;
     id<MTLBuffer> bChTokIds, bChHyper, bChHyperNormF32, bChHyperNormF16, bChHcMid, bChInjW, bChMixed;
     id<MTLBuffer> bChQkv, bChZ, bChA, bChB, bChDnRaw, bChCoreOut;
@@ -1774,6 +1776,9 @@ public:
         pQsaIdxScoreHistSb16   = mk(@"k_qsa_idx_score_hist_sb16");
         pQsaIdxTop512CollectSb = mk(@"k_qsa_idx_top512_collect_sb");
         pQsaAttendSparseChunk  = mk(@"k_qsa_attend_sparse_chunk");
+        pQsaIdxScoreHistSg         = mk(@"k_qsa_idx_score_hist_sg");
+        pQsaIdxTop512CollectU16Sb  = mk(@"k_qsa_idx_top512_collect_u16_sb");
+        pQsaAttendSparseChunkGqa8  = mk(@"k_qsa_attend_sparse_chunk_gqa8");
         pMoeRouteCountChunk    = mk(@"k_moe_route_count_chunk");
         pMoePrefixSumChunk     = mk(@"k_moe_prefix_sum_chunk");
         pMoeGatherBucketsChunk = mk(@"k_moe_gather_buckets_chunk");
@@ -2160,9 +2165,10 @@ public:
         if (daemonMode) {
             std::cout << "BOOT 35 KV_ALLOCATED " << std::fixed << std::setprecision(2) << kvAllocGiB << "GiB\n" << std::flush;
         }
-        bIdxScores = mkPriv((size_t)IDX_SB * maxGroups * 4);
-        bIdxHist   = mkPriv((size_t)IDX_SB * 2048 * 4);
-        bIdxMeta   = mkPriv((size_t)IDX_SB * 4 * 4);
+        idxSb      = (maxGroups <= 65536u) ? 128u : 64u;
+        bIdxScores = mkPriv(std::max<size_t>((size_t)idxSb * maxGroups * 2, (size_t)IDX_SB * maxGroups * 4));
+        bIdxHist   = mkPriv((size_t)idxSb * 2048 * 4);
+        bIdxMeta   = mkPriv((size_t)idxSb * 4 * 4);
         bSelGroups = mkPriv((size_t)chunkSize * 512 * 4);
 
         // Section 19: Live 4-Tree M3 Hardware RT-Core 1M QSA Indexer scratch & orthogonal LSH projections!
@@ -5685,10 +5691,10 @@ public:
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
 
-        // 2. If past 2,048 tokens, run 16-query coalesced exact QSA Top-512 indexer selection (OVERLAPS ANE qsaQ!)
+        // 2. If past 2,048 tokens, run 64/128-query Apple9 simdgroup_half8x8 exact QSA Top-512 indexer selection (OVERLAPS ANE qsaQ!)
         if (((basePos + T) >> 2u) > 512u) {
-            for (uint32_t tOff = 0; tOff < T; tOff += IDX_SB) {
-                uint32_t sbLen = std::min<uint32_t>(IDX_SB, T - tOff);
+            for (uint32_t tOff = 0; tOff < T; tOff += idxSb) {
+                uint32_t sbLen = std::min<uint32_t>(idxSb, T - tOff);
                 uint32_t sbMaxG = (basePos + tOff + sbLen) >> 2u;
                 if (sbMaxG <= 512u) continue;
                 uint32_t nHist = sbLen * 2048u;
@@ -5699,14 +5705,14 @@ public:
                 memBarrier(enc);
 
                 QsaIdxSbParams sp = { basePos + 1u + tOff, maxGroups, tOff, sbLen };
-                [enc setComputePipelineState:pQsaIdxScoreHistSb16];
+                [enc setComputePipelineState:pQsaIdxScoreHistSg];
                 [enc setBuffer:bChQsaIdxQ offset:0 atIndex:0];
                 [enc setBuffer:compKQ offset:0 atIndex:1];
                 [enc setBuffer:compKS offset:0 atIndex:2];
                 [enc setBuffer:bIdxScores offset:0 atIndex:3];
                 [enc setBuffer:bIdxHist offset:0 atIndex:4];
                 [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 memBarrier(enc);
 
                 [enc setComputePipelineState:pQsaIdxTop512Thresh];
@@ -5715,7 +5721,7 @@ public:
                 [enc dispatchThreadgroups:MTLSizeMake(sbLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
 
-                [enc setComputePipelineState:pQsaIdxTop512CollectSb];
+                [enc setComputePipelineState:pQsaIdxTop512CollectU16Sb];
                 [enc setBuffer:bIdxScores offset:0 atIndex:0];
                 [enc setBuffer:bIdxMeta offset:0 atIndex:1];
                 [enc setBuffer:bSelGroups offset:0 atIndex:2];
@@ -5746,9 +5752,9 @@ public:
             memBarrier(enc);
         }
 
-        // 3. O(1) Sparse FlashAttention over all T tokens -> row-major half bChCoreOut[T, 4096]!
+        // 3. O(1) Fused GQA-8 Sparse FlashAttention (8x less KV DRAM!) -> row-major half bChCoreOut[T, 4096]!
         QsaAttnSparseParams ap = { basePos + 1u, maxSeq, 2048u, T, kvQuant, 0u };
-        [enc setComputePipelineState:pQsaAttendSparseChunk];
+        [enc setComputePipelineState:pQsaAttendSparseChunkGqa8];
         [enc setBuffer:bChQsaQ offset:0 atIndex:0];
         [enc setBuffer:bChQsaGate offset:0 atIndex:1];
         [enc setBuffer:kQ offset:0 atIndex:2];
@@ -5758,7 +5764,7 @@ public:
         [enc setBuffer:bSelGroups offset:0 atIndex:6];
         [enc setBuffer:bChCoreOut offset:0 atIndex:7];
         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(16, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc);
     }
 
@@ -11634,7 +11640,10 @@ public:
 
                 if (chunkFinished && chT >= 128u) runSoftFpgaSignHash(sl.pos);
                 double lFrac = (double)std::max(1u, layersDone) / (double)NUM_LAYERS;
-                double bw = (chGpuMs > 0.1) ? (((12.5 * (double)fullChunkT / 1024.0 + 1.5) * lFrac) / (chGpuMs * 1e-3)) : 0.0;
+                double qsaKvGb = (sl.pos > 2048u) ? (12.1 * (double)fullChunkT / 1024.0) : (12.1 * (double)fullChunkT / 1024.0 * ((double)sl.pos / 2048.0));
+                double qsaIdxGb = (sl.pos > 2048u) ? (10.0 * ((double)fullChunkT / (double)idxSb) * ((double)(sl.pos >> 2u) * 136.0 + (double)idxSb * (double)(sl.pos >> 2u) * 4.0) / 1e9) : 0.0;
+                double chunkTotalGb = 12.5 * ((double)fullChunkT / 1024.0) + 1.5 + qsaKvGb + qsaIdxGb;
+                double bw = (chGpuMs > 0.1) ? ((chunkTotalGb * lFrac) / (chGpuMs * 1e-3)) : 0.0;
                 double tmuGops = (chWallMs > 0.1) ? (((fullChunkT >= 128u ? 4.0 : 90.0) * lFrac) / (chWallMs * 1e-3)) : 0.0;
                 emitTelem(nDec > 0 ? "FUSED" : "PREFILL", chWallMs, chGpuMs, std::min(395.0, bw), tmuGops, 0.0, false);
 
@@ -12208,6 +12217,153 @@ public:
         abortActivePrefillChunkForSlot(-1);
         if (stdinThr.joinable()) stdinThr.join();
     }
+
+    // Zero-weight-load standalone Metal parity + timing microbenchmark for Section 26 QSA Prefill (Indexer + GQA-8 Attn)!
+    static int benchQsaPrefillMicro(const std::string &metallibPath) {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = [d newCommandQueue];
+        NSError *err = nil;
+        id<MTLLibrary> lib = [d newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]] error:&err];
+        if (!lib) { std::cerr << "Failed loading metallib: " << metallibPath << "\n"; return 1; }
+        auto mkP = [&](NSString *nm) {
+            id<MTLFunction> fn = [lib newFunctionWithName:nm];
+            if (!fn) { std::cerr << "Missing kernel: " << [nm UTF8String] << "\n"; exit(1); }
+            NSError *e = nil;
+            return [d newComputePipelineStateWithFunction:fn error:&e];
+        };
+        auto pZero = mkP(@"k_zero_u32");
+        auto pTh   = mkP(@"k_qsa_idx_top512_thresh");
+        auto pOldI = mkP(@"k_qsa_idx_score_hist_sb16");
+        auto pOldC = mkP(@"k_qsa_idx_top512_collect_sb");
+        auto pNewI = mkP(@"k_qsa_idx_score_hist_sg");
+        auto pNewC = mkP(@"k_qsa_idx_top512_collect_u16_sb");
+        auto pOldA = mkP(@"k_qsa_attend_sparse_chunk");
+        auto pNewA = mkP(@"k_qsa_attend_sparse_chunk_gqa8");
+
+        const uint32_t maxSeq = 262144u, maxG = maxSeq / 4u, T = 1024u;
+        auto mkSh = [&](size_t sz) { return [d newBufferWithLength:sz options:MTLResourceStorageModeShared]; };
+        id<MTLBuffer> bIdxQ = mkSh((size_t)T * 512 * 4);
+        id<MTLBuffer> bCompKQ = mkSh((size_t)maxG * 128);
+        id<MTLBuffer> bCompKS = mkSh((size_t)maxG * 4 * 2);
+        id<MTLBuffer> bScores = mkSh((size_t)128 * maxG * 4);
+        id<MTLBuffer> bHist   = mkSh((size_t)128 * 2048 * 4);
+        id<MTLBuffer> bMeta   = mkSh((size_t)128 * 4 * 4);
+        id<MTLBuffer> bSelOld = mkSh((size_t)T * 512 * 4);
+        id<MTLBuffer> bSelNew = mkSh((size_t)T * 512 * 4);
+
+        id<MTLBuffer> bQ    = mkSh((size_t)T * 4096 * 4);
+        id<MTLBuffer> bGate = mkSh((size_t)T * 4096 * 4);
+        id<MTLBuffer> bKQ   = mkSh((size_t)2 * maxSeq * 128);
+        id<MTLBuffer> bKS   = mkSh((size_t)2 * maxSeq * 8 * 2);
+        id<MTLBuffer> bVQ   = mkSh((size_t)2 * maxSeq * 128);
+        id<MTLBuffer> bVS   = mkSh((size_t)2 * maxSeq * 8 * 2);
+        id<MTLBuffer> bOutOld = mkSh((size_t)T * 4096 * 2);
+        id<MTLBuffer> bOutNew = mkSh((size_t)T * 4096 * 2);
+
+        // Deterministic synthetic data mimicking RMSNormed Q/K/V distributions
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        float *pIQ = (float *)bIdxQ.contents;
+        for (size_t i = 0; i < (size_t)T * 512; ++i) pIQ[i] = nd(rng);
+        int8_t *pCKQ = (int8_t *)bCompKQ.contents;
+        __fp16 *pCKS = (__fp16 *)bCompKS.contents;
+        for (size_t i = 0; i < (size_t)maxG * 128; ++i) pCKQ[i] = (int8_t)((rng() % 201) - 100);
+        for (size_t i = 0; i < (size_t)maxG * 4; ++i) pCKS[i] = (__fp16)(0.01f + 0.005f * (float)(rng() % 10));
+        float *pQ = (float *)bQ.contents, *pG = (float *)bGate.contents;
+        for (size_t i = 0; i < (size_t)T * 4096; ++i) { pQ[i] = nd(rng) * 0.5f; pG[i] = nd(rng); }
+        uint32_t *pKQ = (uint32_t *)bKQ.contents, *pVQ = (uint32_t *)bVQ.contents;
+        for (size_t i = 0; i < (size_t)2 * maxSeq * 32; ++i) { pKQ[i] = rng(); pVQ[i] = rng(); }
+        __fp16 *pKS = (__fp16 *)bKS.contents, *pVS = (__fp16 *)bVS.contents;
+        for (size_t i = 0; i < (size_t)2 * maxSeq * 8; ++i) { pKS[i] = (__fp16)0.08f; pVS[i] = (__fp16)0.08f; }
+
+        for (uint32_t basePos : { 86016u, 196608u }) {
+            auto runIdx = [&](bool useNew, id<MTLBuffer> dstSel) -> double {
+                uint32_t sb = useNew ? 128u : 16u;
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                for (uint32_t tOff = 0; tOff < T; tOff += sb) {
+                    uint32_t sbLen = std::min<uint32_t>(sb, T - tOff);
+                    uint32_t sbMaxG = (basePos + tOff + sbLen) >> 2u;
+                    uint32_t nHist = sbLen * 2048u;
+                    [enc setComputePipelineState:pZero];
+                    [enc setBuffer:bHist offset:0 atIndex:0]; [enc setBytes:&nHist length:4 atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(nHist, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    QsaIdxSbParams sp = { basePos + 1u + tOff, maxG, tOff, sbLen };
+                    [enc setComputePipelineState:(useNew ? pNewI : pOldI)];
+                    [enc setBuffer:bIdxQ offset:0 atIndex:0]; [enc setBuffer:bCompKQ offset:0 atIndex:1];
+                    [enc setBuffer:bCompKS offset:0 atIndex:2]; [enc setBuffer:bScores offset:0 atIndex:3];
+                    [enc setBuffer:bHist offset:0 atIndex:4]; [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                    if (useNew) [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    else        [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 63u) / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:pTh];
+                    [enc setBuffer:bHist offset:0 atIndex:0]; [enc setBuffer:bMeta offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(sbLen, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    [enc setComputePipelineState:(useNew ? pNewC : pOldC)];
+                    [enc setBuffer:bScores offset:0 atIndex:0]; [enc setBuffer:bMeta offset:0 atIndex:1];
+                    [enc setBuffer:dstSel offset:0 atIndex:2]; [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((sbMaxG + 255u) / 256u, sbLen, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            };
+            auto runAttn = [&](bool useNew, id<MTLBuffer> selBuf, id<MTLBuffer> outBuf) -> double {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                QsaAttnSparseParams ap = { basePos + 1u, maxSeq, 2048u, T, 2u, 0u };
+                [enc setComputePipelineState:(useNew ? pNewA : pOldA)];
+                [enc setBuffer:bQ offset:0 atIndex:0]; [enc setBuffer:bGate offset:0 atIndex:1];
+                [enc setBuffer:bKQ offset:0 atIndex:2]; [enc setBuffer:bKS offset:0 atIndex:3];
+                [enc setBuffer:bVQ offset:0 atIndex:4]; [enc setBuffer:bVS offset:0 atIndex:5];
+                [enc setBuffer:selBuf offset:0 atIndex:6]; [enc setBuffer:outBuf offset:0 atIndex:7];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(useNew ? 2u : 16u, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+            };
+
+            // Warmup + measure (3 runs min)
+            runIdx(false, bSelOld); runIdx(true, bSelNew);
+            double oldIMs = 1e9, newIMs = 1e9;
+            for (int r = 0; r < 3; ++r) { oldIMs = std::min(oldIMs, runIdx(false, bSelOld)); newIMs = std::min(newIMs, runIdx(true, bSelNew)); }
+
+            // Compute Top-512 set overlap across first 64 queries
+            const uint32_t *sO = (const uint32_t *)bSelOld.contents, *sN = (const uint32_t *)bSelNew.contents;
+            double overlapSum = 0.0;
+            for (uint32_t qi = 0; qi < 64u; ++qi) {
+                std::unordered_set<uint32_t> setO(sO + qi * 512u, sO + (qi + 1u) * 512u);
+                uint32_t hit = 0;
+                for (uint32_t k = 0; k < 512u; ++k) if (setO.count(sN[qi * 512u + k])) hit++;
+                overlapSum += (double)hit / 512.0;
+            }
+
+            runAttn(false, bSelOld, bOutOld); runAttn(true, bSelOld, bOutNew);
+            double oldAMs = 1e9, newAMs = 1e9;
+            for (int r = 0; r < 3; ++r) { oldAMs = std::min(oldAMs, runAttn(false, bSelOld, bOutOld)); newAMs = std::min(newAMs, runAttn(true, bSelOld, bOutNew)); }
+            const __fp16 *oO = (const __fp16 *)bOutOld.contents, *oN = (const __fp16 *)bOutNew.contents;
+            double maxDiff = 0.0, dot = 0.0, nO = 0.0, nN = 0.0;
+            for (size_t i = 0; i < (size_t)T * 4096; ++i) {
+                double a = (double)oO[i], b = (double)oN[i];
+                maxDiff = std::max(maxDiff, std::abs(a - b));
+                dot += a * b; nO += a * a; nN += b * b;
+            }
+            double cosSim = dot / (std::sqrt(nO * nN) + 1e-12);
+            std::cout << "[QSA PREFILL @ pos=" << basePos << " T=" << T << " (x10 QSA layers)]\n"
+                      << "  Indexer:  OLD=" << std::fixed << std::setprecision(1) << (oldIMs * 10.0) << " ms"
+                      << "  ->  NEW=" << (newIMs * 10.0) << " ms  (" << std::setprecision(2) << (oldIMs / newIMs) << "x faster!"
+                      << " | Top-512 overlap=" << std::setprecision(2) << (100.0 * overlapSum / 64.0) << "%)\n"
+                      << "  SparseQ4: OLD=" << std::setprecision(1) << (oldAMs * 10.0) << " ms"
+                      << "  ->  NEW=" << (newAMs * 10.0) << " ms  (" << std::setprecision(2) << (oldAMs / newAMs) << "x faster!"
+                      << " | cos=" << std::setprecision(6) << cosSim << " maxDiff=" << std::setprecision(5) << maxDiff << ")\n"
+                      << "  TOTAL QSA (10L/chunk): OLD=" << std::setprecision(1) << ((oldIMs + oldAMs) * 10.0) << " ms"
+                      << "  ->  NEW=" << ((newIMs + newAMs) * 10.0) << " ms  (saves "
+                      << ((oldIMs + oldAMs - newIMs - newAMs) * 10.0) << " ms per 1024-tok chunk!)\n" << std::flush;
+        }
+        return 0;
+    }
 };
 
 int main(int argc, char **argv) {
@@ -12244,6 +12400,7 @@ int main(int argc, char **argv) {
         bool testChunk = false;
         bool testMultiSlot = false;
         bool benchMtpKFlag = false;
+        bool benchQsaPrefillFlag = false;
         bool noChunkPrefill = false;
         bool useDraftShortlistFlag = true;
         bool useDeferredDnFlag     = true;
@@ -12312,6 +12469,7 @@ int main(int argc, char **argv) {
             else if (a == "--test-chunk-parity") testChunk = true;
             else if (a == "--test-multislot") testMultiSlot = true;
             else if (a == "--bench-mtp-k") benchMtpKFlag = true;
+            else if (a == "--bench-qsa-prefill") benchQsaPrefillFlag = true;
             else if (a == "--no-chunk-prefill") noChunkPrefill = true;
             else if (a == "--no-draft-shortlist") useDraftShortlistFlag = false;
             else if (a == "--no-deferred-dn") useDeferredDnFlag = false;
@@ -12357,6 +12515,9 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+        }
+        if (benchQsaPrefillFlag) {
+            return Qwen4MetalEngine::benchQsaPrefillMicro(metallib);
         }
         if (promptIds.empty() && imgBinPath.empty() && capturePairsPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
             std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein] [--steer f.steer] [--steer-alpha 1.0] [--steer-layers 14-26] [--capture-steer pairs.bin acts.bin]\n";

@@ -8779,3 +8779,308 @@ kernel void k_capture_span_mean_hyper(device const float4* chHyper [[buffer(0)]]
     float inv = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
     outActs[(ulong)p.layer * (ulong)p.hcHidden4 + (ulong)idx] = acc * inv;
 }
+
+// ============================================================================
+// Section 26: High-Throughput Long-Context Prefill — Apple9 simdgroup_half8x8
+//             QSA Indexer (IDX_SB=64/128, ushort bins) + Fused GQA-8 Sparse Attn
+// ============================================================================
+
+// Coalesced 64/128-Query Apple9 simdgroup_half8x8 QSA Indexer Scorer + Histogram:
+// - Loads & dequantizes 32 Q8_0 compressed keys ONCE into sK[128][36] for all 4 index heads x up to 128 queries!
+// - Uses FP16xFP16->FP32 simdgroup_matrix hardware (8x fewer barriers, 8x fewer compKQ reads, 2x smaller ushort bins).
+// Grid: (ceil(maxG / 32), 1) x 128 threads (4 SIMDgroups)
+kernel void k_qsa_idx_score_hist_sg(device const float*  idxQ     [[buffer(0)]], // [T * 512]
+                                    device const uint4*  compKQ   [[buffer(1)]],
+                                    device const half*   compKS   [[buffer(2)]],
+                                    device ushort*       binsOut  [[buffer(3)]], // [sbLen * scoreStride]
+                                    device atomic_uint*  histBuf  [[buffer(4)]], // [sbLen * 2048]
+                                    constant QsaIdxSbParams& p    [[buffer(5)]],
+                                    uint tid  [[thread_index_in_threadgroup]],
+                                    uint tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half  sK[128][36];     // 9.0 KiB: [dim 0..127][gLoc 0..31]
+    threadgroup half  sQ[64][36];      // 4.5 KiB: [qr 0..63][k 0..31]
+    threadgroup float sTmp[4][16][32]; // 8.0 KiB: per-SG FP32 matmul unpack (21.5 KiB total)
+
+    uint sg   = tid >> 5u;   // 0..3
+    uint lane = tid & 31u;   // 0..31
+    uint maxG = (p.baseSeqLen + p.sbLen - 1u) >> 2u;
+    uint g0   = tgid * 32u;
+
+    // 1. Load & dequantize 32 Q8_0 compressed keys ONCE into transposed sK[128][36]
+    uint gLoc  = tid >> 2u; // 0..31
+    uint qBlk  = tid & 3u;  // 0..3 (dims qBlk*32 .. qBlk*32+31)
+    uint gLoad = g0 + gLoc;
+    uint dBase = qBlk * 32u;
+    if (gLoad < maxG) {
+        half sc = compKS[(ulong)gLoad * 4ul + qBlk];
+        uint4 p0 = compKQ[(ulong)gLoad * 8ul + qBlk * 2u + 0u];
+        uint4 p1 = compKQ[(ulong)gLoad * 8ul + qBlk * 2u + 1u];
+        char4 c0 = as_type<char4>(p0.x), c1 = as_type<char4>(p0.y);
+        char4 c2 = as_type<char4>(p0.z), c3 = as_type<char4>(p0.w);
+        char4 c4 = as_type<char4>(p1.x), c5 = as_type<char4>(p1.y);
+        char4 c6 = as_type<char4>(p1.z), c7 = as_type<char4>(p1.w);
+        sK[dBase +  0u][gLoc] = half(c0.x) * sc; sK[dBase +  1u][gLoc] = half(c0.y) * sc;
+        sK[dBase +  2u][gLoc] = half(c0.z) * sc; sK[dBase +  3u][gLoc] = half(c0.w) * sc;
+        sK[dBase +  4u][gLoc] = half(c1.x) * sc; sK[dBase +  5u][gLoc] = half(c1.y) * sc;
+        sK[dBase +  6u][gLoc] = half(c1.z) * sc; sK[dBase +  7u][gLoc] = half(c1.w) * sc;
+        sK[dBase +  8u][gLoc] = half(c2.x) * sc; sK[dBase +  9u][gLoc] = half(c2.y) * sc;
+        sK[dBase + 10u][gLoc] = half(c2.z) * sc; sK[dBase + 11u][gLoc] = half(c2.w) * sc;
+        sK[dBase + 12u][gLoc] = half(c3.x) * sc; sK[dBase + 13u][gLoc] = half(c3.y) * sc;
+        sK[dBase + 14u][gLoc] = half(c3.z) * sc; sK[dBase + 15u][gLoc] = half(c3.w) * sc;
+        sK[dBase + 16u][gLoc] = half(c4.x) * sc; sK[dBase + 17u][gLoc] = half(c4.y) * sc;
+        sK[dBase + 18u][gLoc] = half(c4.z) * sc; sK[dBase + 19u][gLoc] = half(c4.w) * sc;
+        sK[dBase + 20u][gLoc] = half(c5.x) * sc; sK[dBase + 21u][gLoc] = half(c5.y) * sc;
+        sK[dBase + 22u][gLoc] = half(c5.z) * sc; sK[dBase + 23u][gLoc] = half(c5.w) * sc;
+        sK[dBase + 24u][gLoc] = half(c6.x) * sc; sK[dBase + 25u][gLoc] = half(c6.y) * sc;
+        sK[dBase + 26u][gLoc] = half(c6.z) * sc; sK[dBase + 27u][gLoc] = half(c6.w) * sc;
+        sK[dBase + 28u][gLoc] = half(c7.x) * sc; sK[dBase + 29u][gLoc] = half(c7.y) * sc;
+        sK[dBase + 30u][gLoc] = half(c7.z) * sc; sK[dBase + 31u][gLoc] = half(c7.w) * sc;
+    } else {
+        for (uint d = 0u; d < 32u; ++d) sK[dBase + d][gLoc] = 0.0h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Process sbLen queries in 64-query tiles reusing resident sK!
+    uint g = g0 + lane;
+    for (uint qOff = 0u; qOff < p.sbLen; qOff += 64u) {
+        uint qTileLen = min(64u, p.sbLen - qOff);
+        float tot[16];
+        for (uint r = 0u; r < 16u; ++r) tot[r] = 0.0f;
+
+        for (uint h = 0u; h < 4u; ++h) {
+            simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
+            simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
+
+            for (uint kBase = 0u; kBase < 128u; kBase += 32u) {
+                for (uint idx4 = tid; idx4 < 512u; idx4 += 128u) {
+                    uint qr  = idx4 >> 3u;         // 0..63
+                    uint qc4 = (idx4 & 7u) * 4u;   // 0,4,8..28
+                    if (qr < qTileLen) {
+                        device const float4* qPtr = (device const float4*)(idxQ + (ulong)(p.tOff + qOff + qr) * 512ul + h * 128u + kBase + qc4);
+                        float4 qv = clamp(*qPtr, float4(-65504.0f), float4(65504.0f));
+                        sQ[qr][qc4 + 0u] = half(qv.x);
+                        sQ[qr][qc4 + 1u] = half(qv.y);
+                        sQ[qr][qc4 + 2u] = half(qv.z);
+                        sQ[qr][qc4 + 3u] = half(qv.w);
+                    } else {
+                        sQ[qr][qc4 + 0u] = 0.0h;
+                        sQ[qr][qc4 + 1u] = 0.0h;
+                        sQ[qr][qc4 + 2u] = 0.0h;
+                        sQ[qr][qc4 + 3u] = 0.0h;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                #pragma unroll
+                for (uint kk = 0u; kk < 32u; kk += 8u) {
+                    simdgroup_half8x8 a0, a1, b0, b1, b2, b3;
+                    simdgroup_load(a0, &sQ[sg * 16u + 0u][kk], 36ul);
+                    simdgroup_load(a1, &sQ[sg * 16u + 8u][kk], 36ul);
+                    simdgroup_load(b0, &sK[kBase + kk][ 0u],   36ul);
+                    simdgroup_load(b1, &sK[kBase + kk][ 8u],   36ul);
+                    simdgroup_load(b2, &sK[kBase + kk][16u],   36ul);
+                    simdgroup_load(b3, &sK[kBase + kk][24u],   36ul);
+                    simdgroup_multiply_accumulate(c00, a0, b0, c00);
+                    simdgroup_multiply_accumulate(c01, a0, b1, c01);
+                    simdgroup_multiply_accumulate(c02, a0, b2, c02);
+                    simdgroup_multiply_accumulate(c03, a0, b3, c03);
+                    simdgroup_multiply_accumulate(c10, a1, b0, c10);
+                    simdgroup_multiply_accumulate(c11, a1, b1, c11);
+                    simdgroup_multiply_accumulate(c12, a1, b2, c12);
+                    simdgroup_multiply_accumulate(c13, a1, b3, c13);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            simdgroup_store(c00, &sTmp[sg][0u][ 0u], 32ul);
+            simdgroup_store(c01, &sTmp[sg][0u][ 8u], 32ul);
+            simdgroup_store(c02, &sTmp[sg][0u][16u], 32ul);
+            simdgroup_store(c03, &sTmp[sg][0u][24u], 32ul);
+            simdgroup_store(c10, &sTmp[sg][8u][ 0u], 32ul);
+            simdgroup_store(c11, &sTmp[sg][8u][ 8u], 32ul);
+            simdgroup_store(c12, &sTmp[sg][8u][16u], 32ul);
+            simdgroup_store(c13, &sTmp[sg][8u][24u], 32ul);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                tot[r] += max(0.0f, sTmp[sg][r][lane]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 3. Coalesced ushort bin write + 32-lane SIMD-deduped atomic histogram update
+        for (uint r = 0u; r < 16u; ++r) {
+            uint bi = qOff + sg * 16u + r;
+            if (bi >= p.sbLen) break;
+            uint nGroups = (p.baseSeqLen + bi) >> 2u;
+            uint myBin = 0u;
+            if (g < nGroups) {
+                float s = (g < 4u)
+                    ? as_type<float>(2046u << 20u)
+                    : (tot[r] * 0.0883883476f);
+                myBin = min(2047u, as_type<uint>(s) >> 20u);
+                binsOut[(ulong)bi * p.scoreStride + g] = ushort(myBin);
+            }
+            uint sameMask = 0u;
+            #pragma unroll
+            for (uint k = 0u; k < 32u; ++k) {
+                uint ob = simd_shuffle(myBin, k);
+                if (ob == myBin) sameMask |= (1u << k);
+            }
+            if (myBin > 0u && ctz(sameMask) == lane) {
+                atomic_fetch_add_explicit(&histBuf[bi * 2048u + myBin], popcount(sameMask), memory_order_relaxed);
+            }
+        }
+    }
+}
+
+// SIMD-aggregated Top-512 group collector over compact ushort bins (2x less DRAM, 32x fewer atomics!)
+// Grid: (ceil(sbMaxG / 256), sbLen) x 256 threads
+kernel void k_qsa_idx_top512_collect_u16_sb(device const ushort* binsIn    [[buffer(0)]],
+                                            device atomic_uint*  metaBuf   [[buffer(1)]],
+                                            device uint*         selGroups [[buffer(2)]],
+                                            constant QsaIdxSbParams& p     [[buffer(3)]],
+                                            uint tid   [[thread_index_in_threadgroup]],
+                                            uint lane  [[thread_index_in_simdgroup]],
+                                            uint2 tgid [[threadgroup_position_in_grid]]) {
+    uint bi = tgid.y;
+    uint nGroups = (p.baseSeqLen + bi) >> 2u;
+    uint g = tgid.x * 256u + tid;
+    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
+    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
+    bool valid = (g < nGroups);
+    uint bin = valid ? uint(binsIn[(ulong)bi * p.scoreStride + g]) : 0u;
+    bool isGt = valid && (bin > th);
+    bool isEq = valid && (bin == th);
+    uint outBase = (p.tOff + bi) * 512u;
+
+    uint gtCnt = simd_sum(isGt ? 1u : 0u);
+    uint gtOff = simd_prefix_exclusive_sum(isGt ? 1u : 0u);
+    uint gtBase = 0u;
+    if (gtCnt > 0u && lane == 0u) {
+        gtBase = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], gtCnt, memory_order_relaxed);
+    }
+    gtBase = simd_broadcast_first(gtBase);
+    if (isGt) {
+        uint slot = gtBase + gtOff;
+        if (slot < 512u) selGroups[outBase + slot] = g;
+    }
+
+    uint eqCnt = simd_sum(isEq ? 1u : 0u);
+    uint eqOff = simd_prefix_exclusive_sum(isEq ? 1u : 0u);
+    uint eqBase = 0u;
+    if (eqCnt > 0u && lane == 0u) {
+        eqBase = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], eqCnt, memory_order_relaxed);
+    }
+    eqBase = simd_broadcast_first(eqBase);
+    if (isEq) {
+        uint slot = strictCnt + eqBase + eqOff;
+        if (slot < 512u) selGroups[outBase + slot] = g;
+    }
+}
+
+// Fused GQA-8 Cooperative Chunked Sparse QSA FlashAttention (8x less KV DRAM & Q4 dequant!)
+// Each threadgroup processes ONE KV head (kvh = 0..1) x ALL 8 Q heads (h = kvh*8 + sg) for query bi!
+// Grid: (2 KV heads, T) x 256 threads (8 SIMDgroups, 8 KiB SRAM)
+kernel void k_qsa_attend_sparse_chunk_gqa8(device const float* qIn         [[buffer(0)]],
+                                           device const float* gateIn      [[buffer(1)]],
+                                           device const uchar* kCacheQ     [[buffer(2)]],
+                                           device const half*  kCacheS     [[buffer(3)]],
+                                           device const uchar* vCacheQ     [[buffer(4)]],
+                                           device const half*  vCacheS     [[buffer(5)]],
+                                           device const uint*  selGroups   [[buffer(6)]], // [T * 512]
+                                           device half*        attnOutF16  [[buffer(7)]], // [T * 4096]
+                                           constant QsaAttnSparseParams& p [[buffer(8)]],
+                                           uint lane  [[thread_index_in_simdgroup]],
+                                           uint sg    [[simdgroup_index_in_threadgroup]],
+                                           uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup half4 sK0[8][32];
+    threadgroup half4 sK1[8][32];
+    threadgroup half4 sV0[8][32];
+    threadgroup half4 sV1[8][32];
+
+    uint kvh = tgid.x;
+    uint bi  = tgid.y;
+    if (bi >= p.B) return;
+
+    uint h = kvh * 8u + sg;
+    uint seqLenT = p.baseSeqLen + bi;
+    uint completeGroups = seqLenT >> 2u;
+    bool useSparse = (completeGroups > 512u);
+    uint tailLen = seqLenT & 3u;
+    uint totalAttend = useSparse ? (2048u + tailLen) : seqLenT;
+
+    device const float4* qHead4 = (device const float4*)(qIn + (ulong)bi * 4096ul + h * 256u);
+    float4 q0 = qHead4[lane * 2u + 0u] * 0.0625f;
+    float4 q1 = qHead4[lane * 2u + 1u] * 0.0625f;
+
+    ulong headTokOff = (ulong)kvh * (ulong)p.maxSeq;
+    float mMax = -1e30f;
+    float lSum = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+
+    for (uint baseIdx = 0u; baseIdx < totalAttend; baseIdx += 8u) {
+        uint idx = baseIdx + sg;
+        if (idx < totalAttend) {
+            uint t;
+            if (!useSparse) {
+                t = idx;
+            } else if (idx < 2048u) {
+                uint g = selGroups[bi * 512u + (idx >> 2u)];
+                t = (g << 2u) | (idx & 3u);
+            } else {
+                t = (completeGroups << 2u) + (idx - 2048u);
+            }
+            ulong tokIdx = headTokOff + (ulong)t;
+            half4 hk0, hk1, hv0, hv1;
+            if (p.kvQuant == 0u) {
+                device const half4* kt = ((device const half4*)kCacheQ) + tokIdx * 64ul;
+                device const half4* vt = ((device const half4*)vCacheQ) + tokIdx * 64ul;
+                hk0 = kt[lane * 2u + 0u]; hk1 = kt[lane * 2u + 1u];
+                hv0 = vt[lane * 2u + 0u]; hv1 = vt[lane * 2u + 1u];
+            } else if (p.kvQuant == 1u) {
+                half ksc = kCacheS[tokIdx * 8ul + (lane >> 2u)];
+                half vsc = vCacheS[tokIdx * 8ul + (lane >> 2u)];
+                device const char4* kt = ((device const char4*)kCacheQ) + tokIdx * 64ul;
+                device const char4* vt = ((device const char4*)vCacheQ) + tokIdx * 64ul;
+                hk0 = half4(kt[lane * 2u + 0u]) * ksc; hk1 = half4(kt[lane * 2u + 1u]) * ksc;
+                hv0 = half4(vt[lane * 2u + 0u]) * vsc; hv1 = half4(vt[lane * 2u + 1u]) * vsc;
+            } else {
+                half ksc = kCacheS[tokIdx * 8ul + (lane >> 2u)];
+                half vsc = vCacheS[tokIdx * 8ul + (lane >> 2u)];
+                uint kw = ((device const uint*)kCacheQ)[tokIdx * 32ul + lane];
+                uint vw = ((device const uint*)vCacheQ)[tokIdx * 32ul + lane];
+                hk0 = half4(int(kw&15u)-8, int((kw>>4)&15u)-8, int((kw>>8)&15u)-8, int((kw>>12)&15u)-8) * ksc;
+                hk1 = half4(int((kw>>16)&15u)-8, int((kw>>20)&15u)-8, int((kw>>24)&15u)-8, int((kw>>28)&15u)-8) * ksc;
+                hv0 = half4(int(vw&15u)-8, int((vw>>4)&15u)-8, int((vw>>8)&15u)-8, int((vw>>12)&15u)-8) * vsc;
+                hv1 = half4(int((vw>>16)&15u)-8, int((vw>>20)&15u)-8, int((vw>>24)&15u)-8, int((vw>>28)&15u)-8) * vsc;
+            }
+            sK0[sg][lane] = hk0; sK1[sg][lane] = hk1;
+            sV0[sg][lane] = hv0; sV1[sg][lane] = hv1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tileN = min(8u, totalAttend - baseIdx);
+        for (uint j = 0u; j < tileN; ++j) {
+            float4 k0 = float4(sK0[j][lane]), k1 = float4(sK1[j][lane]);
+            float4 v0 = float4(sV0[j][lane]), v1 = float4(sV1[j][lane]);
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+            float mNew = max(mMax, score);
+            float alpha = exp(mMax - mNew);
+            float w = exp(score - mNew);
+            lSum = lSum * alpha + w;
+            o0 = o0 * alpha + w * v0;
+            o1 = o1 * alpha + w * v1;
+            mMax = mNew;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float invL = (lSum > 0.0f) ? (1.0f / lSum) : 0.0f;
+    float4 r0 = o0 * invL, r1 = o1 * invL;
+    device const float4* gt4 = (device const float4*)(gateIn + (ulong)bi * 4096ul + h * 256u);
+    float4 g0 = gt4[lane * 2u], g1 = gt4[lane * 2u + 1u];
+    device half4* dst4 = (device half4*)(attnOutF16 + (ulong)bi * 4096ul + h * 256u);
+    dst4[lane * 2u + 0u] = half4(r0.x * sigmoid_f32(g0.x), r0.y * sigmoid_f32(g0.y), r0.z * sigmoid_f32(g0.z), r0.w * sigmoid_f32(g0.w));
+    dst4[lane * 2u + 1u] = half4(r1.x * sigmoid_f32(g1.x), r1.y * sigmoid_f32(g1.y), r1.z * sigmoid_f32(g1.z), r1.w * sigmoid_f32(g1.w));
+}
