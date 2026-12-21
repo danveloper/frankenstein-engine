@@ -76,6 +76,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onResetStats: { [weak self] in
                 self?.state.resetStats()
             },
+            onCycleGrit: { [weak self] in
+                guard let self = self else { return }
+                let steps: [Double] = [0.0, 0.75, 1.0, 1.25]
+                let cur = self.state.steerAlpha
+                let next = steps.first(where: { $0 > cur + 0.05 }) ?? 0.0
+                self.bridge.setSteerAlpha(next)
+            },
             onClose: {
                 NSApp.terminate(nil)
             }

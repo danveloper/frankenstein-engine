@@ -147,6 +147,18 @@ struct VisLnParams             { uint64_t wOff; uint64_t bOff; uint32_t N; uint3
 struct VisQkvRopeParams        { uint32_t gt; uint32_t gh; uint32_t gw; uint32_t N; float ropeTheta; uint32_t pad; };
 struct VisAttnParams           { uint32_t N; uint32_t frameLen; uint32_t numHeads; uint32_t headDim; float scale; uint32_t pad; };
 struct ScatterVisRep4Params    { uint32_t T; uint32_t H; uint32_t nVis; uint32_t nStreams; };
+struct SteerHyperParams        { uint32_t B; uint32_t hcHidden4; uint32_t layer; float alpha; uint32_t tokMask; uint32_t tokOffset; uint32_t pad0; uint32_t pad1; };
+struct CaptureSpanParams       { uint32_t spanStart; uint32_t spanEnd; uint32_t layer; uint32_t hcHidden4; };
+struct SteerFileHeader {
+    uint32_t magic;        // 0x54533451 ("Q4ST")
+    uint32_t version;      // 1 = FP32 [40, 8192], 2 = FP16 [40, 8192]
+    uint32_t numLayers;    // 40
+    uint32_t hiddenDim;    // 8192 (HC_HIDDEN)
+    float    defaultAlpha;
+    uint32_t startLayer;
+    uint32_t endLayer;
+    uint32_t flags;        // bit 0 = thinkOnly
+};
 struct Int4Pos                 { int32_t t; int32_t h; int32_t w; int32_t pad; };
 struct VisImgSpan {
     uint64_t hash = 0;
@@ -1275,7 +1287,12 @@ public:
     static constexpr uint32_t IM_START_ID    = 248045u;
     static constexpr uint32_t IM_END_ID      = 248046u;
     static constexpr uint32_t IMAGE_PAD_ID   = 248056u;
+    static constexpr uint32_t THINK_START_ID = 248068u;
+    static constexpr uint32_t THINK_END_ID   = 248069u;
     static constexpr uint32_t Q4V_MAGIC      = 0x51345631u;
+    static constexpr uint32_t STEER_MAGIC    = 0x54533451u; // "Q4ST"
+    static constexpr uint32_t CAP_PAIR_MAGIC = 0x50533451u; // "Q4SP"
+    static constexpr uint32_t CAP_ACTS_MAGIC = 0x41533451u; // "Q4SA"
     static constexpr uint32_t VIS_DEPTH      = 27u;
     static constexpr uint32_t VIS_HIDDEN     = 1152u;
     static constexpr uint32_t VIS_MLP_DIM    = 4304u;
@@ -1313,6 +1330,127 @@ public:
     id<MTLComputePipelineState> pQsaIdxQMropeChunk, pQsaIdxKTailMropeChunk;
     id<MTLComputePipelineState> pVisFp16ToF32, pVisBf16Gemm, pVisPosEmbedAdd, pVisLayerNorm;
     id<MTLComputePipelineState> pVisQkvRope, pVisFlashAttn, pScatterVisRep4;
+    // Section 25: Thinking-Only Contrastive Activation Steering (CAA) & Span Capture
+    id<MTLComputePipelineState> pSteerAddHyper = nil, pCaptureSpanMeanHyper = nil;
+    id<MTLBuffer> bSteerVecs = nil;    // [NUM_LAYERS * HC_HIDDEN] FP32
+    id<MTLBuffer> bSteerCapture = nil; // [NUM_LAYERS * HC_HIDDEN] FP32 shared
+    bool steerReady = false;
+    bool steerThinkOnly = true;
+    uint32_t steerStartLayer = 0u;
+    uint32_t steerEndLayer   = NUM_LAYERS - 1u;
+    float steerLayerScale[NUM_LAYERS] = {0};
+    std::atomic<float> steerAlpha{0.0f};
+    uint32_t curSteerMask = 0u;
+    bool curChunkSteerLast = false;
+    bool captureSpanActive = false;
+    uint32_t capSpanStart = 0u, capSpanEnd = 0u;
+
+    static inline bool advanceInThink(bool inT, uint32_t tok) {
+        if (tok == THINK_START_ID) return true;
+        if (tok == THINK_END_ID || tok == IM_END_ID || tok == (uint32_t)EOS_ID) return false;
+        return inT;
+    }
+
+    static inline bool computeInThinkFromHistory(const uint32_t *toks, size_t n) {
+        for (size_t i = n; i > 0; --i) {
+            uint32_t t = toks[i - 1];
+            if (t == THINK_END_ID || t == IM_END_ID || t == (uint32_t)EOS_ID) return false;
+            if (t == THINK_START_ID) return true;
+        }
+        return false;
+    }
+
+    static inline bool computeInThinkFromHistory(const std::vector<uint32_t> &toks) {
+        return computeInThinkFromHistory(toks.data(), toks.size());
+    }
+
+    static inline bool computeInThinkAfterAppend(const std::vector<uint32_t> &hist, const uint32_t *add, size_t nAdd) {
+        for (size_t i = nAdd; i > 0; --i) {
+            uint32_t t = add[i - 1];
+            if (t == THINK_END_ID || t == IM_END_ID || t == (uint32_t)EOS_ID) return false;
+            if (t == THINK_START_ID) return true;
+        }
+        return computeInThinkFromHistory(hist);
+    }
+
+    static inline uint32_t buildSteerMaskForBatch(bool startInThink, const uint32_t *toks, uint32_t B, bool thinkOnly) {
+        if (B == 0u) return 0u;
+        if (!thinkOnly) return (B >= 32u) ? 0xFFFFFFFFu : ((1u << B) - 1u);
+        uint32_t mask = 0u;
+        bool inT = startInThink;
+        for (uint32_t b = 0; b < B; ++b) {
+            inT = advanceInThink(inT, toks[b]);
+            if (inT) mask |= (1u << b);
+        }
+        return mask;
+    }
+
+    bool loadSteerFile(const std::string &path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            std::cerr << "[Qwen4 Steer] Failed to open steer file: " << path << "\n";
+            return false;
+        }
+        SteerFileHeader hdr = {};
+        f.read((char *)&hdr, sizeof(hdr));
+        if (!f || hdr.magic != STEER_MAGIC || (hdr.version != 1u && hdr.version != 2u) ||
+            hdr.numLayers != NUM_LAYERS || hdr.hiddenDim != HC_HIDDEN) {
+            std::cerr << "[Qwen4 Steer] Invalid steer header in: " << path << "\n";
+            return false;
+        }
+        f.read((char *)steerLayerScale, sizeof(steerLayerScale));
+        if (!f) {
+            std::cerr << "[Qwen4 Steer] Truncated layer scales in: " << path << "\n";
+            return false;
+        }
+        const size_t nElem = (size_t)NUM_LAYERS * HC_HIDDEN;
+        std::vector<float> vecs(nElem, 0.0f);
+        if (hdr.version == 1u) {
+            f.read((char *)vecs.data(), nElem * sizeof(float));
+        } else {
+            std::vector<__fp16> raw16(nElem);
+            f.read((char *)raw16.data(), nElem * sizeof(__fp16));
+            for (size_t i = 0; i < nElem; ++i) vecs[i] = (float)raw16[i];
+        }
+        if (!f) {
+            std::cerr << "[Qwen4 Steer] Truncated steer vectors in: " << path << "\n";
+            return false;
+        }
+        bSteerVecs = [dev newBufferWithBytes:vecs.data() length:nElem * sizeof(float) options:MTLResourceStorageModeShared];
+        steerStartLayer = std::min<uint32_t>(hdr.startLayer, NUM_LAYERS - 1u);
+        steerEndLayer   = std::min<uint32_t>(hdr.endLayer,   NUM_LAYERS - 1u);
+        steerThinkOnly  = ((hdr.flags & 1u) != 0u);
+        steerAlpha.store(hdr.defaultAlpha, std::memory_order_relaxed);
+        steerReady = true;
+        std::cerr << "[Qwen4 Steer] Loaded " << path << " (v" << hdr.version
+                  << ", layers " << steerStartLayer << ".." << steerEndLayer
+                  << ", alpha=" << std::fixed << std::setprecision(2) << hdr.defaultAlpha
+                  << ", think_only=" << (steerThinkOnly ? "true" : "false") << ")\n";
+        return true;
+    }
+
+    void setSteerLayerRange(uint32_t lo, uint32_t hi) {
+        steerStartLayer = std::min<uint32_t>(lo, NUM_LAYERS - 1u);
+        steerEndLayer   = std::min<uint32_t>(hi, NUM_LAYERS - 1u);
+        if (steerStartLayer > steerEndLayer) std::swap(steerStartLayer, steerEndLayer);
+        for (uint32_t L = 0; L < NUM_LAYERS; ++L) {
+            steerLayerScale[L] = (L >= steerStartLayer && L <= steerEndLayer) ? 1.0f : 0.0f;
+        }
+    }
+
+    inline void encodeSteerHyper(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hyperBuf,
+                                 uint32_t L, uint32_t B, uint32_t tokMask, uint32_t tokOffset = 0u) {
+        if (!steerReady || tokMask == 0u || B == 0u || L < steerStartLayer || L > steerEndLayer) return;
+        float a = steerAlpha.load(std::memory_order_relaxed) * steerLayerScale[L];
+        if (std::abs(a) < 1e-6f) return;
+        SteerHyperParams sp = { B, HC_HIDDEN / 4u, L, a, tokMask, tokOffset, 0u, 0u };
+        [enc setComputePipelineState:pSteerAddHyper];
+        [enc setBuffer:hyperBuf offset:0 atIndex:0];
+        [enc setBuffer:bSteerVecs offset:0 atIndex:1];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(HC_HIDDEN / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        memBarrier(enc);
+    }
     id<MTLBuffer> bChMropePos = nil;      // [chunkSize] Int4Pos (t, h, w, 0)
     id<MTLBuffer> bChMropeGrpStart = nil; // [chunkSize] Int4Pos of group-start token (pos & ~3)
     id<MTLBuffer> bChVisIdx = nil;        // [chunkSize] int32 (-1 or index in curVisEmbBuf)
@@ -1656,6 +1794,9 @@ public:
         pVisQkvRope            = mk(@"k_vis_qkv_rope");
         pVisFlashAttn          = mk(@"k_vis_flash_attn");
         pScatterVisRep4        = mk(@"k_scatter_vision_repeat4");
+        pSteerAddHyper         = mk(@"k_steer_add_hyper");
+        pCaptureSpanMeanHyper  = mk(@"k_capture_span_mean_hyper");
+        bSteerCapture          = [dev newBufferWithLength:(size_t)NUM_LAYERS * HC_HIDDEN * sizeof(float) options:MTLResourceStorageModeShared];
         bDraftTailIds          = [dev newBufferWithLength:DRAFT_MAX_TAIL * 4 options:MTLResourceStorageModeShared];
         resetDraftShortlist();
         workInterval.init(4.0);
@@ -3054,6 +3195,7 @@ public:
         [enc setBuffer:bInjW offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
+        encodeSteerHyper(enc, bHyperState, L, 1u, curSteerMask, 0u);
     }
 
     // Forward 1 token through all 40 layers. If needLogits==false (prefill non-last token), skips lm_head!
@@ -3885,6 +4027,7 @@ public:
         [enc setBytes:&B length:4 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         memBarrier(enc);
+        encodeSteerHyper(enc, bHyperState, L, B, curSteerMask, 0u);
     }
 
     // Batched Target Forward (B = 1..4). Leaves final 4-stream hyper-states in bHyperState[0..B-1]!
@@ -4813,6 +4956,7 @@ public:
             [enc setBytes:&B length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
+            encodeSteerHyper(enc, bMsHyper, L, B, curSteerMask, 0u);
         };
 
         // CB0: Embed B tokens + Layer 0 (overlaps async SSD PLE!)
@@ -5998,6 +6142,17 @@ public:
             [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
         }
+        if (captureSpanActive) {
+            CaptureSpanParams csp = { capSpanStart, capSpanEnd, L, HC_HIDDEN / 4u };
+            [enc setComputePipelineState:pCaptureSpanMeanHyper];
+            [enc setBuffer:bChHyper offset:0 atIndex:0];
+            [enc setBuffer:bSteerCapture offset:0 atIndex:1];
+            [enc setBytes:&csp length:sizeof(csp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(HC_HIDDEN / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            memBarrier(enc);
+        } else if (curChunkSteerLast && T > 0u) {
+            encodeSteerHyper(enc, bChHyper, L, 1u, 1u, T - 1u);
+        }
     }
 
     // Zero-Waste Exact Chunked MTP Prefill Extend:
@@ -6102,6 +6257,7 @@ public:
 
         auto tStart = std::chrono::high_resolution_clock::now();
         uint32_t nextTok = 0;
+        bool promptEndsInThink = computeInThinkFromHistory(promptIds, nPrompt);
 
         for (size_t c = 0; c < nChunks; c++) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return EOS_ID;
@@ -6109,6 +6265,7 @@ public:
             size_t i = c * chunkSize;
             uint32_t T = (uint32_t)std::min<size_t>(chunkSize, nPrompt - i);
             bool isLast = (c + 1 == nChunks);
+            curChunkSteerLast = (!captureSpanActive) && isLast && (!steerThinkOnly || promptEndsInThink);
             uint32_t curSlot = (uint32_t)(c & 1);
             uint32_t nxtSlot = curSlot ^ 1u;
 
@@ -6184,6 +6341,7 @@ public:
                 }
             }
             [enc1 endEncoding];
+            curChunkSteerLast = false;
 
             // Launch persistent hardware-synced ANE job stream covering cb0 + cb1 BEFORE committing cb0!
             bool hasAne = !aneJobs.empty();
@@ -6255,6 +6413,95 @@ public:
             for (size_t pi = 0; pi < top.size(); pi++) { cum += probs[pi]; if (r <= cum) { nextTok = top[pi].second; break; } }
         }
         return nextTok;
+    }
+
+    // Section 25: Contrastive Activation Capture across ALL 40 layers (4-stream 8192-dim bChHyper span means!)
+    // Reads Q4SP binary (pairs of pos/neg thinking prompts + spans) and writes Q4SA binary [nPairs, 40, 8192] pos + neg FP32.
+    bool runCaptureSteer(const std::string &pairsBinPath, const std::string &outActsBinPath) {
+        std::ifstream fin(pairsBinPath, std::ios::binary);
+        if (!fin) {
+            std::cerr << "[Steer Capture] Failed to open pairs file: " << pairsBinPath << "\n";
+            return false;
+        }
+        uint32_t magic = 0, nPairs = 0;
+        fin.read((char *)&magic, 4);
+        fin.read((char *)&nPairs, 4);
+        if (!fin || magic != CAP_PAIR_MAGIC || nPairs == 0u || nPairs > 4096u) {
+            std::cerr << "[Steer Capture] Invalid Q4SP file header: " << pairsBinPath << "\n";
+            return false;
+        }
+        struct CapSeq { uint32_t spanStart, spanEnd; std::vector<uint32_t> toks; };
+        struct CapPair { CapSeq pos, neg; };
+        std::vector<CapPair> pairs(nPairs);
+        uint32_t maxLen = 0;
+        auto readSeq = [&](CapSeq &s) -> bool {
+            uint32_t len = 0;
+            fin.read((char *)&len, 4);
+            fin.read((char *)&s.spanStart, 4);
+            fin.read((char *)&s.spanEnd, 4);
+            if (!fin || len == 0u || len > chunkSize || s.spanEnd > len || s.spanStart >= s.spanEnd) return false;
+            s.toks.resize(len);
+            fin.read((char *)s.toks.data(), (size_t)len * 4);
+            maxLen = std::max(maxLen, len);
+            return (bool)fin;
+        };
+        for (uint32_t i = 0; i < nPairs; ++i) {
+            if (!readSeq(pairs[i].pos) || !readSeq(pairs[i].neg)) {
+                std::cerr << "[Steer Capture] Failed reading pair " << i << " (chunkSize=" << chunkSize << ")\n";
+                return false;
+            }
+        }
+        std::cerr << "[Steer Capture] Capturing " << nPairs << " contrastive pairs (maxLen=" << maxLen
+                  << ", chunkSize=" << chunkSize << ") across all 40 layers [8192-d 4-stream HC]...\n" << std::flush;
+
+        const size_t actFloats = (size_t)NUM_LAYERS * HC_HIDDEN;
+        std::vector<float> posActs((size_t)nPairs * actFloats, 0.0f);
+        std::vector<float> negActs((size_t)nPairs * actFloats, 0.0f);
+
+        bool savedSteerReady = steerReady;
+        bool savedUseMtp     = useMtp;
+        steerReady = false;
+        useMtp     = false;
+        std::mt19937 rng(42);
+        auto t0 = std::chrono::high_resolution_clock::now();
+
+        auto captureOne = [&](const CapSeq &seq, float *dst) {
+            resetState();
+            uint32_t pos = 0;
+            captureSpanActive = true;
+            capSpanStart = seq.spanStart;
+            capSpanEnd   = seq.spanEnd;
+            prefillPromptChunked(seq.toks.data(), seq.toks.size(), pos, 0.0f, 1, rng, false);
+            captureSpanActive = false;
+            memcpy(dst, bSteerCapture.contents, actFloats * sizeof(float));
+        };
+
+        for (uint32_t i = 0; i < nPairs; ++i) {
+            captureOne(pairs[i].pos, posActs.data() + (size_t)i * actFloats);
+            captureOne(pairs[i].neg, negActs.data() + (size_t)i * actFloats);
+            if ((i + 1) % 8 == 0 || i + 1 == nPairs) {
+                double el = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+                std::cerr << "  [Steer Capture] " << (i + 1) << "/" << nPairs << " pairs ("
+                          << std::fixed << std::setprecision(1) << el << " s)\n" << std::flush;
+            }
+        }
+        steerReady = savedSteerReady;
+        useMtp     = savedUseMtp;
+
+        std::ofstream fout(outActsBinPath, std::ios::binary);
+        if (!fout) {
+            std::cerr << "[Steer Capture] Failed to write output: " << outActsBinPath << "\n";
+            return false;
+        }
+        uint32_t hdr[4] = { CAP_ACTS_MAGIC, nPairs, NUM_LAYERS, HC_HIDDEN };
+        fout.write((const char *)hdr, sizeof(hdr));
+        fout.write((const char *)posActs.data(), posActs.size() * sizeof(float));
+        fout.write((const char *)negActs.data(), negActs.size() * sizeof(float));
+        fout.close();
+        double totEl = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
+        std::cerr << "[Steer Capture] Saved " << outActsBinPath << " (" << nPairs << " pairs x 40L x 8192d) in "
+                  << std::fixed << std::setprecision(1) << totEl << " s!\n" << std::flush;
+        return true;
     }
 
     // Diagnostic: compare B=4 reference prefill vs Chunked simdgroup_matrix prefill on 132 real tokens!
@@ -8259,6 +8506,8 @@ public:
         uint32_t nVisToks = 0;
         std::vector<int32_t> promptVisSlot;
         std::vector<Int4Pos> promptPosTHW;
+        // Section 25: Thinking-only steering state (invariant: matches computeInThinkFromHistory(tokens))
+        bool inThink = false;
     };
 
     std::vector<SessionSlot> daemonSlots;
@@ -8274,6 +8523,7 @@ public:
         bool isLast = false;
         bool stopForSnap = false;
         bool useMrope = false;
+        bool steerLast = false;
         uint32_t inSlot = 0;
         uint32_t outSlot = 0;
         uint32_t pleSlot = 0;
@@ -8548,6 +8798,7 @@ public:
         sl.pos               = sp.pos;
         sl.mtpPos            = sp.mtpPos;
         sl.tokens            = sp.tokens;
+        sl.inThink           = computeInThinkFromHistory(sl.tokens);
         sl.ngramHist0        = sp.ngH0;  ngramHist0  = sp.ngH0;
         sl.ngramHist1        = sp.ngH1;  ngramHist1  = sp.ngH1;
         sl.ngramSegPos       = sp.ngSeg; ngramSegPos = sp.ngSeg;
@@ -8777,10 +9028,12 @@ public:
             sl.tokens.insert(sl.tokens.end(), chunkPtr, chunkPtr + T);
             sl.pos += T;
             sl.prefillOffset += T;
+            if (isLast) sl.inThink = computeInThinkFromHistory(sl.tokens);
             curChunk.slotIdx = -1;
             curChunk.nextLayer = 0;
             curChunk.useMrope = false;
             curChunk.stopForSnap = false;
+            curChunk.steerLast = false;
         };
 
         // Case 1: Continue an in-flight layer-sliced chunk (L = 10..19, 20..29, 30..39)!
@@ -8794,7 +9047,8 @@ public:
             uint32_t startL  = curChunk.nextLayer;
             uint32_t endL    = std::min<uint32_t>(NUM_LAYERS, startL + std::max(1u, maxLayers));
             const uint32_t *chunkPtr = sl.pendingPrompt.data() + sl.prefillOffset;
-            curChunkUseMrope = curChunk.useMrope;
+            curChunkUseMrope  = curChunk.useMrope;
+            curChunkSteerLast = curChunk.steerLast;
 
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -8805,6 +9059,7 @@ public:
             }
             if (endL == NUM_LAYERS) encodeChunkTail(enc, T, isLast);
             [enc endEncoding];
+            curChunkSteerLast = false;
 
             bool hasAne = !aneJobs.empty();
             if (hasAne) aneAttn.submitJobs(std::move(aneJobs), &totalAneCalls);
@@ -8896,6 +9151,8 @@ public:
 
             memcpy(bChTokIds.contents, chunkPtr, T * sizeof(uint32_t));
             curChunkUseMrope = chUseMrope;
+            bool chSteerLast = isLast && (!steerThinkOnly || computeInThinkAfterAppend(sl.tokens, chunkPtr, T));
+            curChunkSteerLast = chSteerLast;
             uint32_t endL = std::min<uint32_t>(NUM_LAYERS, std::max(2u, maxLayers));
 
             id<MTLCommandBuffer> cb0 = [queue commandBuffer];
@@ -8925,6 +9182,7 @@ public:
             }
             if (endL == NUM_LAYERS) encodeChunkTail(enc1, T, isLast);
             [enc1 endEncoding];
+            curChunkSteerLast = false;
 
             bool hasAne = !aneJobs.empty();
             if (hasAne) aneAttn.submitJobs(std::move(aneJobs), &totalAneCalls);
@@ -8972,6 +9230,7 @@ public:
                 curChunk.isLast      = isLast;
                 curChunk.stopForSnap = stopForSnap;
                 curChunk.useMrope    = chUseMrope;
+                curChunk.steerLast   = chSteerLast;
                 curChunkUseMrope     = false;
                 curChunk.inSlot      = inSlot;
                 curChunk.outSlot     = outSlot;
@@ -8999,7 +9258,13 @@ public:
                 bool bStop = (isLast || stopForSnap) && (j + B == T);
                 uint32_t argOut[4] = {0}, outS[4] = {0};
                 double gMs = 0.0;
+                if (bLast && (!steerThinkOnly || computeInThinkAfterAppend(sl.tokens, chunkPtr + j, B))) {
+                    curSteerMask = (1u << (B - 1u));
+                } else {
+                    curSteerMask = 0u;
+                }
                 forwardBatch(chunkPtr + j, B, sl.pos, false, bLast, argOut, outS, nullptr, &gMs);
+                curSteerMask = 0u;
                 gSum += gMs;
                 if (useMtp) {
                     uint32_t extB = bStop ? (B - 1u) : B;
@@ -9012,6 +9277,7 @@ public:
                 }
                 sl.tokens.insert(sl.tokens.end(), chunkPtr + j, chunkPtr + j + B);
                 sl.pos += B;
+                if (bLast) sl.inThink = computeInThinkFromHistory(sl.tokens);
             }
             if (isLast || stopForSnap) {
                 copyHyperSlot(bHyperState, lastB - 1u, sl.bSavedHyper0, 0);
@@ -9108,6 +9374,12 @@ public:
         [enc0 setBytes:&ep length:sizeof(ep) atIndex:2];
         [enc0 dispatchThreads:MTLSizeMake(HIDDEN, S, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         memBarrier(enc0);
+
+        uint32_t multiSteerMask = 0u;
+        for (uint32_t si = 0; si < S; ++si) {
+            const auto &sl = daemonSlots[slotIdxs[si]];
+            if (!steerThinkOnly || advanceInThink(sl.inThink, sl.nextTok)) multiSteerMask |= (1u << si);
+        }
 
         auto encodeMultiLayer = [&](id<MTLComputeCommandEncoder> enc, uint32_t L) {
             const auto &lw = layers[L];
@@ -9363,6 +9635,7 @@ public:
             [enc setBytes:&S length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
+            encodeSteerHyper(enc, bHyperState, L, S, multiSteerMask, 0u);
         };
 
         encodeMultiLayer(enc0, 0);
@@ -9522,6 +9795,7 @@ public:
         for (uint32_t si = 0; si < S; si++) {
             auto &sl = daemonSlots[slotIdxs[si]];
             sl.tokens.push_back(sl.nextTok);
+            sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
             sl.pos++;
             sl.mtpPos = sl.pos - 1u;
             sl.prevNumAccept = 0;
@@ -9924,6 +10198,14 @@ public:
         }
 
         const uint32_t B = 4u;
+        uint32_t mtp2SteerMask = 0u;
+        for (uint32_t si = 0; si < 2u; ++si) {
+            const auto &sl = daemonSlots[pair[si]];
+            bool inT0 = !steerThinkOnly || advanceInThink(sl.inThink, sl.nextTok);
+            bool inT1 = !steerThinkOnly || advanceInThink(inT0, drafts[si]);
+            if (inT0) mtp2SteerMask |= (1u << (si * 2u + 0u));
+            if (inT1) mtp2SteerMask |= (1u << (si * 2u + 1u));
+        }
         auto encodeMtp2Layer = [&](id<MTLComputeCommandEncoder> enc, uint32_t L) {
             const auto &lw = layers[L];
             // Layer 1 PLE (B = 4 fused projections, 2 independent 2-token rollback conv updates!)
@@ -10169,6 +10451,7 @@ public:
             [enc setBytes:&B length:4 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             memBarrier(enc);
+            encodeSteerHyper(enc, bHyperState, L, B, mtp2SteerMask, 0u);
         };
 
         // CB0: Embed 4 tokens + Layer 0 (overlaps async SSD PLE!)
@@ -10698,6 +10981,8 @@ public:
                << "\"max_slots\":" << daemonSlots.size() << ","
                << "\"cache_hit_pct\":" << cacheHitPct << ","
                << "\"cached_tokens_total\":" << cumCachedToks << ","
+               << "\"steer_ready\":" << (steerReady ? "true" : "false") << ","
+               << "\"steer_alpha\":" << steerAlpha.load(std::memory_order_relaxed) << ","
                << "\"slots\":[";
             for (size_t i = 0; i < daemonSlots.size(); i++) {
                 const auto &sl = daemonSlots[i];
@@ -10786,6 +11071,8 @@ public:
                       << ",\"hw_chip\":\"" << hwChip << "\",\"hw_profile\":\"" << hwProfileName
                       << "\",\"gpu_cores\":" << hwGpuCores << ",\"tensor_ops\":false"
                       << ",\"amx\":" << (useAmx ? "true" : "false")
+                      << ",\"steer_ready\":" << (steerReady ? "true" : "false")
+                      << ",\"steer_alpha\":" << steerAlpha.load(std::memory_order_relaxed)
                       << "}\n" << std::flush;
         }
         emitTelem("IDLE", 1000.0, 0.0, 0.0, 0.0, 0.0, true);
@@ -10813,6 +11100,13 @@ public:
                 } else if (cmd == "PING") {
                     pingFlag.store(true, std::memory_order_relaxed);
                     qCv.notify_all();
+                } else if (cmd == "STEER") {
+                    float a = 0.0f;
+                    if (ss >> a) {
+                        steerAlpha.store(std::clamp(a, -5.0f, 5.0f), std::memory_order_relaxed);
+                        pingFlag.store(true, std::memory_order_relaxed);
+                        qCv.notify_all();
+                    }
                 } else if (cmd == "REQ") {
                     DaemonReq r;
                     ss >> r.id >> r.maxTokens >> r.temp >> r.topK >> r.mtpK >> r.clientTag >> r.tokFile;
@@ -11085,6 +11379,7 @@ public:
                     bindSlot(bestSlot);
                     resetState();
                     sl.tokens.clear();
+                    sl.inThink = false;
                     sl.pos = 0;
                     sl.mtpPos = 0;
                     sl.activeStateSlot = 0; activeStateSlot = 0;
@@ -11376,6 +11671,7 @@ public:
                         uint32_t verIn[8] = { sl.nextTok, draftToks[0], draftToks[1], draftToks[2], draftToks[3], draftToks[4], draftToks[5], 0 };
                         uint32_t targetOut[8] = {0}, outSlots[8] = {0};
                         NgramSnapshot ngSnaps[8];
+                        curSteerMask = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
                         if (B <= 4u) {
                             forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bHyperState;
@@ -11383,6 +11679,7 @@ public:
                             forwardBatchSpec8(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bMsHyper;
                         }
+                        curSteerMask = 0u;
 
                         const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
@@ -11411,7 +11708,11 @@ public:
                             }
                         }
                         sl.tokens.push_back(sl.nextTok);
-                        for (uint32_t a = 0; a < numAccept; a++) sl.tokens.push_back(draftToks[a]);
+                        sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+                        for (uint32_t a = 0; a < numAccept; a++) {
+                            sl.tokens.push_back(draftToks[a]);
+                            sl.inThink = advanceInThink(sl.inThink, draftToks[a]);
+                        }
 
                         commitSpeculativeState(outSlots, B, numAccept);
                         if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
@@ -11474,6 +11775,7 @@ public:
                         uint32_t verIn[8] = { sl.nextTok, copyDraft[0], copyDraft[1], copyDraft[2], copyDraft[3], copyDraft[4], copyDraft[5], 0 };
                         uint32_t targetOut[8] = {0}, outSlots[8] = {0};
                         NgramSnapshot ngSnaps[8];
+                        curSteerMask = buildSteerMaskForBatch(sl.inThink, verIn, B, steerThinkOnly);
                         if (B <= 4u) {
                             forwardBatch(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bHyperState;
@@ -11481,6 +11783,7 @@ public:
                             forwardBatchSpec8(verIn, B, sl.pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
                             curHidBuf = bMsHyper;
                         }
+                        curSteerMask = 0u;
 
                         const float *lgBase = (B <= 4u) ? (const float *)bLogits.contents : (const float *)bMsLogits.contents;
                         uint32_t numAccept = 0;
@@ -11509,7 +11812,11 @@ public:
                             }
                         }
                         sl.tokens.push_back(sl.nextTok);
-                        for (uint32_t a = 0; a < numAccept; a++) sl.tokens.push_back(copyDraft[a]);
+                        sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
+                        for (uint32_t a = 0; a < numAccept; a++) {
+                            sl.tokens.push_back(copyDraft[a]);
+                            sl.inThink = advanceInThink(sl.inThink, copyDraft[a]);
+                        }
 
                         commitSpeculativeState(outSlots, B, numAccept);
                         if (useNgramSSD) restoreNgramSnapshot(ngSnaps[numAccept]);
@@ -11563,9 +11870,12 @@ public:
                         }
                         uint32_t outT[4] = {0}, outS[4] = {0};
                         uint32_t fed = sl.nextTok;
+                        curSteerMask = (!steerThinkOnly || advanceInThink(sl.inThink, fed)) ? 1u : 0u;
                         forwardBatch(&fed, 1, sl.pos, false, true, outT, outS, nullptr, &gMs);
+                        curSteerMask = 0u;
                         curHidBuf = bHyperState;
                         sl.tokens.push_back(fed);
+                        sl.inThink = advanceInThink(sl.inThink, fed);
                         sl.pos++;
                         if (useMtp && sl.mtpSynced) sl.mtpPos++;
                         sl.nextTok = sampleFromLogits((const float *)bLogits.contents, sl.temp, sl.topP, sl.topK, sl.rng, outT[0]);
@@ -11678,6 +11988,7 @@ public:
                                 }
                                 sl.tokens.push_back(sl.nextTok);
                                 sl.tokens.push_back(drafts[si]);
+                                sl.inThink = advanceInThink(advanceInThink(sl.inThink, sl.nextTok), drafts[si]);
                                 sl.activeStateSlot = outSlots2[si][1];
                                 sl.ngramHist0 = outNg2[si][1].h0; sl.ngramHist1 = outNg2[si][1].h1; sl.ngramSegPos = outNg2[si][1].segPos;
                                 sl.prevAcceptedToks[0] = drafts[si];
@@ -11696,6 +12007,7 @@ public:
                             } else {
                                 // REJECTED: 0-ns rollback + 0-ns hidden buffer pointer swap!
                                 sl.tokens.push_back(sl.nextTok);
+                                sl.inThink = advanceInThink(sl.inThink, sl.nextTok);
                                 sl.activeStateSlot = outSlots2[si][0];
                                 sl.ngramHist0 = outNg2[si][0].h0; sl.ngramHist1 = outNg2[si][0].h1; sl.ngramSegPos = outNg2[si][0].segPos;
                                 std::swap(sl.bSavedHyper0, sl.bPrevAcceptHyper);
@@ -11868,6 +12180,13 @@ int main(int argc, char **argv) {
         bool daemonFlag = false;
         std::string saveCtxPath, loadCtxPath;
         std::string imgBinPath, dumpVisOutPath;
+        std::string capturePairsPath, captureOutPath;
+        std::string steerPath;
+        bool steerAlphaGiven = false;
+        float reqSteerAlpha = 0.0f;
+        bool steerLayersGiven = false;
+        uint32_t reqSteerLo = 0u, reqSteerHi = 39u;
+        bool steerAllTokensFlag = false;
         uint32_t mtpK = 3;
         bool mtpKGiven = false;
         bool frankensteinFlag = false;
@@ -11900,6 +12219,20 @@ int main(int argc, char **argv) {
             else if (a == "--load-ctx" && i + 1 < argc) loadCtxPath = argv[++i];
             else if (a == "--img-bin" && i + 1 < argc) imgBinPath = argv[++i];
             else if (a == "--dump-vis-out" && i + 1 < argc) dumpVisOutPath = argv[++i];
+            else if (a == "--capture-steer" && i + 2 < argc) { capturePairsPath = argv[++i]; captureOutPath = argv[++i]; }
+            else if (a == "--steer" && i + 1 < argc) steerPath = argv[++i];
+            else if (a == "--steer-alpha" && i + 1 < argc) { reqSteerAlpha = std::stof(argv[++i]); steerAlphaGiven = true; }
+            else if (a == "--steer-layers" && i + 1 < argc) {
+                std::string s = argv[++i];
+                auto dash = s.find('-');
+                if (dash != std::string::npos) {
+                    reqSteerLo = (uint32_t)std::stoul(s.substr(0, dash));
+                    reqSteerHi = (uint32_t)std::stoul(s.substr(dash + 1));
+                    steerLayersGiven = true;
+                }
+            }
+            else if (a == "--steer-all-tokens") steerAllTokensFlag = true;
+            else if (a == "--no-ane") useAne = false;
             else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
             else if (a == "--daemon") { daemonFlag = true; }
@@ -11953,9 +12286,14 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (promptIds.empty() && imgBinPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
-            std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein]\n";
+        if (promptIds.empty() && imgBinPath.empty() && capturePairsPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
+            std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein] [--steer f.steer] [--steer-alpha 1.0] [--steer-layers 14-26] [--capture-steer pairs.bin acts.bin]\n";
             return 1;
+        }
+        if (!capturePairsPath.empty()) {
+            if (reqChunkSize < 512u) reqChunkSize = 512u;
+            useAne = false;
+            useMtp = false;
         }
         uint32_t ckptSeqLen = 0;
         if (!loadCtxPath.empty()) {
@@ -11994,6 +12332,15 @@ int main(int argc, char **argv) {
         eng.useDeferredDn     = useDeferredDnFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
         if (!eng.init(weightsDir, metallib, fastQ8, fastQ4, useNgram, useMtp, useAmx, useAne, useRtQsa, reqMaxCtx, (uint32_t)reqKvQuant, reqChunkSize, useRtIndexer)) return 1;
+        if (!steerPath.empty()) {
+            if (!eng.loadSteerFile(steerPath)) return 1;
+            if (steerLayersGiven) eng.setSteerLayerRange(reqSteerLo, reqSteerHi);
+            if (steerAlphaGiven) eng.steerAlpha.store(reqSteerAlpha, std::memory_order_relaxed);
+            if (steerAllTokensFlag) eng.steerThinkOnly = false;
+        }
+        if (!capturePairsPath.empty()) {
+            return eng.runCaptureSteer(capturePairsPath, captureOutPath) ? 0 : 1;
+        }
         if (daemonFlag) { eng.runDaemon(mtpK); return 0; }
         if (testBatch) { eng.testBatchParity(); return 0; }
         if (testChunk) { eng.testChunkParity(); return 0; }
@@ -12056,7 +12403,13 @@ int main(int argc, char **argv) {
                     uint32_t B = (uint32_t)std::min<size_t>(4, nPrompt - i);
                     bool isLast = (i + B == nPrompt);
                     uint32_t argmaxOut[4] = {0}, outSlots[4] = {0};
+                    if (isLast && (!eng.steerThinkOnly || Qwen4MetalEngine::computeInThinkFromHistory(promptIds))) {
+                        eng.curSteerMask = (1u << (B - 1u));
+                    } else {
+                        eng.curSteerMask = 0u;
+                    }
                     eng.forwardBatch(&promptIds[i], B, pos, false, isLast, argmaxOut, outSlots);
+                    eng.curSteerMask = 0u;
                     if (eng.useMtp) {
                         uint32_t extB = isLast ? (B - 1) : B;
                         if (extB > 0) {
@@ -12090,6 +12443,7 @@ int main(int argc, char **argv) {
         std::cout << "TOK " << nextTok << "\n" << std::flush;
 
         // Decode loop
+        bool cliInThink = Qwen4MetalEngine::computeInThinkFromHistory(promptIds);
         auto dc0 = std::chrono::high_resolution_clock::now();
         double sumGpuMs = 0.0;
         int generated = 1;
@@ -12120,7 +12474,9 @@ int main(int argc, char **argv) {
                 uint32_t verIn[4] = { nextTok, draftToks[0], draftToks[1], draftToks[2] };
                 uint32_t targetOut[4] = {0}, outSlots[4] = {0};
                 Qwen4MetalEngine::NgramSnapshot ngSnaps[4];
+                eng.curSteerMask = Qwen4MetalEngine::buildSteerMaskForBatch(cliInThink, verIn, B, eng.steerThinkOnly);
                 eng.forwardBatch(verIn, B, pos, true, true, targetOut, outSlots, ngSnaps, &verMs);
+                eng.curSteerMask = 0u;
 
                 // 3. Lossless Greedy Verification!
                 uint32_t numAccept = 0;
@@ -12135,6 +12491,8 @@ int main(int argc, char **argv) {
                     }
                     if (tok == 248046 || tok == 248044) { hitEos = true; break; }
                 }
+                cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, nextTok);
+                for (uint32_t a = 0; a < numAccept; ++a) cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, draftToks[a]);
 
                 // 0-ns state commit to exact accepted slot (deferred DeltaNet tape replay)!
                 eng.commitSpeculativeState(outSlots, B, numAccept);
@@ -12202,7 +12560,11 @@ int main(int argc, char **argv) {
                 if (nextTok == 248046 || nextTok == 248044) break; // <|im_end|> or <|endoftext|>
                 double gpuMs = 0.0;
                 auto tA = std::chrono::high_resolution_clock::now();
-                nextTok = eng.forwardToken(nextTok, pos++, true, temp, topK, rng, &gpuMs);
+                uint32_t fedCli = nextTok;
+                eng.curSteerMask = (!eng.steerThinkOnly || Qwen4MetalEngine::advanceInThink(cliInThink, fedCli)) ? 1u : 0u;
+                nextTok = eng.forwardToken(fedCli, pos++, true, temp, topK, rng, &gpuMs);
+                eng.curSteerMask = 0u;
+                cliInThink = Qwen4MetalEngine::advanceInThink(cliInThink, fedCli);
                 auto tB = std::chrono::high_resolution_clock::now();
                 double wMs = std::chrono::duration<double, std::milli>(tB - tA).count();
                 sumGpuMs += gpuMs;

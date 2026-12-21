@@ -8729,3 +8729,53 @@ kernel void k_scatter_vision_repeat4(device const float* visEmb [[buffer(0)]],
         xChunk[base + (ulong)s * p.H + d] = v;
     }
 }
+
+// ============================================================================
+// Section 25: Thinking-Only Contrastive Activation Steering (CAA) & Span Capture
+// ============================================================================
+struct SteerHyperParams {
+    uint  B;          // number of tokens starting at tokOffset (1..8)
+    uint  hcHidden4;  // HC_HIDDEN / 4 = 2048
+    uint  layer;      // 0..39
+    float alpha;      // effective alpha = steerAlpha * steerLayerScale[layer]
+    uint  tokMask;    // bit bi (0..B-1) = 1 -> steer token (tokOffset + bi)
+    uint  tokOffset;  // token offset inside hyperState (0 for decode, T-1 for prefill tail)
+    uint  pad0;
+    uint  pad1;
+};
+
+// Dispatch: threads = (2048, B, 1), tg = (256, 1, 1)
+kernel void k_steer_add_hyper(device float4*       hyperState [[buffer(0)]],
+                              device const float4* steerVecs  [[buffer(1)]],
+                              constant SteerHyperParams& p    [[buffer(2)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint idx = gid.x;
+    uint bi  = gid.y;
+    if (idx >= p.hcHidden4 || bi >= p.B) return;
+    if (((p.tokMask >> bi) & 1u) == 0u) return;
+    ulong dst = (ulong)(p.tokOffset + bi) * (ulong)p.hcHidden4 + (ulong)idx;
+    ulong src = (ulong)p.layer * (ulong)p.hcHidden4 + (ulong)idx;
+    hyperState[dst] += steerVecs[src] * p.alpha;
+}
+
+struct CaptureSpanParams {
+    uint spanStart;   // inclusive token index in bChHyper
+    uint spanEnd;     // exclusive token index in bChHyper
+    uint layer;       // 0..39
+    uint hcHidden4;   // 2048
+};
+
+// Dispatch: threads = (2048, 1, 1), tg = (256, 1, 1)
+kernel void k_capture_span_mean_hyper(device const float4* chHyper [[buffer(0)]],
+                                      device float4*       outActs [[buffer(1)]],
+                                      constant CaptureSpanParams& p [[buffer(2)]],
+                                      uint idx [[thread_position_in_grid]]) {
+    if (idx >= p.hcHidden4) return;
+    uint cnt = (p.spanEnd > p.spanStart) ? (p.spanEnd - p.spanStart) : 0u;
+    float4 acc = float4(0.0f);
+    for (uint t = p.spanStart; t < p.spanEnd; ++t) {
+        acc += chHyper[(ulong)t * (ulong)p.hcHidden4 + (ulong)idx];
+    }
+    float inv = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
+    outActs[(ulong)p.layer * (ulong)p.hcHidden4 + (ulong)idx] = acc * inv;
+}

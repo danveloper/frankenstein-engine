@@ -269,6 +269,7 @@ struct CyberpunkHUDView: View {
     let onSelectModel: (FrankensteinModel) -> Void
     let onDemoPulse: () -> Void
     let onResetStats: () -> Void
+    let onCycleGrit: () -> Void
     let onClose: () -> Void
 
     private var accent: Color { Cyber.phaseColor(state.phase) }
@@ -336,6 +337,13 @@ struct CyberpunkHUDView: View {
 
             Spacer(minLength: 2)
 
+            if state.activeModel == .qwen4 && state.steerReady {
+                let on = state.steerAlpha >= 0.05
+                let lbl = on ? String(format: "GRIT %.2g", state.steerAlpha) : "GRIT OFF"
+                cyberIconButton(label: lbl, active: on, color: Cyber.laserOrange) {
+                    onCycleGrit()
+                }
+            }
             cyberIconButton(label: state.statsResetFlash ? "RST✓" : "↻RST", active: state.statsResetFlash, color: Cyber.emerald) {
                 onResetStats()
             }
@@ -552,6 +560,15 @@ struct CyberpunkHUDView: View {
                 ctxButton("128K", 131072)
                 ctxButton("256K", 262144)
                 ctxButton("1M",   1048576)
+            }
+
+            if state.activeModel == .qwen4 && state.steerReady {
+                let on = state.steerAlpha >= 0.05
+                let lbl = on ? String(format: "GRIT %.2g", state.steerAlpha) : "GRIT OFF"
+                cyberIconButton(label: lbl, active: on, color: Cyber.laserOrange) {
+                    onCycleGrit()
+                }
+                .help("Thinking-only grit activation steering (L20-L27). Click to cycle OFF / 0.75 / 1.0 / 1.25 live.")
             }
 
             cyberIconButton(label: "⚡PULSE", active: false, color: Cyber.amber) {
