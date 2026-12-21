@@ -2531,10 +2531,11 @@ struct NemotronEngine {
     // every other GEMV path (a few ulp on ~15% of rows), so neither seg16 nor quad reproduces them; quadx
     // does, with the stock kernels' summation order spelled out (opt-in nemWideLargeB, selfTestWideLargeB).
     bool wideGemvBypass = false; // selfTestWide: encode the stock reference
-    id<MTLComputePipelineState> wideGemvPso(const AffineWeight &w, uint32_t B, uint32_t M, uint32_t &rowsPerTg) const {
+    id<MTLComputePipelineState> wideGemvPso(const AffineWeight &w, uint32_t B, uint32_t M, uint32_t &rowsPerTg,
+                                            size_t xOff = 0) const {
         if (!wideGemvOn || wideGemvBypass || w.bits != 8u || B == 0u || B > 8u || (w.wOff & 3ull) || (w.K & 63u)) return nil;
         if (M >= 8192u && B >= 6u) {
-            if (!wideLargeBOn) return nil;
+            if (!wideLargeBOn || (xOff & 15u)) return nil;  // quadx reads X in 16-byte words
             rowsPerTg = 8u;
             return pW8QuadX[B];
         }
@@ -2560,7 +2561,7 @@ struct NemotronEngine {
             tmuOpsAccum.fetch_add((uint64_t)B * M * (w.K >> 1), std::memory_order_relaxed);
         }
         uint32_t wideRows = 0;
-        if (id<MTLComputePipelineState> wp = wideGemvPso(w, B, M, wideRows)) {
+        if (id<MTLComputePipelineState> wp = wideGemvPso(w, B, M, wideRows, xOff)) {
             [enc setComputePipelineState:wp];
             [enc setBuffer:xF16 offset:xOff atIndex:0];
             [enc setBuffer:shards[w.shardIdx].buf offset:0 atIndex:1];
