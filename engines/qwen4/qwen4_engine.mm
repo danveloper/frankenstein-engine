@@ -1449,7 +1449,7 @@ public:
     id<MTLComputePipelineState> pMoeGateUpDedupB16, pMoeDownHcInjDedupB16, pQ4GemvB16, pAddBcast4F32, pDnConvSiluSessInplace;
     id<MTLComputePipelineState> pBitopQsaSignHash;
     // Section 22: B <= 8 Speculative Rollback pipelines (MTP K <= 6 + Fused S=2 + MTP-K1!)
-    id<MTLComputePipelineState> pPleConvAddB8, pDnConvSpecB8, pDnStepSpecB8, pQsaIdxUpdB8;
+    id<MTLComputePipelineState> pPleConvAddB8, pDnConvSpecB8, pDnConvSpecSoloOrder, pDnStepSpecB8, pQsaIdxUpdB8;
     // Section 23: Yukon Overdrive pipelines (Draft Vocab Shortlist + Deferred DeltaNet Tape Replay!)
     id<MTLComputePipelineState> pQ4GemvShort, pQ4GemvBShort, pArgmax2Short, pArgmax2BShort;
     id<MTLComputePipelineState> pDnStepBDef, pDnStepSpecB8Def, pDnTapeFlush;
@@ -1841,6 +1841,7 @@ public:
         pBitopQsaSignHash      = mk(@"k_bitop_qsa_sign_hash");
         pPleConvAddB8          = mk(@"k_ple_dilated_conv_add_b8");
         pDnConvSpecB8          = mk(@"k_dn_conv_silu_spec_b8");
+        pDnConvSpecSoloOrder   = mk(@"k_dn_conv_silu_spec_solo_order");
         pDnStepSpecB8          = mk(@"k_deltanet_step_spec_b8");
         pQsaIdxUpdB8           = mk(@"k_qsa_idx_update_q8_b8");
         pQ4GemvShort           = mk(@"k_q4_gemv_shortlist");
@@ -4130,21 +4131,6 @@ public:
         memBarrier(enc);
     }
 
-    void encodeDeltaNetQkvConv(id<MTLComputeCommandEncoder> enc, const LayerWeights &lw,
-                               id<MTLBuffer> input, id<MTLBuffer> convStates, size_t outputOffset,
-                               uint32_t B, uint32_t inSlot, const uint32_t outSlots[4], bool writeAll) {
-        Mxfp4ConvBParams cp = { lw.dnQkv.packOff, lw.dnQkv.scaleOff, lw.dnConv1d.byteOff, lw.dnQkv.M, lw.dnQkv.K,
-                                B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
-        [enc setComputePipelineState:aluPso(pMxfp4ConvSiluB, pMxfp4ConvSiluR4, B)];
-        [enc setBuffer:shards[lw.dnQkv.shardIdx] offset:0 atIndex:0];
-        [enc setBuffer:shards[lw.dnConv1d.shardIdx] offset:0 atIndex:1];
-        [enc setBuffer:input offset:0 atIndex:2];
-        [enc setBuffer:bQkv offset:outputOffset atIndex:3];
-        [enc setBuffer:convStates offset:0 atIndex:4];
-        [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnQkv.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-
     void encodeLayerBatch(__strong id<MTLComputeCommandEncoder> &enc, uint32_t L, uint32_t basePos, uint32_t B, uint32_t pleSlot,
                           uint32_t inSlot, const uint32_t outSlots[4], bool writeAll) {
         const auto &lw = layers[L];
@@ -4194,7 +4180,15 @@ public:
         if (lw.isLinear) {
             int li = lw.linearIdx;
             psec(enc, QwenDecodeProfiler::S_DN_PROJ);
-            encodeDeltaNetQkvConv(enc, lw, bMixedInH4, bDnConvStates[li], 0, B, inSlot, outSlots, writeAll);
+            Mxfp4ConvBParams cp = { lw.dnQkv.packOff, lw.dnQkv.scaleOff, lw.dnConv1d.byteOff, lw.dnQkv.M, lw.dnQkv.K, B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
+            [enc setComputePipelineState:aluPso(pMxfp4ConvSiluB, pMxfp4ConvSiluR4, B)];
+            [enc setBuffer:shards[lw.dnQkv.shardIdx] offset:0 atIndex:0];
+            [enc setBuffer:shards[lw.dnConv1d.shardIdx] offset:0 atIndex:1];
+            [enc setBuffer:bMixedInH4 offset:0 atIndex:2];
+            [enc setBuffer:bQkv offset:0 atIndex:3];
+            [enc setBuffer:bDnConvStates[li] offset:0 atIndex:4];
+            [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnQkv.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             encodeMxfp4Batch(enc, lw.dnZ, bMixedInH4, bZ, B);
             encodeMxfp4Batch(enc, lw.dnA, bMixedInH4, bA, B);
@@ -10436,29 +10430,24 @@ public:
 
             if (lw.isLinear) {
                 int li = lw.linearIdx;
+                encodeMxfp4Batch(enc, lw.dnQkv, bMixedInH4, bQkv, B);
                 encodeMxfp4Batch(enc, lw.dnZ,   bMixedInH4, bZ,   B);
                 encodeMxfp4Batch(enc, lw.dnA,   bMixedInH4, bA,   B);
                 encodeMxfp4Batch(enc, lw.dnB,   bMixedInH4, bB,   B);
                 memBarrier(enc);
 
-                // Match solo K=1 convolution arithmetic and keep each slot's rollback states.
-                // bCoreOutH4 is scratch here until the recurrence writes its output below.
+                [enc setComputePipelineState:pDnConvSpecSoloOrder];
                 for (uint32_t si = 0; si < 2u; si++) {
                     auto &sl = daemonSlots[pair[si]];
-                    uint32_t tOff = si * 2u;
-                    uint32_t dims[2] = { HIDDEN, 2u };
-                    [enc setComputePipelineState:pPackF16ToH4B16];
-                    [enc setBuffer:bMixedInF16 offset:(size_t)tOff * HIDDEN * sizeof(__fp16) atIndex:0];
-                    [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
-                    [enc setBytes:dims length:sizeof(dims) atIndex:2];
-                    [enc dispatchThreads:MTLSizeMake(HIDDEN, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    memBarrier(enc);
-
-                    uint32_t outSlots[4] = { outSlots2[si][0], outSlots2[si][1], 0, 0 };
-                    encodeDeltaNetQkvConv(enc, lw, bCoreOutH4, sl.bDnConvStates[li],
-                                          (size_t)tOff * 8192u * sizeof(float), 2u, sl.activeStateSlot, outSlots, true);
-                    memBarrier(enc);
+                    DnConvSpecB8Params cp = { lw.dnConv1d.byteOff, 2u, sl.activeStateSlot, 1u,
+                                              { outSlots2[si][0], outSlots2[si][1], 0, 0, 0, 0, 0, 0 } };
+                    [enc setBuffer:bQkv offset:(size_t)(si * 2u) * 8192 * 4 atIndex:0];
+                    [enc setBuffer:sl.bDnConvStates[li] offset:0 atIndex:1];
+                    [enc setBuffer:shards[lw.dnConv1d.shardIdx] offset:0 atIndex:2];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(8192, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
+                memBarrier(enc);
 
                 [enc setComputePipelineState:pDnStepSpecB8];
                 for (uint32_t si = 0; si < 2u; si++) {

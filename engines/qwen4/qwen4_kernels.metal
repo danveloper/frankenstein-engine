@@ -7309,11 +7309,9 @@ struct DnConvSpecB8Params {
 };
 
 // In-place causal Conv1d + SiLU on qkvBuf[B * 8192] with 8-slot speculative rollback!
-kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)]],
-                                   device float* convStates          [[buffer(1)]],
-                                   device const uchar* shardConv     [[buffer(2)]],
-                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
-                                   uint row [[thread_position_in_grid]]) {
+template <bool SoloOrder>
+inline void dn_conv_silu_spec(device float* qkvBuf, device float* convStates,
+                             device const uchar* shardConv, constant DnConvSpecB8Params& p, uint row) {
     if (row >= 8192u) return;
     device const packed_ushort4* wAll = (device const packed_ushort4*)(shardConv + p.convWByteOff);
     ushort4 rw = ushort4(wAll[row]);
@@ -7326,7 +7324,16 @@ kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)
 
     for (uint t = 0u; t < p.B; ++t) {
         float cur = qkvBuf[(ulong)t * 8192ul + row];
-        qkvBuf[(ulong)t * 8192ul + row] = silu_f32(w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur);
+        float sum;
+        if (SoloOrder) {
+            // Match the solo projection+convolution kernel's accumulation and rounding.
+            float history = fma(w1, h1, w2 * h2);
+            history = fma(w0, h0, history);
+            sum = fma(w3, cur, history);
+        } else {
+            sum = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        }
+        qkvBuf[(ulong)t * 8192ul + row] = silu_f32(sum);
         h0 = h1; h1 = h2; h2 = cur;
         if (p.writeAll != 0u || t + 1u == p.B) {
             ulong oBase = (ulong)p.outSlots[t] * 24576ul;
@@ -7335,6 +7342,22 @@ kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)
             convStates[oBase + 2u * 8192u + row] = h2;
         }
     }
+}
+
+kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)]],
+                                   device float* convStates          [[buffer(1)]],
+                                   device const uchar* shardConv     [[buffer(2)]],
+                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
+                                   uint row [[thread_position_in_grid]]) {
+    dn_conv_silu_spec<false>(qkvBuf, convStates, shardConv, p, row);
+}
+
+kernel void k_dn_conv_silu_spec_solo_order(device float* qkvBuf              [[buffer(0)]],
+                                   device float* convStates          [[buffer(1)]],
+                                   device const uchar* shardConv     [[buffer(2)]],
+                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
+                                   uint row [[thread_position_in_grid]]) {
+    dn_conv_silu_spec<true>(qkvBuf, convStates, shardConv, p, row);
 }
 
 struct DeltaNetStepSpecB8Params {
