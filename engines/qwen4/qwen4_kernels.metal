@@ -3326,28 +3326,112 @@ kernel void k_qsa_idx_top512_thresh(device const uint* histBuf [[buffer(0)]], //
     }
 }
 
-// Collect exact Top-512 group indices into selGroups[B * 512]! Grid: (ceil(maxGroupsT / 256), B) x 256 threads
-kernel void k_qsa_idx_top512_collect(device const float* scoresIn  [[buffer(0)]],
-                                     device atomic_uint* metaBuf   [[buffer(1)]], // [B * 4]
-                                     device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
-                                     constant QsaIdxScoreParams& p [[buffer(3)]],
-                                     uint tid   [[thread_index_in_threadgroup]],
-                                     uint2 tgid [[threadgroup_position_in_grid]]) {
+// Deterministic Top-512 group compaction (count + scatter). The old single-pass collect handed out output
+// slots with atomic_fetch_add, so (a) the order of selGroups depended on GPU scheduling, which changed the
+// FP accumulation order in the sparse attention, and (b) when more groups tied in the threshold bin than
+// there were free slots, WHICH ties got in depended on scheduling too. Above 2,048 tokens that made greedy
+// output vary run to run. Now the selection is the strict-above-threshold groups plus the lowest-index
+// threshold-bin groups, written in ascending group order: identical every run.
+//
+// Pass 1: per 256-group block, count strict (bin > th) and tie (bin == th) groups. Packed (strict | tie << 16)
+// into blockCnt[bi * 2048 + block], which reuses the per-query 2048-bin histogram region (dead once the
+// threshold kernel has run; it is re-zeroed before every scoring pass). 1M context = 262,144 groups = 1,024
+// blocks, so it always fits. Grid: (ceil(maxGroupsT / 256), B) x 256 threads.
+// The params only need {baseSeqLen, scoreStride}: QsaIdxScoreParams and QsaIdxSbParams share that prefix.
+inline uint qsa_top512_bin(device const float* scoresRow, uint g) {
+    return min(2047u, as_type<uint>(scoresRow[g]) >> 20u);
+}
+
+kernel void k_qsa_idx_top512_count(device const float* scoresIn  [[buffer(0)]],
+                                   device const uint* metaBuf    [[buffer(1)]], // [B * 4]: threshBin, strictCnt
+                                   device uint* blockCnt         [[buffer(2)]], // [B * 2048] (histogram region)
+                                   constant QsaIdxScoreParams& p [[buffer(3)]],
+                                   uint tid  [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg   [[simdgroup_index_in_threadgroup]],
+                                   uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint sgCnt[8];
     uint bi = tgid.y;
     uint nGroups = (p.baseSeqLen + bi) >> 2u;
     uint g = tgid.x * 256u + tid;
-    if (g >= nGroups) return;
-    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
-    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
-    uint bin = min(2047u, as_type<uint>(scoresIn[(ulong)bi * p.scoreStride + g]) >> 20u);
-    if (bin > th) {
-        uint slot = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], 1u, memory_order_relaxed);
-        if (slot < 512u) selGroupsOut[bi * 512u + slot] = g;
-    } else if (bin == th) {
-        uint eq = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], 1u, memory_order_relaxed);
-        uint slot = strictCnt + eq;
-        if (slot < 512u) selGroupsOut[bi * 512u + slot] = g;
+    uint th = metaBuf[bi * 4u + 0u];
+    uint v = 0u;
+    if (g < nGroups) {
+        uint bin = qsa_top512_bin(scoresIn + (ulong)bi * p.scoreStride, g);
+        v = (bin > th) ? 1u : ((bin == th) ? 0x10000u : 0u);
     }
+    v = simd_sum(v); // <= 32 per field per simdgroup: no carry between the 16-bit halves
+    if (lane == 0u) sgCnt[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint t = 0u;
+        for (uint i = 0u; i < 8u; ++i) t += sgCnt[i];
+        blockCnt[bi * 2048u + tgid.x] = t;
+    }
+}
+
+// Pass 2: each block sums the counts of the blocks before it (exclusive prefix), ranks its own groups with
+// a threadgroup scan and writes them to fixed slots. Grid identical to pass 1.
+inline void qsa_top512_scatter(device const float* scoresRow, device const uint* blockCntRow, device uint* selOut,
+                               uint nGroups, uint th, uint strictCnt, uint blk,
+                               uint tid, uint lane, uint sg,
+                               threadgroup uint2* sgTot, threadgroup uint2* sgBase) {
+    // Exclusive prefix over earlier blocks (split fields: the tie total can exceed 16 bits at long context).
+    uint2 acc = uint2(0u);
+    for (uint j = tid; j < blk; j += 256u) {
+        uint c = blockCntRow[j];
+        acc += uint2(c & 0xFFFFu, c >> 16u);
+    }
+    acc = uint2(simd_sum(acc.x), simd_sum(acc.y));
+    if (lane == 0u) sgTot[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 base = uint2(0u);
+    for (uint i = 0u; i < 8u; ++i) base += sgTot[i];
+    // Nothing of this block can land in a slot: every strict group before it already used up strictCnt
+    // and the tie slots are full. Uniform across the threadgroup, so the early return is safe.
+    if (base.x >= strictCnt && strictCnt + base.y >= 512u) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup); // sgTot is reused below
+
+    uint g = blk * 256u + tid;
+    uint isS = 0u, isE = 0u;
+    if (g < nGroups) {
+        uint bin = qsa_top512_bin(scoresRow, g);
+        isS = (bin > th) ? 1u : 0u;
+        isE = (bin == th) ? 1u : 0u;
+    }
+    uint rS = simd_prefix_exclusive_sum(isS);
+    uint rE = simd_prefix_exclusive_sum(isE);
+    uint2 tot = uint2(simd_sum(isS), simd_sum(isE));
+    if (lane == 0u) sgTot[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint2 run = uint2(0u);
+        for (uint i = 0u; i < 8u; ++i) { sgBase[i] = run; run += sgTot[i]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (isS != 0u) {
+        uint slot = base.x + sgBase[sg].x + rS; // < strictCnt < 512
+        if (slot < 512u) selOut[slot] = g;
+    } else if (isE != 0u) {
+        uint slot = strictCnt + base.y + sgBase[sg].y + rE;
+        if (slot < 512u) selOut[slot] = g;
+    }
+}
+
+kernel void k_qsa_idx_top512_scatter(device const float* scoresIn  [[buffer(0)]],
+                                     device const uint* metaBuf    [[buffer(1)]], // [B * 4]
+                                     device uint* selGroupsOut     [[buffer(2)]], // [B * 512]
+                                     constant QsaIdxScoreParams& p [[buffer(3)]],
+                                     device const uint* blockCnt   [[buffer(4)]], // [B * 2048] from pass 1
+                                     uint tid  [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg   [[simdgroup_index_in_threadgroup]],
+                                     uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
+    uint bi = tgid.y;
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + bi * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x,
+                       tid, lane, sg, sgTot, sgBase);
 }
 
 // Unified 1M-Context Sparse FlashDecoding Attention (FP16 / Q8_0 / Q4_0 KV + Exact QSA Top-512 Groups + Tail!)
@@ -4721,28 +4805,21 @@ kernel void k_qsa_idx_score_hist_sb16(device const float* idxQ       [[buffer(0)
     }
 }
 
-kernel void k_qsa_idx_top512_collect_sb(device const float* scoresIn  [[buffer(0)]],
-                                        device atomic_uint* metaBuf   [[buffer(1)]], // [sbLen * 4]
+// Prefill super-block variant of k_qsa_idx_top512_scatter (pass 1 is k_qsa_idx_top512_count): output rows at tOff + bi.
+kernel void k_qsa_idx_top512_scatter_sb(device const float* scoresIn  [[buffer(0)]],
+                                        device const uint* metaBuf    [[buffer(1)]], // [sbLen * 4]
                                         device uint* selGroupsOut     [[buffer(2)]], // [T * 512]
                                         constant QsaIdxSbParams& p    [[buffer(3)]],
-                                        uint tid   [[thread_index_in_threadgroup]],
+                                        device const uint* blockCnt   [[buffer(4)]], // [sbLen * 2048]
+                                        uint tid  [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg   [[simdgroup_index_in_threadgroup]],
                                         uint2 tgid [[threadgroup_position_in_grid]]) {
+    threadgroup uint2 sgTot[8], sgBase[8];
     uint bi = tgid.y;
-    uint nGroups = (p.baseSeqLen + bi) >> 2u;
-    uint g = tgid.x * 256u + tid;
-    if (g >= nGroups) return;
-    uint th        = atomic_load_explicit(&metaBuf[bi * 4u + 0u], memory_order_relaxed);
-    uint strictCnt = atomic_load_explicit(&metaBuf[bi * 4u + 1u], memory_order_relaxed);
-    uint bin = min(2047u, as_type<uint>(scoresIn[(ulong)bi * p.scoreStride + g]) >> 20u);
-    uint outBase = (p.tOff + bi) * 512u;
-    if (bin > th) {
-        uint slot = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 2u], 1u, memory_order_relaxed);
-        if (slot < 512u) selGroupsOut[outBase + slot] = g;
-    } else if (bin == th) {
-        uint eq = atomic_fetch_add_explicit(&metaBuf[bi * 4u + 3u], 1u, memory_order_relaxed);
-        uint slot = strictCnt + eq;
-        if (slot < 512u) selGroupsOut[outBase + slot] = g;
-    }
+    qsa_top512_scatter(scoresIn + (ulong)bi * p.scoreStride, blockCnt + bi * 2048u, selGroupsOut + (p.tOff + bi) * 512u,
+                       (p.baseSeqLen + bi) >> 2u, metaBuf[bi * 4u + 0u], metaBuf[bi * 4u + 1u], tgid.x,
+                       tid, lane, sg, sgTot, sgBase);
 }
 
 // Chunked Sparse QSA FlashAttention -> writes row-major half coreOut[T, 4096]!
