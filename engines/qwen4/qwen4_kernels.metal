@@ -3933,6 +3933,20 @@ struct GemmMxfp4ChunkParams {
     uint  postOp;
 };
 
+// Arithmetic E2M1 nibble -> half. Bit-exact with E2M1_H LUT (values 0,0.5,1,1.5,2,3,4,6 + sign)
+// but avoids dynamic constant-array indexing (which compiles to select chains / spills on Apple GPU).
+// mag>=2: value = (1 + 0.5*(mag&1)) * 2^((mag>>1)-1)  ->  half bits 0x3800 + ((mag>>1)<<10) + ((mag&1)<<9)
+inline half mxfp4_nib_half(uint n) {
+    uint mag = n & 7u;
+    half v;
+    if (mag >= 2u) {
+        v = as_type<half>(ushort(0x3800u + ((mag >> 1u) << 10u) + ((mag & 1u) << 9u)));
+    } else {
+        v = (mag == 1u) ? 0.5h : 0.0h;
+    }
+    return (n & 8u) ? -v : v;
+}
+
 // Generic OCP MXFP4 simdgroup_matrix GEMM: Y[T, M] = X_f16[T, K] * W_mxfp4[M, K]^T
 // Tile: BT=64, BM=32, BK=32 + 1 KiB Hardware TMU RG16F FP4->FP16 dequantizer!
 // Grid: (ceil(M/32), ceil(T/64)) x 128 threads
@@ -3986,10 +4000,10 @@ kernel void k_gemm_mxfp4_chunk(device const uchar* shard        [[buffer(0)]],
         if (mGlob < p.M) {
             half sc = half(e8m0_to_f32(shard[p.scaleByteOff + (ulong)mGlob * Kb + b]));
             uint w = as_type<uint>(uchar4(*(device const packed_uchar4*)(shard + p.packByteOff + (ulong)mGlob * (p.K >> 1u) + b * 16u + qIdx * 4u)));
-            sW[qLoc + 0u][rLoc] = E2M1_H[ w        & 15u] * sc; sW[qLoc + 1u][rLoc] = E2M1_H[(w >>  4) & 15u] * sc;
-            sW[qLoc + 2u][rLoc] = E2M1_H[(w >>  8) & 15u] * sc; sW[qLoc + 3u][rLoc] = E2M1_H[(w >> 12) & 15u] * sc;
-            sW[qLoc + 4u][rLoc] = E2M1_H[(w >> 16) & 15u] * sc; sW[qLoc + 5u][rLoc] = E2M1_H[(w >> 20) & 15u] * sc;
-            sW[qLoc + 6u][rLoc] = E2M1_H[(w >> 24) & 15u] * sc; sW[qLoc + 7u][rLoc] = E2M1_H[(w >> 28) & 15u] * sc;
+            sW[qLoc + 0u][rLoc] = mxfp4_nib_half(w & 15u) * sc; sW[qLoc + 1u][rLoc] = mxfp4_nib_half((w >>  4) & 15u) * sc;
+            sW[qLoc + 2u][rLoc] = mxfp4_nib_half((w >>  8) & 15u) * sc; sW[qLoc + 3u][rLoc] = mxfp4_nib_half((w >> 12) & 15u) * sc;
+            sW[qLoc + 4u][rLoc] = mxfp4_nib_half((w >> 16) & 15u) * sc; sW[qLoc + 5u][rLoc] = mxfp4_nib_half((w >> 20) & 15u) * sc;
+            sW[qLoc + 6u][rLoc] = mxfp4_nib_half((w >> 24) & 15u) * sc; sW[qLoc + 7u][rLoc] = mxfp4_nib_half((w >> 28) & 15u) * sc;
         } else {
             for (uint i = 0u; i < 8u; ++i) sW[qLoc + i][rLoc] = 0.0h;
         }
