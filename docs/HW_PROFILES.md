@@ -71,6 +71,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
 | Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
 | Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
+| Nemotron line-coalesced 8-bit GEMVs also for M ≥ 8192 at B = 6–8 (needs `NEM_WIDE_GEMV`; bit-identical with this Metal compiler, otherwise within a tolerance) | off | off | `NEM_WIDE_LARGE_B` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |

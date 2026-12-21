@@ -109,6 +109,8 @@ struct HwProfile {
     // ---- Nemotron decode / speculative verify (B = 1..8) ----
     bool     nemWideGemv      = false; // line-coalesced 8-bit dense GEMVs (bit-identical to stock; startup self-test)
     bool     nemWideMoe       = false; // line-coalesced 4-bit routed-expert decode + verify kernels (same)
+    bool     nemWideLargeB    = false; // also M >= 8192 (in_proj, LM head) at B = 6..8 (needs nemWideGemv). Bit-identical
+                                       // with this Metal compiler, else accepted within a tolerance. Opt-in everywhere.
 
     // ---- Qwen4 ----
     uint32_t qwenMtpK         = 3;     // default MTP draft depth (daemon + CLI)
@@ -157,6 +159,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museTensorAttn  = true;   // prefill attention 3-3.5x faster (microbenchmark), see docs
         p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
         p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
+        p.nemWideLargeB   = false;  // opt-in (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
         v.push_back(p);
     }
@@ -275,6 +278,7 @@ inline const std::vector<KnobDef> &knobTable() {
         {"MUSE_TENSOR_ATTN",    KnobKind::Bool, nullptr, &HwProfile::museTensorAttn},
         {"NEM_WIDE_GEMV",       KnobKind::Bool, nullptr, &HwProfile::nemWideGemv},
         {"NEM_WIDE_MOE",        KnobKind::Bool, nullptr, &HwProfile::nemWideMoe},
+        {"NEM_WIDE_LARGE_B",    KnobKind::Bool, nullptr, &HwProfile::nemWideLargeB},
         {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
         {"QWEN_ANE",            KnobKind::Bool, nullptr, &HwProfile::qwenAne},
         {"QWEN_AMX",            KnobKind::Bool, nullptr, &HwProfile::qwenAmx},
@@ -380,6 +384,7 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     // Untuned chips keep the stock Nemotron decode kernels (the wide ones were only measured on M5 Pro).
     p.nemWideGemv = false;
     p.nemWideMoe  = false;
+    p.nemWideLargeB = false;
     return p;
 }
 
@@ -568,6 +573,11 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     // Tensor ops need hardware support no matter what the profile says.
     if (!c.hw.hasGpuTensorOps) { p.museTensorOps = false; p.museTensorAttn = false; }
     if (!p.museTensorOps) { p.museB16SplitK = false; p.museB16Coop = false; }
+    // The large-matrix B = 6..8 kernels are part of the wide GEMV family.
+    if (!p.nemWideGemv && p.nemWideLargeB) {
+        p.nemWideLargeB = false;
+        c.notes.push_back("NEM_WIDE_LARGE_B needs NEM_WIDE_GEMV, which is off in this profile; NEM_WIDE_LARGE_B off");
+    }
     if (c.hw.gpuCores) p.gpuCoresHint = c.hw.gpuCores;
     return c;
 }
