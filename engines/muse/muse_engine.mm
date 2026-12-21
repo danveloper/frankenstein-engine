@@ -2601,10 +2601,6 @@ struct MuseEngine {
             mix(MUSE_NL); mix(MUSE_H); mix(MUSE_SWA_STRIDE); mix(SPARSE_BLK_SZ); mix(hasDFlash ? 1ULL : 0ULL);
             modelFingerprint = h;
         }
-        if (daemonMode && useDiskCache) {
-            loadSlotFromDisk(0);
-        }
-
         coopSelfTest();
 
         memKvGb = (double)kvBytes / (1024.0 * 1024.0 * 1024.0);
@@ -5863,6 +5859,10 @@ struct MuseEngine {
             fprintf(stderr, "[Muse] Silicon pipeline warmed (GPU+107ANE+AMX) in %.0f ms (RSS=%.2f GiB)\n",
                     nowMs() - tw0, physFootprintGb());
         }
+
+        // The dummy prefill writes slot 0, including KV shared with decode.
+        // Restore the persisted prefix only after warm-up finishes.
+        if (useDiskCache) loadSlotFromDisk(0);
 
         bootProgress(100, "ONLINE_6_FABRIC_MUSE_1_5");
         printf("READY {\"max_ctx\":%u,\"max_slots\":%u,\"kv_quant\":\"fq4_gs32\",\"ane_models\":%d,"
