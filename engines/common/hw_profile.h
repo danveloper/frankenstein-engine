@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -284,33 +285,65 @@ inline std::string upperTrim(std::string s) {
     return s;
 }
 
-// Parse one knob value. Returns false (and leaves the profile alone) on a bad value.
-inline bool setKnob(HwProfile &p, const KnobDef &k, const char *v) {
+// Value parsers shared by the knob table and the env helpers below. Each returns false (and
+// leaves dst alone) on an empty or malformed value.
+inline bool parseU32(const char *v, uint32_t &dst) {
+    if (!v) return false;
+    while (*v && isspace((unsigned char)*v)) ++v;
+    if (!*v || *v == '-') return false;
+    char *end = nullptr;
+    unsigned long x = strtoul(v, &end, 10);
+    if (end == v || x > 0xFFFFFFFFul) return false;
+    dst = (uint32_t)x;
+    return true;
+}
+inline bool parseBool(const char *v, bool &dst) {
+    if (!v) return false;
+    std::string s = upperTrim(v);
+    if (s == "1" || s == "ON" || s == "TRUE" || s == "YES" || s == "Y") { dst = true; return true; }
+    if (s == "0" || s == "OFF" || s == "FALSE" || s == "NO" || s == "N") { dst = false; return true; }
+    return false;
+}
+inline bool parseF64(const char *v, double &dst) {
     if (!v) return false;
     while (*v && isspace((unsigned char)*v)) ++v;
     if (!*v) return false;
     char *end = nullptr;
+    double x = strtod(v, &end);
+    if (end == v) return false;
+    dst = x;
+    return true;
+}
+
+// Parse one knob value. Returns false (and leaves the profile alone) on a bad value.
+inline bool setKnob(HwProfile &p, const KnobDef &k, const char *v) {
     switch (k.kind) {
-        case KnobKind::U32: {
-            unsigned long x = strtoul(v, &end, 10);
-            if (end == v || x > 0xFFFFFFFFul) return false;
-            p.*(k.u32) = (uint32_t)x;
-            return true;
-        }
-        case KnobKind::Bool: {
-            std::string s = upperTrim(v);
-            if (s == "1" || s == "ON" || s == "TRUE" || s == "YES" || s == "Y") { p.*(k.b) = true; return true; }
-            if (s == "0" || s == "OFF" || s == "FALSE" || s == "NO" || s == "N") { p.*(k.b) = false; return true; }
-            return false;
-        }
-        case KnobKind::F64: {
-            double x = strtod(v, &end);
-            if (end == v) return false;
-            p.*(k.f64) = x;
-            return true;
-        }
+        case KnobKind::U32:  return parseU32(v, p.*(k.u32));
+        case KnobKind::Bool: return parseBool(v, p.*(k.b));
+        case KnobKind::F64:  return parseF64(v, p.*(k.f64));
     }
     return false;
+}
+
+// Read FRANKENSTEIN_<knob> for engine-local settings that are not hardware-profile knobs.
+// True when the variable is set to a valid value (dst updated); false when it is unset or
+// invalid (dst unchanged; an invalid value is reported on stderr).
+inline bool envValue_(const char *knob, const char *what, const std::function<bool(const char *)> &parse) {
+    std::string k = std::string("FRANKENSTEIN_") + knob;
+    const char *v = getenv(k.c_str());
+    if (!v || !*v) return false;
+    if (parse(v)) return true;
+    fprintf(stderr, "[HW] %s='%s' is not a valid %s (ignored)\n", k.c_str(), v, what);
+    return false;
+}
+inline bool envU32(const char *knob, uint32_t &dst) {
+    return envValue_(knob, "unsigned integer", [&](const char *v) { return parseU32(v, dst); });
+}
+inline bool envBool(const char *knob, bool &dst) {
+    return envValue_(knob, "boolean (1/0, on/off, true/false, yes/no)", [&](const char *v) { return parseBool(v, dst); });
+}
+inline bool envF64(const char *knob, double &dst) {
+    return envValue_(knob, "number", [&](const char *v) { return parseF64(v, dst); });
 }
 
 inline std::string knobValue(const HwProfile &p, const KnobDef &k) {
