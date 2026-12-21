@@ -71,7 +71,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
 | Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
 | Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
-| Nemotron line-coalesced 8-bit GEMVs also for M ≥ 8192 at B = 6–8 (needs `NEM_WIDE_GEMV`; bit-identical with this Metal compiler, otherwise within a tolerance) | off | off | `NEM_WIDE_LARGE_B` |
+| Nemotron line-coalesced 8-bit GEMVs also for M ≥ 8192 at B = 6–8 (needs `NEM_WIDE_GEMV`; bit-identical with this Metal compiler, otherwise within a tolerance) | off | **on** | `NEM_WIDE_LARGE_B` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
@@ -743,8 +743,8 @@ checked on the generated token IDs:
 
 ### Large matrices at B = 6–8 (`NEM_WIDE_LARGE_B`)
 
-Opt-in profile knob, off in every built-in profile (env `FRANKENSTEIN_NEM_WIDE_LARGE_B=1`), forced off
-when `NEM_WIDE_GEMV` is off. It moves Mamba in_proj (10304 rows) and the LM head (131072 rows) at
+Profile knob, on for `m5-pro` and off for `m3-max` and derived profiles (env
+`FRANKENSTEIN_NEM_WIDE_LARGE_B=0|1`), forced off when `NEM_WIDE_GEMV` is off. It moves Mamba in_proj (10304 rows) and the LM head (131072 rows) at
 B = 6–8 from the stock NR=2 kernels to `k_nem_w8_quadx_b{6,7,8}`.
 
 **Why the stock kernels round differently.** Emulating the stock outputs on the CPU shows that every
@@ -846,13 +846,12 @@ where the outputs part:
   column: stock at `--eagle-k 7` or default K against stock B=1 decode parts within 14–229 tokens on
   most prompts).
 
-**Recommendation for `m5-pro`: on.** On this toolchain quadx is bit-identical to the stock kernels, so
+**`m5-pro`: on.** On this toolchain quadx is bit-identical to the stock kernels, so
 it changes nothing but speed, which is the same standard `NEM_WIDE_GEMV` was enabled under, and the
 startup check keeps that honest (on a toolchain where it stops being exact the knob still only runs
 within 1e-4 and the plan line says so; set the knob off if exact output across builds matters more
 than ~1 ms per B = 6–8 pass). The gain is small in normal use (+0.5–1.7% on the copy-heavy, math and
-long-context prompts, nothing on prose) and +4% when every step verifies 8 tokens. It is left off in
-the built-in profile pending review.
+long-context prompts, nothing on prose) and +4% when every step verifies 8 tokens.
 
 Not changed: at B = 8 the routed-expert kernels run at 262–265 GB/s inside a real verify pass (each
 distinct expert sees 1–2 tokens on average), close to the ~290 GB/s the machine sustains, so there is

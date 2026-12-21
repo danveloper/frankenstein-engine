@@ -159,7 +159,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museTensorAttn  = true;   // prefill attention 3-3.5x faster (microbenchmark), see docs
         p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
         p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
-        p.nemWideLargeB   = false;  // opt-in (HW_PROFILES.md, "Nemotron decode")
+        p.nemWideLargeB   = true;   // in_proj + LM head at B=6..8, bit-identical; ~1-4 ms per such pass (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
         v.push_back(p);
     }
