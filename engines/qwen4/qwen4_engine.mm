@@ -1418,7 +1418,7 @@ public:
     // Batched (B = 1..4) & MTP pipelines
     id<MTLComputePipelineState> pEmbedB, pEmbedSingleB, pEmbedFromBuf, pCopyF4, pPackH4;
     id<MTLComputePipelineState> pGroupRmsB, pHcDownInjBf16B, pHcDownInjQ8B, pHcUpMixB, pHcUpMixQ8B;
-    id<MTLComputePipelineState> pMxfp4GemvB, pMxfp4HcInjB, pMxfp4ConvSiluB, pDnStepB;
+    id<MTLComputePipelineState> pMxfp4GemvB, pMxfp4HcInjB, pMxfp4ConvSiluB, pDnStepB, pDnStepBMtp;
     id<MTLComputePipelineState> pPleGateB, pPleConvAddB, pQsaPrepB, pQsaAttendB;
     id<MTLComputePipelineState> pRouterFusedB, pRouterDedupB, pMoeGateUpDedup, pMoeDownHcInjDedup;
     id<MTLComputePipelineState> pBf16GemvB, pBf16HcInjB, pBf16SwigluB, pMtpFcHidFuseB;
@@ -1732,6 +1732,7 @@ public:
         pMxfp4HcInjB       = mk(@"k_mxfp4_gemv_hc_inject_b");
         pMxfp4ConvSiluB    = mk(@"k_mxfp4_gemv_conv_silu_b");
         pDnStepB           = mk(@"k_deltanet_step_b");
+        if (useMtp) pDnStepBMtp = mk(@"k_deltanet_step_b_mtp");
         pPleGateB          = mk(@"k_ple_gate_b");
         pPleConvAddB       = mk(@"k_ple_dilated_conv_add_b");
         pQsaPrepB          = mk(@"k_qsa_prep_kv_b");
@@ -4216,7 +4217,7 @@ public:
                 memBarrier(enc);
             } else {
                 DeltaNetStepBParams dp = { lw.dnALog.byteOff, lw.dnDtBias.byteOff, lw.dnNorm.byteOff, RMS_EPS, B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
-                [enc setComputePipelineState:pDnStepB];
+                [enc setComputePipelineState:(useMtp ? pDnStepBMtp : pDnStepB)];
                 [enc setBuffer:bQkv offset:0 atIndex:0];
                 [enc setBuffer:bZ offset:0 atIndex:1];
                 [enc setBuffer:bA offset:0 atIndex:2];
