@@ -2369,17 +2369,15 @@ kernel void k_router_softmax_topk_dedup_b(device const float* routerLogits [[buf
     }
 }
 
-// Hybrid Single-Token / Multi-Token Deduplicated MoE Gate+Up+SwiGLU!
-// - ~75% of experts have popcount(tokMask)==1 -> uniform ZERO-DIVERGENCE fast path (4x fewer FMAs, 4x smaller midOut!)
-// - ~25% shared experts use 128-bit H4Pair branchless half4 path!
+// Group work by expert. Use the FP32 dot for every routed token so the
+// result does not depend on other tokens selecting the same expert.
 kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer(0)]],
                                        device const uchar* shard3       [[buffer(1)]],
                                        device const ExpertDesc* table   [[buffer(2)]],
                                        device const UniqExpert* uniqIn  [[buffer(3)]],
                                        device const uint* numUniqIn     [[buffer(4)]],
-                                       device const half4* Xh           [[buffer(5)]], // [2048] half4 (multi-tok)
-                                       device const half* xF16          [[buffer(6)]], // [B * 2048] half (1-tok!)
-                                       device half4* midOutH4           [[buffer(7)]], // [33 * 512] half4 (or compact half[512] for 1-tok!)
+                                       device const half* xF16          [[buffer(5)]], // [B * 2048]
+                                       device half* midOut               [[buffer(6)]], // [33 * 4 * 512]
                                        texture1d<half, access::read> lut [[texture(0)]],
                                        uint lane [[thread_index_in_simdgroup]],
                                        uint sg   [[simdgroup_index_in_threadgroup]],
@@ -2400,8 +2398,8 @@ kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer
     device const uchar*        uWs = uBase + ed.upScaleOff + (ulong)row * 64ul;
 
     uint mask = ue.tokMask;
-    if ((mask & (mask - 1u)) == 0u) {
-        uint tok = ctz(mask);
+    for (uint active = mask; active != 0u; active &= active - 1u) {
+        uint tok = ctz(active);
         device const H4Pair* x1 = (device const H4Pair*)(xF16 + tok * 2048u);
         float gAcc = 0.0f, uAcc = 0.0f;
         for (uint b = lane; b < 64u; b += 32u) {
@@ -2413,37 +2411,18 @@ kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer
         }
         float gv = simd_sum(gAcc);
         float uv = simd_sum(uAcc);
-        if (lane == 0u) {
-            ((device half*)(midOutH4 + u * 512u))[row] = half(silu_f32(gv) * uv);
-        }
-    } else {
-        float4 gAcc = float4(0.0f), uAcc = float4(0.0f);
-        for (uint b = lane; b < 64u; b += 32u) {
-            float gs = e8m0_to_f32(gWs[b]);
-            float us = e8m0_to_f32(uWs[b]);
-            device const half4* xb = Xh + b * 32u;
-            half4 gb = mxfp4_block_dot_h4(uint4(gWp[b]), xb, lut);
-            half4 ub = mxfp4_block_dot_h4(uint4(uWp[b]), xb, lut);
-            gAcc += float4(gb) * gs;
-            uAcc += float4(ub) * us;
-        }
-        float4 gv = simd_sum(gAcc);
-        float4 uv = simd_sum(uAcc);
-        if (lane == 0u) {
-            midOutH4[u * 512u + row] = half4(silu_f32(gv.x) * uv.x, silu_f32(gv.y) * uv.y,
-                                             silu_f32(gv.z) * uv.z, silu_f32(gv.w) * uv.w);
-        }
+        if (lane == 0u) midOut[(u * 4u + tok) * 512u + row] = half(silu_f32(gv) * uv);
     }
 }
 
 
-// Hybrid Single-Token / Multi-Token Deduplicated MoE Down + Weighted Sum + HC Inject (TMU-accelerated!)
+// Deduplicated MoE Down + Weighted Sum + HC Inject, with the same FP32 dot for every token.
 kernel void k_moe_down_sum_hc_inject_dedup(device const uchar* shard2       [[buffer(0)]],
                                            device const uchar* shard3       [[buffer(1)]],
                                            device const ExpertDesc* table   [[buffer(2)]],
                                            device const UniqExpert* uniqIn  [[buffer(3)]],
                                            device const uint* numUniqIn     [[buffer(4)]],
-                                           device const half4* midInH4      [[buffer(5)]], // [33 * 512] half4 (or compact half[512])
+                                           device const half* midIn        [[buffer(5)]], // [33 * 4 * 512]
                                            device float* hyperState         [[buffer(6)]], // [B * 8192]
                                            device const float* injW         [[buffer(7)]], // [B * 4]
                                            constant uint& B                 [[buffer(8)]],
@@ -2482,19 +2461,16 @@ kernel void k_moe_down_sum_hc_inject_dedup(device const uchar* shard2       [[bu
         device const uchar* dBase = (tgShardBit[u] != 0u) ? shard3 : shard2;
         float sc = e8m0_to_f32(dBase[tgScaleOff[u] + (ulong)row * 16ul + b]);
         device const packed_uint4* wp = (device const packed_uint4*)(dBase + tgPackOff[u] + (ulong)row * 256ul);
-        uint mask = tgMask[u];
-        if ((mask & (mask - 1u)) == 0u) {
-            uint tok = ctz(mask);
-            device const H4Pair* m1 = (device const H4Pair*)((device const half*)(midInH4 + u * 512u) + b * 32u);
-            float blk = mxfp4_block_dot_h1(uint4(wp[b]), m1, lut);
+        uint4 pack = uint4(wp[b]);
+        for (uint active = tgMask[u]; active != 0u; active &= active - 1u) {
+            uint tok = ctz(active);
+            device const H4Pair* mid = (device const H4Pair*)(midIn + (u * 4u + tok) * 512u + b * 32u);
+            float blk = mxfp4_block_dot_h1(pack, mid, lut);
             float4 w4 = tgW4[u];
             if      (tok == 0u) total.x += blk * (w4.x * sc);
             else if (tok == 1u) total.y += blk * (w4.y * sc);
             else if (tok == 2u) total.z += blk * (w4.z * sc);
             else                total.w += blk * (w4.w * sc);
-        } else {
-            half4 blk = mxfp4_block_dot_h4(uint4(wp[b]), midInH4 + u * 512u + b * 32u, lut);
-            total += float4(blk) * (tgW4[u] * sc);
         }
     }
     total += simd_shuffle_xor(total, 8u);
