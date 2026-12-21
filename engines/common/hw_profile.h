@@ -110,6 +110,8 @@ struct HwProfile {
     // ---- Nemotron decode / speculative verify (B = 1..8) ----
     bool     nemWideGemv      = false; // line-coalesced 8-bit dense GEMVs (bit-identical to stock; startup self-test)
     bool     nemWideMoe       = false; // line-coalesced 4-bit routed-expert decode + verify kernels (same)
+    bool     nemWideLargeB    = false; // also M >= 8192 (in_proj, LM head) at B = 6..8 (needs nemWideGemv). Bit-identical
+                                       // with this Metal compiler, else accepted within a tolerance. Opt-in everywhere.
 
     // ---- Qwen4 ----
     uint32_t qwenMtpK         = 3;     // default MTP draft depth (daemon + CLI)
@@ -160,6 +162,7 @@ inline std::vector<HwProfile> builtinProfiles() {
         p.museWideBf16    = true;   // DFlash-2 draft 14.0 -> 11.4 ms per step, same tokens (HW_PROFILES.md, "Muse decode (B=1)")
         p.nemWideGemv     = true;   // 8-bit dense GEMVs 186-230 -> 245-281 GB/s (HW_PROFILES.md, "Nemotron decode")
         p.nemWideMoe      = true;   // 4-bit routed experts in decode + verify (HW_PROFILES.md, "Nemotron decode")
+        p.nemWideLargeB   = true;   // in_proj + LM head at B=6..8, bit-identical; ~1-4 ms per such pass (HW_PROFILES.md, "Nemotron decode")
         p.qwenMtpK        = 3;
         p.qwenAluGemv     = true;   // 4-bit dense GEMVs 125-170 -> 170-295 GB/s in decode / MTP verify (HW_PROFILES.md, "Qwen4 decode")
         v.push_back(p);
@@ -280,6 +283,7 @@ inline const std::vector<KnobDef> &knobTable() {
         {"MUSE_WIDE_BF16",      KnobKind::Bool, nullptr, &HwProfile::museWideBf16},
         {"NEM_WIDE_GEMV",       KnobKind::Bool, nullptr, &HwProfile::nemWideGemv},
         {"NEM_WIDE_MOE",        KnobKind::Bool, nullptr, &HwProfile::nemWideMoe},
+        {"NEM_WIDE_LARGE_B",    KnobKind::Bool, nullptr, &HwProfile::nemWideLargeB},
         {"QWEN_MTP_K",          KnobKind::U32,  &HwProfile::qwenMtpK},
         {"QWEN_ANE",            KnobKind::Bool, nullptr, &HwProfile::qwenAne},
         {"QWEN_AMX",            KnobKind::Bool, nullptr, &HwProfile::qwenAmx},
@@ -388,6 +392,7 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     p.nemWideGemv = false;
     p.nemWideMoe  = false;
     p.qwenAluGemv = false; // likewise the Qwen4 ALU-dequant decode GEMVs
+    p.nemWideLargeB = false;
     return p;
 }
 
@@ -576,6 +581,11 @@ inline ProfileChoice selectProfile(id<MTLDevice> dev = nil, const std::string &f
     // Tensor ops need hardware support no matter what the profile says.
     if (!c.hw.hasGpuTensorOps) { p.museTensorOps = false; p.museTensorAttn = false; }
     if (!p.museTensorOps) { p.museB16SplitK = false; p.museB16Coop = false; }
+    // The large-matrix B = 6..8 kernels are part of the wide GEMV family.
+    if (!p.nemWideGemv && p.nemWideLargeB) {
+        p.nemWideLargeB = false;
+        c.notes.push_back("NEM_WIDE_LARGE_B needs NEM_WIDE_GEMV, which is off in this profile; NEM_WIDE_LARGE_B off");
+    }
     if (c.hw.gpuCores) p.gpuCoresHint = c.hw.gpuCores;
     return c;
 }

@@ -4524,3 +4524,89 @@ kernel void k_nem_moe_fc2_verify_w4q(
         default: nem_moe_fc2_ver_w4q_impl<8u>(sortedMid, sortedW, td, shard, sortedOut, p, r0, q, L); break;
     }
 }
+
+// --- 8-bit, "quadx": the quad layout for M >= 8192 at B = 6..8, where the stock kernels are the NR=2
+// gemv2_b6..8. Those compute the same per-lane terms as every other GEMV path, d0 = dot(w[0..3], x[0..3])
+// and d1 = dot(w[4..7], x[4..7]) (each an fma chain x, y, z, w), but under fast math the compiler adds
+// them into the accumulator in a different order for some tokens: acc + (d0 + d1) instead of the
+// (acc + d0) + d1 of all other paths (B=6: tokens 0 and 3; B=7: all; B=8: tokens 0 and 4; found by
+// emulating the stock outputs on the CPU). quadx spells the dots and the per-token order out, with
+// reassociation off for those statements, so its outputs are bitwise equal to gemv2_b6..8 while it
+// streams like quad (in_proj B=7: 0.26 -> 0.12 ms; LM head B=7: 2.5 -> 1.5 ms). The pattern belongs
+// to this compiler's code for the stock kernels, so the engine checks it at startup (selfTestWideLargeB).
+inline float nem_dot4_chain(float4 w, float4 x) {
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, w.x * x.x)));
+}
+// x is read as one 16-byte load per token and group (the lane's 8 halves), not two 8-byte ones: at
+// B = 6..8 these kernels are issue-bound and that is 5-12% faster. Needs a 16-byte-aligned X.
+template <uint TB, uint S1MASK>
+inline void nem_w8_quadx_tok(thread float *acc, float4 wv0, float4 wv1, device const uint4 *xBase16,
+                             uint stride16, uint idx16) {
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) {
+        #pragma clang fp reassociate(off)
+        uint4 xv = xBase16[(size_t)t * stride16 + idx16];
+        float d0 = nem_dot4_chain(wv0, float4(as_type<half4>(xv.xy)));
+        float d1 = nem_dot4_chain(wv1, float4(as_type<half4>(xv.zw)));
+        acc[t] = ((S1MASK >> t) & 1u) ? acc[t] + (d0 + d1) : (acc[t] + d0) + d1;
+    }
+}
+template <uint TB, uint S1MASK>
+inline void nem_w8_quadx_impl(device const half *X, device const uchar *shard, device half *outF16,
+                              device float *outF32, constant AffineGemvParams &p, uint tgidX, uint tid) {
+    uint nG = p.K >> 6;
+    uint sg = tid >> 5, ln = tid & 31u, R = ln >> 3, L = ln & 7u;
+    uint lr = (tgidX * 2u + sg) * 4u + R;
+    bool valid = lr < p.M;
+    if ((tgidX * 2u + sg) * 4u >= p.M) return;
+    uint row = p.rowStart + (valid ? lr : 0u);
+    device const uchar  *wl  = shard + p.wOff + (size_t)row * p.K + ((ln >> 2) & 1u) * 64u + (ln & 3u) * 16u;
+    device const ushort *sc0 = (device const ushort *)(shard + p.sOff) + (size_t)row * nG;
+    device const ushort *bi0 = (device const ushort *)(shard + p.bOff) + (size_t)row * nG;
+    device const uint4  *xB = (device const uint4 *)X;
+    uint stride16 = p.K >> 3;
+    ushort srcA = (ushort)(R * 8u + (L >> 1)), srcB = (ushort)(R * 8u + 4u + (L >> 1));
+    bool hiHalf = (L & 1u) != 0u;
+    float acc[TB];
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) acc[t] = 0.0f;
+    uint g = 0u;
+    for (; g + 1u < nG; g += 2u) {
+        uint4 ld = *(device const uint4 *)(wl + g * 64u);
+        uint4 a = simd_shuffle(ld, srcA), b = simd_shuffle(ld, srcB);
+        #pragma unroll
+        for (uint h = 0u; h < 2u; ++h) {
+            uint gg = g + h;
+            uint4 c = h ? b : a;
+            uint2 v = hiHalf ? c.zw : c.xy;
+            float sc = bf16_to_f32(sc0[gg]), bi = bf16_to_f32(bi0[gg]);
+            float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+            float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+            nem_w8_quadx_tok<TB, S1MASK>(acc, wv0, wv1, xB, stride16, gg * 8u + L);
+        }
+    }
+    if (g < nG) {
+        uint4 ld = (((ln >> 2) & 1u) == 0u) ? *(device const uint4 *)(wl + g * 64u) : uint4(0u);
+        uint4 c = simd_shuffle(ld, srcA);
+        uint2 v = hiHalf ? c.zw : c.xy;
+        float sc = bf16_to_f32(sc0[g]), bi = bf16_to_f32(bi0[g]);
+        float4 wv0 = fma(float4(as_type<uchar4>(v.x)), float4(sc), float4(bi));
+        float4 wv1 = fma(float4(as_type<uchar4>(v.y)), float4(sc), float4(bi));
+        nem_w8_quadx_tok<TB, S1MASK>(acc, wv0, wv1, xB, stride16, g * 8u + L);
+    }
+    #pragma unroll
+    for (uint t = 0u; t < TB; ++t) {
+        float v = sub8_sum(acc[t]);
+        if (L == 0u && valid) nem_store_post(outF16, outF32, p.postOp, (size_t)t * p.outStride + (p.outColOff + lr), v);
+    }
+}
+#define DEF_NEM_W8X(TB, MASK) \
+kernel void k_nem_w8_quadx_b##TB( \
+    device const half *X [[buffer(0)]], device const uchar *shard [[buffer(1)]], \
+    device half *outF16 [[buffer(2)]], device float *outF32 [[buffer(3)]], \
+    constant AffineGemvParams &p [[buffer(4)]], \
+    uint tgidX [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) { \
+    nem_w8_quadx_impl<TB, MASK>(X, shard, outF16, outF32, p, tgidX, tid); \
+}
+DEF_NEM_W8X(6, 0x09u) DEF_NEM_W8X(7, 0x7Fu) DEF_NEM_W8X(8, 0x11u)
+#undef DEF_NEM_W8X

@@ -1174,8 +1174,12 @@ struct NemotronEngine {
     // Line-coalesced decode/verify GEMVs (profile knobs nemWideGemv / nemWideMoe; see selfTestWide()).
     id<MTLComputePipelineState> pW8Seg16[4] = {nil};  // 8-bit dense, B = 1..3 (4 rows/TG)
     id<MTLComputePipelineState> pW8Quad[9] = {nil};   // 8-bit dense, B = 1..8 (8 rows/TG)
+    id<MTLComputePipelineState> pW8QuadX[9] = {nil};  // 8-bit dense, M >= 8192 at B = 6..8 (nemWideLargeB)
     id<MTLComputePipelineState> pMoeFc1DecW4q = nil, pMoeFc2DecW4q = nil, pMoeFc1VerW4q = nil, pMoeFc2VerW4q = nil;
     bool wideGemvOn = false, wideMoeOn = false;
+    // nemWideLargeB: quadx kernels for M >= 8192 at B = 6..8 (see selfTestWideLargeB).
+    bool wideLargeBOn = false;
+    std::string wideLargeBNote;  // self-test summary for the decode plan line
     id<MTLComputePipelineState> pMoeInvMap = nil, pMoeScatter = nil, pAddF16 = nil;
     id<MTLComputePipelineState> pKvWrite = nil, pAttnBq8 = nil, pAttnMma = nil;
     id<MTLComputePipelineState> pSparseSel = nil, pAttnSparseBq8 = nil, pAttnSparseMma = nil;
@@ -1477,6 +1481,7 @@ struct NemotronEngine {
         for (uint32_t b = 1u; b <= 8u; ++b) {
             if (b <= 3u) pW8Seg16[b] = makePso(("k_nem_w8_seg16_b" + std::to_string(b)).c_str());
             pW8Quad[b] = makePso(("k_nem_w8_quad_b" + std::to_string(b)).c_str());
+            if (b >= 6u) pW8QuadX[b] = makePso(("k_nem_w8_quadx_b" + std::to_string(b)).c_str());
         }
         pMoeFc1DecW4q = makePso("k_nem_moe_fc1_decode_w4q");
         pMoeFc2DecW4q = makePso("k_nem_moe_fc2_decode_w4q");
@@ -1784,6 +1789,9 @@ struct NemotronEngine {
             if (!wideMoeOn) fprintf(stderr, "[Nemotron HW] routed experts are not 4-bit / 2-byte aligned; wide MoE disabled\n");
         }
         if (wideGemvOn || wideMoeOn) selfTestWide();
+        if (hp.nemWideLargeB && !wideGemvOn)
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B needs NEM_WIDE_GEMV (off or failed its self-test); disabled\n");
+        if (hp.nemWideLargeB && wideGemvOn) selfTestWideLargeB();
         uint32_t unaligned = 0;
         if (wideGemvOn) {
             for (uint32_t il = 0; il < NEM_NL; ++il) {
@@ -1793,7 +1801,8 @@ struct NemotronEngine {
             }
         }
         std::string gemv = wideGemvOn
-            ? std::string("8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 stock at B>=6") +
+            ? std::string("8-bit dense GEMV line-coalesced (seg16 B=1-3, quad B=4-8; M>=8192 at B>=6 ") +
+              (wideLargeBOn ? "quadx, " + wideLargeBNote : std::string("stock")) +
               (unaligned ? ", " + std::to_string(unaligned) + " unaligned tensors stock" : "") + ")"
             : std::string("8-bit dense GEMV stock");
         std::string moe = wideMoeOn ? "4-bit routed experts line-coalesced (decode B=1, verify B=2-8)" : "4-bit routed experts stock";
@@ -1967,6 +1976,108 @@ struct NemotronEngine {
             }
         }
         fprintf(stderr, "[Nemotron HW] wide-kernel self-test took %.0f ms\n", nowMs() - t0);
+    }
+
+    // nemWideLargeB: quadx for M >= 8192 at B = 6..8 reproduces the summation order the compiler chose for
+    // the stock NR=2 kernels gemv2_b6..8, so on this toolchain its outputs are bitwise equal to them; a
+    // different Metal compiler may order the stock sums differently. Compare against stock on real weights:
+    // bit-identical is reported as such; otherwise every output must be within a relative tolerance,
+    // |quadx - stock| / max(|stock|, rms of that token's stock outputs) <= kWideLargeBTol (the floor keeps
+    // outputs that cancel to near zero from dominating). Rounding-order differences give ~1e-6; a wrong
+    // kernel (bad indexing, wrong data) gives ~1. Above the tolerance the knob is turned off.
+    static constexpr double kWideLargeBTol = 1e-4;
+    void selfTestWideLargeB() {
+        double t0 = nowMs();
+        const uint32_t maxK = 8192u, maxM = NEM_V;
+        id<MTLBuffer> bx   = [dev newBufferWithLength:(size_t)8 * maxK * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOA  = [dev newBufferWithLength:(size_t)8 * maxM * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOB  = [dev newBufferWithLength:(size_t)8 * maxM * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bH16 = [dev newBufferWithLength:(size_t)8 * maxM * 2 options:MTLResourceStorageModeShared];
+        uint32_t rng = 0x2545F491u;
+        auto rnd = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        __fp16 *xh = (__fp16 *)bx.contents;
+        for (uint32_t i = 0; i < 8u * maxK; ++i) xh[i] = (__fp16)(((int)(rnd() % 2001u) - 1000) / 400.0f);
+        struct Case { const char *name; const AffineWeight *w; };
+        std::vector<Case> cases = {
+            { "mamba.in_proj", &layers[0].inProj }, { "lm_head", &lmHeadW }, { "e3.lm_head", &e3LmHead },
+        };
+        bool havePso = pW8QuadX[6] && pW8QuadX[7] && pW8QuadX[8];
+        wideLargeBOn = havePso;
+        uint32_t nRun = 0;
+        size_t nOut = 0, nDiff = 0;
+        double worst = 0.0;
+        std::string worstAt, bad;
+        for (const auto &c : cases) {
+            const AffineWeight &w = *c.w;
+            if (!havePso || !w.valid() || w.bits != 8u || w.K > maxK || w.M > maxM || w.M < 8192u) continue;
+            for (uint32_t B = 6u; B <= 8u; ++B) {
+                uint32_t rpt = 0;
+                if (!wideGemvPso(w, B, w.M, rpt)) continue;
+                size_t n = (size_t)B * w.M;
+                memset(bOA.contents, 0xFF, n * 4);
+                memset(bOB.contents, 0x7F, n * 4);
+                id<MTLCommandBuffer> cb = [cmdQ commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                wideGemvBypass = true;
+                encodeAffineLinear(e, bx, w, bH16, bOA, B, 1u);   // stock reference
+                wideGemvBypass = false;
+                encodeAffineLinear(e, bx, w, bH16, bOB, B, 1u);   // quadx
+                [e endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                ++nRun;
+                const float *a = (const float *)bOA.contents, *b = (const float *)bOB.contents;
+                double caseWorst = 0.0;
+                for (uint32_t t = 0; t < B; ++t) {
+                    const float *ra = a + (size_t)t * w.M, *rb = b + (size_t)t * w.M;
+                    double ss = 0.0;
+                    for (uint32_t i = 0; i < w.M; ++i) ss += (double)ra[i] * ra[i];
+                    double floorV = sqrt(ss / w.M) + 1e-30;
+                    for (uint32_t i = 0; i < w.M; ++i) {
+                        ++nOut;
+                        if (memcmp(&ra[i], &rb[i], 4) == 0) continue;
+                        ++nDiff;
+                        double rel = fabs((double)rb[i] - ra[i]) / std::max(fabs((double)ra[i]), floorV);
+                        if (!(rel <= caseWorst)) caseWorst = std::isfinite(rel) ? rel : INFINITY;
+                    }
+                }
+                if (!(caseWorst <= worst)) {
+                    worst = caseWorst;
+                    char buf[96]; snprintf(buf, sizeof(buf), "%s B=%u", c.name, B); worstAt = buf;
+                }
+                if (!(caseWorst <= kWideLargeBTol)) {
+                    char buf[128]; snprintf(buf, sizeof(buf), " %s B=%u (max rel err %.3g)", c.name, B, caseWorst);
+                    bad += buf;
+                }
+            }
+        }
+        if (!havePso) {
+            wideLargeBOn = false;
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B: quadx kernels missing from metallib; disabled\n");
+            return;
+        }
+        char note[192];
+        if (nRun == 0) {
+            wideLargeBOn = false;
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B: no M>=8192 8-bit matrix to check; disabled\n");
+            return;
+        }
+        if (!bad.empty()) {
+            wideLargeBOn = false;
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B self-test FAILED (tolerance %.0e) on%s -> disabled\n", kWideLargeBTol, bad.c_str());
+            return;
+        }
+        if (nDiff == 0) {
+            snprintf(note, sizeof(note), "bit-identical");
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B self-test: %u shape x B cases bit-identical to stock (%.0f ms)\n",
+                    nRun, nowMs() - t0);
+        } else {
+            snprintf(note, sizeof(note), "NOT bit-identical: max rel err %.2g at %s, %.1f%% of outputs differ", worst,
+                     worstAt.c_str(), 100.0 * (double)nDiff / (double)std::max<size_t>(nOut, 1));
+            fprintf(stderr, "[Nemotron HW] NEM_WIDE_LARGE_B self-test: %u shape x B cases within %.0e of stock, %s (%.0f ms)\n",
+                    nRun, kWideLargeBTol, note, nowMs() - t0);
+        }
+        wideLargeBNote = note;
     }
 
     // ========================================================================
@@ -2404,13 +2515,30 @@ struct NemotronEngine {
     // ========================================================================
     // Metal Dispatch Helpers
     // ========================================================================
+    // Test hook (CLI, greedy): FRANKENSTEIN_NEM_TRACE_TOP2=<file> writes one line per emitted token:
+    // "<pass B> <token> <logit> <runner-up token> <runner-up logit>", read from the logits row the token
+    // was taken from. Shows how close a token was to a tie, e.g. where two builds' outputs diverge.
+    FILE *top2Trace = nullptr;
+    void traceTop2(const float *row, uint32_t tok, uint32_t B) {
+        if (!top2Trace) return;
+        uint32_t j2 = (tok == 0u) ? 1u : 0u;
+        for (uint32_t j = 0; j < NEM_V; ++j) if (j != tok && row[j] > row[j2]) j2 = j;
+        fprintf(top2Trace, "%u %u %.6f %u %.6f\n", B, tok, row[tok], j2, row[j2]);
+    }
+
     // Line-coalesced 8-bit GEMV for this call, or nil for the stock kernel. seg16 for B <= 3, quad for B >= 4.
     // Excluded: M >= 8192 at B >= 6, where the stock NR=2 kernels (gemv2_b6..8) round differently from
-    // every other GEMV path (a few ulp on ~15% of rows), so no wide kernel can reproduce them bit-for-bit.
+    // every other GEMV path (a few ulp on ~15% of rows), so neither seg16 nor quad reproduces them; quadx
+    // does, with the stock kernels' summation order spelled out (opt-in nemWideLargeB, selfTestWideLargeB).
     bool wideGemvBypass = false; // selfTestWide: encode the stock reference
-    id<MTLComputePipelineState> wideGemvPso(const AffineWeight &w, uint32_t B, uint32_t M, uint32_t &rowsPerTg) const {
+    id<MTLComputePipelineState> wideGemvPso(const AffineWeight &w, uint32_t B, uint32_t M, uint32_t &rowsPerTg,
+                                            size_t xOff = 0) const {
         if (!wideGemvOn || wideGemvBypass || w.bits != 8u || B == 0u || B > 8u || (w.wOff & 3ull) || (w.K & 63u)) return nil;
-        if (M >= 8192u && B >= 6u) return nil;
+        if (M >= 8192u && B >= 6u) {
+            if (!wideLargeBOn || (xOff & 15u)) return nil;  // quadx reads X in 16-byte words
+            rowsPerTg = 8u;
+            return pW8QuadX[B];
+        }
         if (B <= 3u) { rowsPerTg = 4u; return pW8Seg16[B]; }
         rowsPerTg = 8u;
         return pW8Quad[B];
@@ -2433,7 +2561,7 @@ struct NemotronEngine {
             tmuOpsAccum.fetch_add((uint64_t)B * M * (w.K >> 1), std::memory_order_relaxed);
         }
         uint32_t wideRows = 0;
-        if (id<MTLComputePipelineState> wp = wideGemvPso(w, B, M, wideRows)) {
+        if (id<MTLComputePipelineState> wp = wideGemvPso(w, B, M, wideRows, xOff)) {
             [enc setComputePipelineState:wp];
             [enc setBuffer:xF16 offset:xOff atIndex:0];
             [enc setBuffer:shards[w.shardIdx].buf offset:0 atIndex:1];
@@ -3913,6 +4041,8 @@ struct NemotronEngine {
                 }
             }
             if (!rejected) bonusTok = allArgmax[Kuse];
+            if (top2Trace)
+                for (uint32_t i = 0u; i <= nAcc; ++i) traceTop2(allLogits + (size_t)i * NEM_V, allArgmax[i], Bver);
         } else {
             std::vector<std::pair<uint32_t, float>> pDist;
             for (uint32_t i = 0u; i < Kuse; ++i) {
@@ -4053,6 +4183,8 @@ struct NemotronEngine {
                 }
             }
             if (!rejected) bonusTok = allArgmax[Kuse];
+            if (top2Trace)
+                for (uint32_t i = 0u; i <= nAcc; ++i) traceTop2(allLogits + (size_t)i * NEM_V, allArgmax[i], Bver);
         } else {
             std::vector<std::pair<uint32_t, float>> pDist;
             for (uint32_t i = 0u; i < Kuse; ++i) {
@@ -4995,6 +5127,11 @@ struct NemotronEngine {
         uint32_t argm = ((const uint32_t *)bArgmax.contents)[0];
         const float *logits0 = (const float *)bLogits.contents;
         uint32_t curTok = sampleFromCandidates(0u, logits0, temp, 64, argm);
+        if (const char *tp = getenv("FRANKENSTEIN_NEM_TRACE_TOP2"); tp && *tp && temp <= 1e-4f) {
+            top2Trace = fopen(tp, "w");
+            if (!top2Trace) fprintf(stderr, "[Nemotron] FRANKENSTEIN_NEM_TRACE_TOP2: cannot open %s\n", tp);
+        }
+        traceTop2(logits0, curTok, 0u);  // B = 0: prefill
         fprintf(stderr, "[Nemotron] PREFILL %zu toks in %.1f ms (%.1f tok/s) | first_tok=%u (logit=%.3f)\n",
                 promptToks.size(), pfMs, (double)promptToks.size() / std::max(pfMs / 1000.0, 1e-4),
                 curTok, logits0[curTok]);
@@ -5063,6 +5200,7 @@ struct NemotronEngine {
                 steps++;
                 uint32_t nextA = ((const uint32_t *)bArgmax.contents)[0];
                 s.nextTok = sampleFromCandidates(0u, (const float *)bLogits.contents, temp, 64, nextA);
+                traceTop2((const float *)bLogits.contents, s.nextTok, 1u);
                 if (isStopToken(s.nextTok)) break;
                 genToks.push_back(s.nextTok);
                 emittedAfterFirst++;
@@ -5081,6 +5219,7 @@ struct NemotronEngine {
                     profDraftMs / n, profVerifyMs / n, profPostMs / n, (profDraftMs + profVerifyMs + profPostMs) / n);
         }
         dprof.report("CLI decode");
+        if (top2Trace) { fclose(top2Trace); top2Trace = nullptr; }
         printf("GEN_IDS:");
         for (uint32_t t : genToks) printf(" %u", t);
         printf("\n");
