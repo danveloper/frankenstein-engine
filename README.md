@@ -187,7 +187,7 @@ codex -m qwen4-35b-a3b-frankenstein \
   -c 'model_context_window=16384'
 ```
 
-`POST /v1/responses` supports stateless text generation and top-level client-side function and custom tool calls over HTTP, including SSE text and function argument deltas. Clients send the full conversation and tool results on each request with `store: false`. Hosted tools, tool namespaces, stored responses, and WebSocket transport are outside this endpoint's scope.
+`POST /v1/responses` supports stateless text generation and top-level client-side function and custom tool calls over HTTP, with SSE streaming of text and of the model's thinking (as `reasoning` items with `reasoning_text` deltas; `usage.output_tokens_details.reasoning_tokens` counts them). Tool calls are validated before they are sent, then arrive whole. Without `max_output_tokens` a response may use the rest of the context window. Clients send the full conversation and tool results on each request with `store: false`. Hosted tools, tool namespaces, stored responses, and WebSocket transport are outside this endpoint's scope.
 
 ### Pi Coding Agent Integration
 Merge [configs/pi-models.example.json](configs/pi-models.example.json) into `~/.pi/agent/models.json`, then switch models inside Pi with:

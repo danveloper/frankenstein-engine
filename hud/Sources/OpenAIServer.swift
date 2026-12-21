@@ -1043,7 +1043,7 @@ final class OpenAIServer: @unchecked Sendable {
         let tools = bodyObj["tools"]
         let stream = responses?.stream ?? (bodyObj["stream"] as? Bool) ?? false
         let emitDeltas = stream || responses != nil
-        let maxTokens = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int) ?? 2048
+        let requestedMaxTokens = (bodyObj["max_completion_tokens"] as? Int) ?? (bodyObj["max_tokens"] as? Int)
         // Model-specific defaults when client omits sampling params:
         //   - Qwen4-35B-A3B: official generation_config.json is temp 1.0, top_p 0.95, top_k 20
         //   - Nemotron Cascade-3: official eval config is temp 1.0, top_p 0.95, top_k 64
@@ -1084,6 +1084,11 @@ final class OpenAIServer: @unchecked Sendable {
             return
         }
         let promptTokCount = encRes.nTokens
+        // Chat Completions keeps its historical 2048-token default. A Responses request without
+        // max_output_tokens may use the rest of the context window, as on OpenAI: reasoning
+        // models doing agentic work (e.g. Codex) routinely need more than 2048 tokens.
+        let maxTokens = requestedMaxTokens
+            ?? (responses != nil ? max(1, bridge.maxContext - promptTokCount) : 2048)
 
         let writer = StreamGuard(fd: fd, isSSE: stream)
         let responsesOutput = responses.map {
@@ -1140,6 +1145,7 @@ final class OpenAIServer: @unchecked Sendable {
 
         var fullContent = ""
         var fullReasoning = ""
+        var reasoningTokCount = 0
         var collectedToolCalls: [[String: Any]] = []
         var toolCallIndex = 0
 
@@ -1247,6 +1253,7 @@ final class OpenAIServer: @unchecked Sendable {
                 case .header:
                     museHeaderBuf += museHeaderDec.push(tokBytes)
                 case .thinking:
+                    reasoningTokCount += 1
                     let d = thinkDec.push(tokBytes)
                     if !d.isEmpty {
                         fullReasoning += d
@@ -1384,6 +1391,7 @@ final class OpenAIServer: @unchecked Sendable {
             }
 
             if inThink {
+                reasoningTokCount += 1
                 let delta = thinkDec.push(tokBytes)
                 if !delta.isEmpty {
                     fullReasoning += delta
@@ -1470,6 +1478,7 @@ final class OpenAIServer: @unchecked Sendable {
             guard !writer.isClosed else { return }
             let result = responsesOutput.finish(reason: res.reason, inputTokens: promptTokCount,
                                                 outputTokens: res.completionTokens, cachedTokens: res.cachedTokens,
+                                                reasoningTokens: reasoningTokCount,
                                                 completedCalls: collectedToolCalls)
             if !stream { sendJSONObj(fd, obj: result) }
             return

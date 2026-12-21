@@ -165,6 +165,18 @@ struct ResponsesRequest {
 
 // Used first by the request thread, then by the bridge's serial token queue, then by
 // the request thread again after runGeneration drains that queue.
+//
+// Stream shape (one output item at a time, in output_index order):
+//   response.created, response.in_progress
+//   reasoning item (thinking text): output_item.added, content_part.added,
+//     reasoning_text.delta..., reasoning_text.done, content_part.done, output_item.done
+//   message item: output_item.added, content_part.added, output_text.delta..., output_text.done,
+//     content_part.done, output_item.done
+//   tool calls, emitted whole once generation ends and their arguments are validated:
+//     output_item.added, function_call_arguments.delta/.done (or custom_tool_call_input.delta/.done),
+//     output_item.done. A malformed or truncated call is never announced, so a client never sees
+//     an item it could execute with broken arguments, and every announced item is closed.
+//   response.completed | response.incomplete | response.failed
 final class ResponsesOutput {
     private struct Message {
         let index: Int
@@ -181,15 +193,27 @@ final class ResponsesOutput {
         }
     }
 
-    private struct Call {
+    private struct Reasoning {
         let index: Int
         let id: String
+        var text = ""
+
+        func part(_ text: String) -> [String: Any] { ["type": "reasoning_text", "text": text] }
+
+        func item(status: String, includeContent: Bool) -> [String: Any] {
+            ["type": "reasoning", "id": id, "status": status, "summary": [],
+             "content": includeContent ? [part(text)] : []]
+        }
+    }
+
+    private struct Call {
+        let order: Int
         let callID: String
         let name: String
         let isCustom: Bool
         var arguments = ""
 
-        func item(status: String, input: String = "") -> [String: Any] {
+        func item(id: String, status: String, input: String = "") -> [String: Any] {
             var value: [String: Any] = [
                 "id": id, "call_id": callID, "name": name, "status": status,
                 "type": isCustom ? "custom_tool_call" : "function_call"
@@ -197,7 +221,7 @@ final class ResponsesOutput {
             if isCustom {
                 value["input"] = input
             } else {
-                value["arguments"] = arguments
+                value["arguments"] = status == "in_progress" ? "" : arguments
             }
             return value
         }
@@ -211,6 +235,10 @@ final class ResponsesOutput {
     private var sequence = 0
     private var nextIndex = 0
     private var message: Message?
+    private var reasoning: Reasoning?
+    // Whitespace that arrives before any message text (typically the newlines between </think> and
+    // a tool call) is held back, so it never becomes an empty message item.
+    private var pendingWhitespace = ""
     private var calls: [Int: Call] = [:]
     private var output: [Int: [String: Any]] = [:]
     private(set) var connected = true
@@ -245,12 +273,18 @@ final class ResponsesOutput {
          "store": false, "error": NSNull(), "incomplete_details": NSNull(), "usage": NSNull()]
     }
 
+    private func itemID(_ prefix: String, _ index: Int) -> String { "\(prefix)_\(id.dropFirst(5))_\(index)" }
+
     func start() {
         event("response.created", ["response": response(status: "in_progress")])
+        event("response.in_progress", ["response": response(status: "in_progress")])
     }
 
     @discardableResult
     func receive(_ delta: [String: Any]) -> Bool {
+        if let text = delta["reasoning_content"] as? String, !text.isEmpty {
+            appendReasoning(text)
+        }
         if let text = delta["content"] as? String, !text.isEmpty {
             appendText(text)
         }
@@ -260,9 +294,49 @@ final class ResponsesOutput {
         return connected
     }
 
+    // MARK: reasoning (thinking text)
+
+    private func appendReasoning(_ text: String) {
+        pendingWhitespace = ""
+        if reasoning == nil {
+            finishText(status: "completed")
+            let new = Reasoning(index: nextIndex, id: itemID("rs", nextIndex))
+            nextIndex += 1
+            reasoning = new
+            event("response.output_item.added", ["output_index": new.index, "item": new.item(status: "in_progress", includeContent: false)])
+            event("response.content_part.added", ["output_index": new.index, "item_id": new.id,
+                                                  "content_index": 0, "part": new.part("")])
+        }
+        guard let index = reasoning?.index, let itemID = reasoning?.id else { return }
+        reasoning?.text += text
+        event("response.reasoning_text.delta", ["output_index": index, "item_id": itemID,
+                                                "content_index": 0, "delta": text])
+    }
+
+    private func finishReasoning(status: String) {
+        guard let reasoning else { return }
+        self.reasoning = nil
+        let fields: [String: Any] = ["output_index": reasoning.index, "item_id": reasoning.id, "content_index": 0]
+        event("response.reasoning_text.done", fields.merging(["text": reasoning.text]) { _, new in new })
+        event("response.content_part.done", fields.merging(["part": reasoning.part(reasoning.text)]) { _, new in new })
+        let item = reasoning.item(status: status, includeContent: true)
+        output[reasoning.index] = item
+        event("response.output_item.done", ["output_index": reasoning.index, "item": item])
+    }
+
+    // MARK: message text
+
     private func appendText(_ text: String) {
+        var text = text
         if message == nil {
-            let new = Message(index: nextIndex, id: "msg_\(id.dropFirst(5))_\(nextIndex)")
+            if text.allSatisfy({ $0.isWhitespace }) {
+                pendingWhitespace += text
+                return
+            }
+            text = pendingWhitespace + text
+            pendingWhitespace = ""
+            finishReasoning(status: "completed")
+            let new = Message(index: nextIndex, id: itemID("msg", nextIndex))
             nextIndex += 1
             message = new
             event("response.output_item.added", ["output_index": new.index, "item": new.item(status: "in_progress", includeContent: false)])
@@ -286,40 +360,39 @@ final class ResponsesOutput {
         event("response.output_item.done", ["output_index": message.index, "item": item])
     }
 
+    // MARK: tool calls (collected, emitted at finish)
+
     private func appendTool(_ delta: [String: Any]) {
         guard let index = delta["index"] as? Int, let function = delta["function"] as? [String: Any] else { return }
-        if calls[index] == nil,
-           let callID = delta["id"] as? String, let name = function["name"] as? String {
-            let custom = request.customNames.contains(name)
-            guard custom || request.functionNames.contains(name) else { return }
-            finishText(status: "completed")
-            let prefix = custom ? "ctc" : "fc"
-            let call = Call(index: nextIndex, id: "\(prefix)_\(id.dropFirst(5))_\(nextIndex)",
-                            callID: callID, name: name, isCustom: custom)
-            nextIndex += 1
-            calls[index] = call
-            event("response.output_item.added", ["output_index": call.index, "item": call.item(status: "in_progress")])
+        if calls[index] == nil, let callID = delta["id"] as? String, let name = function["name"] as? String {
+            // A name the client did not declare still goes out as a function call: the client can
+            // answer it with an error output and the model can recover, instead of the whole
+            // response failing.
+            calls[index] = Call(order: calls.count, callID: callID, name: name,
+                                isCustom: request.customNames.contains(name))
         }
-        if let call = calls[index], let delta = function["arguments"] as? String, !delta.isEmpty {
+        if let delta = function["arguments"] as? String, !delta.isEmpty {
             calls[index]?.arguments += delta
-            if !call.isCustom {
-                event("response.function_call_arguments.delta",
-                      ["output_index": call.index, "item_id": call.id, "delta": delta])
-            }
         }
     }
 
     func finish(reason: String, inputTokens: Int, outputTokens: Int, cachedTokens: Int,
-                completedCalls: [[String: Any]]) -> [String: Any] {
+                reasoningTokens: Int = 0, completedCalls: [[String: Any]]) -> [String: Any] {
         let status: String
         switch reason {
         case "stop": status = "completed"
         case "length": status = "incomplete"
         default: status = "failed"
         }
-        finishText(status: status == "completed" ? "completed" : "incomplete")
+        let itemStatus = status == "completed" ? "completed" : "incomplete"
+        finishReasoning(status: itemStatus)
+        finishText(status: itemStatus)
+
         let completedIDs = Set(completedCalls.compactMap { $0["id"] as? String })
-        let validated = calls.values.sorted(by: { $0.index < $1.index }).compactMap { call -> (Call, String)? in
+        let ordered = calls.values.sorted(by: { $0.order < $1.order })
+        // Only expose complete, valid tool calls for execution. In particular the Chat parser can
+        // synthesize a closing brace when generation hits its limit.
+        let validated = ordered.compactMap { call -> (Call, String)? in
             guard completedIDs.contains(call.callID),
                   let value = (try? JSONSerialization.jsonObject(with: Data(call.arguments.utf8))) as? [String: Any] else {
                 return nil
@@ -331,21 +404,24 @@ final class ResponsesOutput {
             return (call, "")
         }
         let invalidTool = validated.count != completedIDs.count || validated.count != calls.count
-        // Only expose complete, valid tool calls for execution. In particular the
-        // Chat parser can synthesize a closing brace when generation hits its limit.
         if status == "completed" && !invalidTool {
             for (call, input) in validated {
-                let fields: [String: Any] = ["output_index": call.index, "item_id": call.id]
+                let index = nextIndex
+                nextIndex += 1
+                let itemID = itemID(call.isCustom ? "ctc" : "fc", index)
+                event("response.output_item.added", ["output_index": index, "item": call.item(id: itemID, status: "in_progress")])
+                let fields: [String: Any] = ["output_index": index, "item_id": itemID]
                 if call.isCustom {
                     event("response.custom_tool_call_input.delta", fields.merging(["delta": input]) { _, new in new })
                     event("response.custom_tool_call_input.done", fields.merging(["input": input]) { _, new in new })
                 } else {
+                    event("response.function_call_arguments.delta", fields.merging(["delta": call.arguments]) { _, new in new })
                     event("response.function_call_arguments.done",
                           fields.merging(["arguments": call.arguments, "name": call.name]) { _, new in new })
                 }
-                let item = call.item(status: "completed", input: input)
-                output[call.index] = item
-                event("response.output_item.done", ["output_index": call.index, "item": item])
+                let item = call.item(id: itemID, status: "completed", input: input)
+                output[index] = item
+                event("response.output_item.done", ["output_index": index, "item": item])
             }
         }
         let finalStatus = status == "completed" && invalidTool ? "failed" : status
@@ -353,12 +429,12 @@ final class ResponsesOutput {
         result["usage"] = ["input_tokens": inputTokens, "output_tokens": outputTokens,
                            "total_tokens": inputTokens + outputTokens,
                            "input_tokens_details": ["cached_tokens": cachedTokens],
-                           "output_tokens_details": ["reasoning_tokens": 0]]
+                           "output_tokens_details": ["reasoning_tokens": min(reasoningTokens, outputTokens)]]
         if finalStatus == "incomplete" {
             result["incomplete_details"] = ["reason": "max_output_tokens"]
         } else if finalStatus == "failed" {
             result["error"] = ["code": "server_error",
-                               "message": invalidTool ? "The model produced an invalid or unsupported tool call." : "Generation failed: \(reason)."]
+                               "message": invalidTool ? "The model produced a malformed tool call." : "Generation failed: \(reason)."]
         } else {
             result["completed_at"] = Int(Date().timeIntervalSince1970)
         }
