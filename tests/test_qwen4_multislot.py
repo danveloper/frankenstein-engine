@@ -28,7 +28,7 @@ PROMPTS = (
 )
 
 
-def requests(daemon, prompts):
+def requests(daemon, prompts, fused_state):
     tokens = {tag: [] for tag in prompts}
     timestamps = {tag: [] for tag in prompts}
     done = {}
@@ -39,7 +39,7 @@ def requests(daemon, prompts):
         if line.startswith("TELEM "):
             data = json.loads(line[6:])
             fused |= data["phase"] == "FUSED" and sum(
-                slot["state"] == "FUSED" for slot in data["slots"]
+                slot["state"] == fused_state for slot in data["slots"]
             ) == 2
         elif line.startswith("TOK "):
             _, tag, token, _ = line.split()
@@ -59,13 +59,13 @@ def requests(daemon, prompts):
     return tokens, timestamps, fused
 
 
-def run_trial(command, env, path, prompts):
+def run_trial(command, env, path, prompts, fused_state):
     serial = {}
     single_rates = []
     daemon = Daemon("qwen4", env, path / "serial.log", ready_timeout=120, command=command)
     try:
         for tag, file in prompts.items():
-            tokens, times, _ = requests(daemon, {tag: file})
+            tokens, times, _ = requests(daemon, {tag: file}, fused_state)
             serial.update(tokens)
             single_rates.append((BUDGET - 1) / (times[tag][-1] - times[tag][0]))
     finally:
@@ -78,7 +78,7 @@ def run_trial(command, env, path, prompts):
         tags = tuple(prompts)
         for offset in range(0, len(tags), 2):
             pair = {tag: prompts[tag] for tag in tags[offset:offset + 2]}
-            tokens, times, fused = requests(daemon, pair)
+            tokens, times, fused = requests(daemon, pair, fused_state)
             if not fused:
                 raise AssertionError(f"Both decode slots must reach the fused path for {tuple(pair)}")
             # Count tokens strictly within the window when both requests were decoding.
@@ -104,6 +104,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=Path(os.environ.get("FRANKENSTEIN_BUILD_DIR") or ROOT / "build"))
     parser.add_argument("--models-dir", type=Path, default=Path(os.environ.get("FRANKENSTEIN_MODELS_DIR") or ROOT / "models"))
     parser.add_argument("--kv-quant", choices=("q4", "fp16"), default="q4")
+    parser.add_argument("--mtp", action="store_true", help="Compare fixed K=1 single-slot and fused MTP")
     parser.add_argument("--benchmark", action="store_true", help="Report rates even when a build diverges")
     args = parser.parse_args()
 
@@ -112,8 +113,11 @@ def main():
     command = [str(build / "qwen4_engine"), "--daemon", "--weights", str(weights),
                "--metallib", str(build / "qwen4_kernels.metallib"), "--fast-q4",
                "--max-ctx", "8192", "--kv-quant", args.kv_quant]
-    # With MTP disabled, the force-K test hook pins single-slot decode to K=0
-    # and bypasses the adaptive prompt-copy drafter.
+    if args.mtp:
+        command += ["--mtp", "--mtp-k", "1"]
+    fused_state = "FUSED-K1" if args.mtp else "FUSED"
+    # Pin solo MTP to K=1 when enabled and plain K=0 otherwise. This bypasses
+    # adaptive route selection, including the prompt-copy drafter.
     env = {**os.environ, "QWEN4_WEIGHTS": str(weights), "FRANKENSTEIN_QWEN_FORCE_K": "1"}
     with TemporaryDirectory(prefix="qwen4-multislot-") as directory:
         path = Path(directory)
@@ -127,7 +131,7 @@ def main():
                              "messages": [{"role": "user", "content": content}]})
         finally:
             bridge.close()
-        result = run_trial(command, env, path, prompts)
+        result = run_trial(command, env, path, prompts, fused_state)
 
     print(json.dumps(result), flush=True)
     if result["first_differences"] and not args.benchmark:
