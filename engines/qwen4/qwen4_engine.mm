@@ -1533,6 +1533,11 @@ public:
     // Opt-in decode profiler (FRANKENSTEIN_DECODE_PROFILE=1|2)
     QwenDecodeProfiler dprof;
     id<MTLBuffer> bProfNumUniq = nil;   // [40] distinct experts per layer of the last profiled pass (level 2)
+    // ALU-dequant 4-row GEMVs for B = 1..4 (profile knob QWEN_ALU_GEMV; [0] B=1, [1] B=2, [2] B=3..4).
+    id<MTLComputePipelineState> pMxfp4GemvR4[3] = {nil}, pMxfp4HcInjR4[3] = {nil}, pMxfp4ConvSiluR4[3] = {nil}, pQ4GemvR4[3] = {nil};
+    bool wantAluGemv = false;    // from the hardware profile, set before init()
+    bool aluGemvOn = false;      // after the startup self-test
+    bool aluGemvBypass = false;  // self-test: encode the stock reference
 
     // Frankenstein Multi-Fabric Flags & Engines (Fabric #2 ANE, #3 CPU AMX, #4 M3 RT/BVH)
     bool useAne       = false;
@@ -1741,6 +1746,19 @@ public:
         pMtpFcHidFuseB     = mk(@"k_mtp_fc_hidden_fuse_b");
         pQ8GemvB           = mk(@"k_q8_gemv_b");
         pQ4GemvB           = mk(@"k_q4_gemv_b");
+        {
+            auto mkOpt = [&](NSString *name) -> id<MTLComputePipelineState> {
+                id<MTLFunction> fn = [lib newFunctionWithName:name];
+                return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+            };
+            const char *bn[3] = { "1", "2", "4" };
+            for (int i = 0; i < 3; ++i) {
+                pMxfp4GemvR4[i]     = mkOpt([NSString stringWithFormat:@"k_mxfp4_gemv_b_r4_b%s", bn[i]]);
+                pMxfp4HcInjR4[i]    = mkOpt([NSString stringWithFormat:@"k_mxfp4_gemv_hc_inject_b_r4_b%s", bn[i]]);
+                pMxfp4ConvSiluR4[i] = mkOpt([NSString stringWithFormat:@"k_mxfp4_gemv_conv_silu_b_r4_b%s", bn[i]]);
+                pQ4GemvR4[i]        = mkOpt([NSString stringWithFormat:@"k_q4_gemv_b_r4_b%s", bn[i]]);
+            }
+        }
         pArgmax1B          = mk(@"k_argmax_stage1_b");
         pArgmax2B          = mk(@"k_argmax_stage2_b");
         pAneHcInjB         = mk(@"k_ane_hc_inject_b");
@@ -2504,6 +2522,8 @@ public:
             [cb commit];
             [cb waitUntilCompleted];
         }
+
+        planAluGemv();
 
         auto t1 = std::chrono::high_resolution_clock::now();
         std::cout << "Model ready in " << std::fixed << std::setprecision(2)
@@ -3629,11 +3649,11 @@ public:
             for (uint32_t L = 0; L < NUM_LAYERS; L++) if (layers[L].isLinear) {
                 const auto &lw = layers[L];
                 Mxfp4ConvBParams cp = { lw.dnQkv.packOff, lw.dnQkv.scaleOff, lw.dnConv1d.byteOff, lw.dnQkv.M, lw.dnQkv.K, B, 0, 1, {1,2,3,4} };
-                [enc setComputePipelineState:pMxfp4ConvSiluB];
+                [enc setComputePipelineState:aluPso(pMxfp4ConvSiluB, pMxfp4ConvSiluR4, B)];
                 [enc setBuffer:shards[lw.dnQkv.shardIdx] offset:0 atIndex:0]; [enc setBuffer:shards[lw.dnConv1d.shardIdx] offset:0 atIndex:1];
                 [enc setBuffer:bMixedInH4 offset:0 atIndex:2]; [enc setBuffer:bQkv offset:0 atIndex:3];
                 [enc setBuffer:bDnConvStates[lw.linearIdx] offset:0 atIndex:4]; [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.dnQkv.M+7)/8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnQkv.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encodeMxfp4Batch(enc, lw.dnZ, bMixedInH4, bZ, B);
                 encodeMxfp4Batch(enc, lw.dnA, bMixedInH4, bA, B);
                 encodeMxfp4Batch(enc, lw.dnB, bMixedInH4, bB, B); memBarrier(enc);
@@ -3668,11 +3688,11 @@ public:
             for (uint32_t L = 0; L < NUM_LAYERS; L++) if (layers[L].isLinear) {
                 const auto &lw = layers[L];
                 Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.dnOut.shardIdx] offset:0 atIndex:0]; [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2]; [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.dnOut.M+7)/8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnOut.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             }
         });
         double bQsa = timeFn("B4 10x QSA full block", 7, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3685,11 +3705,11 @@ public:
                 uint32_t sOut[4] = {1, 2, 3, 4};
                 encodeQsaSparseAttn(enc, pos, B, false, fi, 0, sOut, true, true);
                 Mxfp4GemvBParams op = { lw.qsaO.packOff, lw.qsaO.scaleOff, lw.qsaO.M, lw.qsaO.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.qsaO.shardIdx] offset:0 atIndex:0]; [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2]; [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.qsaO.M+7)/8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.qsaO.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; memBarrier(enc);
             }
         });
         double bRouter = timeFn("B4 40x MoE router+dedup", 7, [&](id<MTLComputeCommandEncoder> enc) {
@@ -3759,11 +3779,11 @@ public:
             if (fastQ4) {
                 QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
                 [enc setTexture:texQ4Lut atIndex:0];
-                [enc setComputePipelineState:pQ4GemvB];
+                [enc setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, B)];
                 [enc setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
                 [enc setBuffer:bMixedInH4 offset:0 atIndex:2]; [enc setBuffer:bLogits offset:0 atIndex:3];
                 [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE+7)/8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc setTexture:texE2M1Lut atIndex:0];
             } else if (fastQ8) {
                 QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
@@ -3824,14 +3844,193 @@ public:
         [enc dispatchThreadgroups:MTLSizeMake(G, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    // ALU-dequant GEMV kernel for a B-token pass, or the stock one. Must be paired with aluTgs() for the grid.
+    int aluSlot(uint32_t B) const {
+        if (!aluGemvOn || aluGemvBypass || B == 0u || B > 4u) return -1;
+        return B == 1u ? 0 : (B == 2u ? 1 : 2);
+    }
+    id<MTLComputePipelineState> aluPso(id<MTLComputePipelineState> stock, id<MTLComputePipelineState> const (&alu)[3], uint32_t B) const {
+        int s = aluSlot(B);
+        return s < 0 ? stock : alu[s];
+    }
+    uint32_t aluTgs(uint32_t M, uint32_t B) const { return aluSlot(B) < 0 ? (M + 7u) / 8u : (M + 31u) / 32u; }
+
+    // ========================================================================
+    // ALU-dequant decode GEMVs (QWEN_ALU_GEMV): plan + startup self-test.
+    //   The stock B = 1..4 MXFP4 / Q4 GEMVs dequantize through the TMU LUT texture and reach only
+    //   125-170 GB/s on M5 Pro; the *_r4_b{1,2,4} kernels decode with ALU ops and share each activation
+    //   load across 4 rows. They claim bitwise-identical outputs, so every kernel x B is checked here on
+    //   this model's real weights; any mismatch disables the whole family for the run.
+    // ========================================================================
+    void planAluGemv() {
+        aluGemvOn = false;
+        if (wantAluGemv) {
+            bool have = true;
+            for (int i = 0; i < 3; ++i) have = have && pMxfp4GemvR4[i] && pMxfp4HcInjR4[i] && pMxfp4ConvSiluR4[i] && pQ4GemvR4[i];
+            if (!have) fprintf(stderr, "[Qwen4 HW] ALU GEMV kernels missing from metallib; disabled\n");
+            else { aluGemvOn = true; selfTestAluGemv(); }
+        }
+        fprintf(stderr, "[Qwen4 HW] decode plan: %s | MoE experts, HC mixers, router: stock\n",
+                aluGemvOn ? "4-bit dense GEMVs + LM head ALU-dequant 4-row (B=1..4)"
+                          : "4-bit dense GEMVs + LM head stock (TMU dequant)");
+    }
+
+    void selfTestAluGemv() {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        const uint32_t maxK = 4096u, maxM = VOCAB_SIZE;
+        id<MTLBuffer> bx   = [dev newBufferWithLength:(size_t)maxK * 8 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOA  = [dev newBufferWithLength:(size_t)4 * maxM * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bOB  = [dev newBufferWithLength:(size_t)4 * maxM * 4 options:MTLResourceStorageModeShared];
+        const size_t convN = (size_t)5 * 24576u;
+        id<MTLBuffer> bCA  = [dev newBufferWithLength:convN * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bCB  = [dev newBufferWithLength:convN * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bInj = [dev newBufferWithLength:16 * 4 options:MTLResourceStorageModeShared];
+        uint32_t rng = 0x9E3779B9u;
+        auto rnd = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        __fp16 *xh = (__fp16 *)bx.contents;
+        for (uint32_t i = 0; i < 4u * maxK; ++i) xh[i] = (__fp16)(((int)(rnd() % 2001u) - 1000) / 400.0f);
+        float *inj = (float *)bInj.contents;
+        for (int i = 0; i < 16; ++i) inj[i] = 0.25f + 0.0625f * (float)i;
+        std::vector<float> hyp0((size_t)4 * 8192), conv0(convN);
+        for (auto &v : hyp0) v = ((int)(rnd() % 2001u) - 1000) / 300.0f;
+        for (auto &v : conv0) v = ((int)(rnd() % 2001u) - 1000) / 500.0f;
+        auto run = [&](void (^body)(id<MTLComputeCommandEncoder>)) {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            body(e);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        uint32_t nRun = 0, nBad = 0;
+        std::string bad;
+        auto cmp = [&](id<MTLBuffer> a, id<MTLBuffer> b, size_t n, const char *what, uint32_t B) {
+            ++nRun;
+            if (memcmp(a.contents, b.contents, n * 4) == 0) return;
+            ++nBad;
+            const float *x = (const float *)a.contents, *y = (const float *)b.contents;
+            size_t nd = 0; double md = 0;
+            for (size_t i = 0; i < n; ++i) if (memcmp(&x[i], &y[i], 4)) { ++nd; md = std::max(md, (double)fabsf(x[i] - y[i])); }
+            char buf[160]; snprintf(buf, sizeof(buf), " %s B=%u (%zu/%zu differ, max %.3g)", what, B, nd, n, md);
+            bad += buf;
+        };
+        // One DeltaNet layer and one QSA layer cover every dense MXFP4 shape the decode pass runs.
+        int lin = -1, full = -1;
+        for (uint32_t L = 0; L < NUM_LAYERS; ++L) { if (layers[L].isLinear) { if (lin < 0) lin = (int)L; } else if (full < 0) full = (int)L; }
+        struct Case { const char *name; const Mxfp4Ref *w; };
+        std::vector<Case> gemv, inj2;
+        if (lin >= 0) {
+            const auto &lw = layers[lin];
+            gemv.push_back({ "dn.z", &lw.dnZ }); gemv.push_back({ "dn.a", &lw.dnA }); gemv.push_back({ "dn.b", &lw.dnB });
+            gemv.push_back({ "ple.key", &lw.pleKeyProj }); gemv.push_back({ "ple.val", &lw.pleValProj });
+            inj2.push_back({ "dn.out", &lw.dnOut });
+        }
+        if (full >= 0) {
+            const auto &lw = layers[full];
+            gemv.push_back({ "qsa.q", &lw.qsaQ }); gemv.push_back({ "qsa.k", &lw.qsaK }); gemv.push_back({ "qsa.v", &lw.qsaV });
+            gemv.push_back({ "qsa.idx_qk", &lw.qsaIdxQK });
+            inj2.push_back({ "qsa.o", &lw.qsaO });
+        }
+        for (uint32_t B = 1u; B <= 4u; ++B) {
+            const uint32_t Bc = B;
+            for (const auto &c : gemv) {
+                const Mxfp4Ref &w = *c.w;
+                if (w.M == 0u || w.K == 0u || w.K > maxK || (w.K & 31u)) continue;
+                size_t n = (size_t)B * w.M;
+                memset(bOA.contents, 0xFF, n * 4); memset(bOB.contents, 0x7F, n * 4);
+                run(^(id<MTLComputeCommandEncoder> e) {
+                    [e setTexture:texE2M1Lut atIndex:0];
+                    aluGemvBypass = true;  encodeMxfp4Batch(e, w, bx, bOA, Bc);
+                    aluGemvBypass = false; encodeMxfp4Batch(e, w, bx, bOB, Bc);
+                });
+                cmp(bOA, bOB, n, c.name, B);
+            }
+            for (const auto &c : inj2) {
+                const Mxfp4Ref &w = *c.w;
+                if (w.M == 0u || w.M > 2048u || w.K > maxK) continue;
+                size_t n = (size_t)4 * 8192;
+                memcpy(bOA.contents, hyp0.data(), n * 4); memcpy(bOB.contents, hyp0.data(), n * 4);
+                Mxfp4GemvBParams op = { w.packOff, w.scaleOff, w.M, w.K, B, 0 };
+                id<MTLBuffer> sh = shards[w.shardIdx];
+                run(^(id<MTLComputeCommandEncoder> e) {
+                    [e setTexture:texE2M1Lut atIndex:0];
+                    for (int v = 0; v < 2; ++v) {
+                        aluGemvBypass = (v == 0);
+                        [e setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, Bc)];
+                        [e setBuffer:sh offset:0 atIndex:0]; [e setBuffer:bx offset:0 atIndex:1];
+                        [e setBuffer:v ? bOB : bOA offset:0 atIndex:2]; [e setBuffer:bInj offset:0 atIndex:3];
+                        [e setBytes:&op length:sizeof(op) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(aluTgs(w.M, Bc), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    aluGemvBypass = false;
+                });
+                cmp(bOA, bOB, n, c.name, B);
+            }
+            if (lin >= 0) {
+                const auto &lw = layers[lin];
+                const Mxfp4Ref &w = lw.dnQkv;
+                for (uint32_t wa = 0; wa < 2u; ++wa) {
+                    size_t n = (size_t)4 * 8192;
+                    memset(bOA.contents, 0xFF, n * 4); memset(bOB.contents, 0x7F, n * 4);
+                    memcpy(bCA.contents, conv0.data(), convN * 4); memcpy(bCB.contents, conv0.data(), convN * 4);
+                    Mxfp4ConvBParams cp = { w.packOff, w.scaleOff, lw.dnConv1d.byteOff, w.M, w.K, B, 0u, wa, { 1u, 2u, 3u, 4u } };
+                    id<MTLBuffer> sh = shards[w.shardIdx], shC = shards[lw.dnConv1d.shardIdx];
+                    run(^(id<MTLComputeCommandEncoder> e) {
+                        [e setTexture:texE2M1Lut atIndex:0];
+                        for (int v = 0; v < 2; ++v) {
+                            aluGemvBypass = (v == 0);
+                            [e setComputePipelineState:aluPso(pMxfp4ConvSiluB, pMxfp4ConvSiluR4, Bc)];
+                            [e setBuffer:sh offset:0 atIndex:0]; [e setBuffer:shC offset:0 atIndex:1];
+                            [e setBuffer:bx offset:0 atIndex:2]; [e setBuffer:v ? bOB : bOA offset:0 atIndex:3];
+                            [e setBuffer:v ? bCB : bCA offset:0 atIndex:4]; [e setBytes:&cp length:sizeof(cp) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(aluTgs(w.M, Bc), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        aluGemvBypass = false;
+                    });
+                    cmp(bOA, bOB, (size_t)B * 8192, wa ? "dn.qkv_conv(writeAll)" : "dn.qkv_conv", B);
+                    cmp(bCA, bCB, convN, "dn.conv_state", B);
+                }
+            }
+            const Q8Weight *heads[2] = { fastQ4 ? &lmHeadQ8 : nullptr, useMtp ? &lmHeadDraftQ4 : nullptr };
+            for (int h = 0; h < 2; ++h) {
+                const Q8Weight *q = heads[h];
+                if (!q || !q->qBuf || (h == 1 && heads[0] && q->qBuf == heads[0]->qBuf)) continue;
+                size_t n = (size_t)B * q->M;
+                memset(bOA.contents, 0xFF, n * 4); memset(bOB.contents, 0x7F, n * 4);
+                QuantGemvBParams qp = { q->M, q->K, B, 0 };
+                id<MTLBuffer> qb = q->qBuf, sb = q->sBuf;
+                run(^(id<MTLComputeCommandEncoder> e) {
+                    [e setTexture:texQ4Lut atIndex:0];
+                    for (int v = 0; v < 2; ++v) {
+                        aluGemvBypass = (v == 0);
+                        [e setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, Bc)];
+                        [e setBuffer:qb offset:0 atIndex:0]; [e setBuffer:sb offset:0 atIndex:1];
+                        [e setBuffer:bx offset:0 atIndex:2]; [e setBuffer:v ? bOB : bOA offset:0 atIndex:3];
+                        [e setBytes:&qp length:sizeof(qp) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(aluTgs(q->M, Bc), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    aluGemvBypass = false;
+                });
+                cmp(bOA, bOB, n, h ? "lm_head_draft_q4" : "lm_head_q4", B);
+            }
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        if (nBad) {
+            aluGemvOn = false;
+            fprintf(stderr, "[Qwen4 HW] ALU GEMV self-test FAILED on%s -> disabled everywhere (%.0f ms)\n", bad.c_str(), ms);
+        } else {
+            fprintf(stderr, "[Qwen4 HW] ALU GEMV self-test: %u kernel x B cases bit-identical to stock (%.0f ms)\n", nRun, ms);
+        }
+    }
+
     void encodeMxfp4Batch(id<MTLComputeCommandEncoder> enc, const Mxfp4Ref &w, id<MTLBuffer> xH4, id<MTLBuffer> y, uint32_t B) {
         Mxfp4GemvBParams p = { w.packOff, w.scaleOff, w.M, w.K, B, 0 };
-        [enc setComputePipelineState:pMxfp4GemvB];
+        [enc setComputePipelineState:aluPso(pMxfp4GemvB, pMxfp4GemvR4, B)];
         [enc setBuffer:shards[w.shardIdx] offset:0 atIndex:0];
         [enc setBuffer:xH4 offset:0 atIndex:1];
         [enc setBuffer:y offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((w.M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(aluTgs(w.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     void encodeBf16Batch(id<MTLComputeCommandEncoder> enc, const TensorRef &w, uint32_t M, uint32_t K, id<MTLBuffer> xH4, id<MTLBuffer> y, uint32_t B) {
@@ -3955,14 +4154,14 @@ public:
             int li = lw.linearIdx;
             psec(enc, QwenDecodeProfiler::S_DN_PROJ);
             Mxfp4ConvBParams cp = { lw.dnQkv.packOff, lw.dnQkv.scaleOff, lw.dnConv1d.byteOff, lw.dnQkv.M, lw.dnQkv.K, B, inSlot, writeAll ? 1u : 0u, { outSlots[0], outSlots[1], outSlots[2], outSlots[3] } };
-            [enc setComputePipelineState:pMxfp4ConvSiluB];
+            [enc setComputePipelineState:aluPso(pMxfp4ConvSiluB, pMxfp4ConvSiluR4, B)];
             [enc setBuffer:shards[lw.dnQkv.shardIdx] offset:0 atIndex:0];
             [enc setBuffer:shards[lw.dnConv1d.shardIdx] offset:0 atIndex:1];
             [enc setBuffer:bMixedInH4 offset:0 atIndex:2];
             [enc setBuffer:bQkv offset:0 atIndex:3];
             [enc setBuffer:bDnConvStates[li] offset:0 atIndex:4];
             [enc setBytes:&cp length:sizeof(cp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((lw.dnQkv.M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnQkv.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             encodeMxfp4Batch(enc, lw.dnZ, bMixedInH4, bZ, B);
             encodeMxfp4Batch(enc, lw.dnA, bMixedInH4, bA, B);
@@ -4005,13 +4204,13 @@ public:
 
             psec(enc, QwenDecodeProfiler::S_DN_OUT);
             Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, B, 0 };
-            [enc setComputePipelineState:pMxfp4HcInjB];
+            [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
             [enc setBuffer:shards[lw.dnOut.shardIdx] offset:0 atIndex:0];
             [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
             [enc setBuffer:bHyperState offset:0 atIndex:2];
             [enc setBuffer:bInjW offset:0 atIndex:3];
             [enc setBytes:&op length:sizeof(op) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((lw.dnOut.M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnOut.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
         } else {
             int fi = lw.fullIdx;
@@ -4027,13 +4226,13 @@ public:
 
             psec(enc, QwenDecodeProfiler::S_QSA_O);
             Mxfp4GemvBParams op = { lw.qsaO.packOff, lw.qsaO.scaleOff, lw.qsaO.M, lw.qsaO.K, B, 0 };
-            [enc setComputePipelineState:pMxfp4HcInjB];
+            [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
             [enc setBuffer:shards[lw.qsaO.shardIdx] offset:0 atIndex:0];
             [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
             [enc setBuffer:bHyperState offset:0 atIndex:2];
             [enc setBuffer:bInjW offset:0 atIndex:3];
             [enc setBytes:&op length:sizeof(op) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((lw.qsaO.M + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.qsaO.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             memBarrier(enc);
         }
 
@@ -4188,13 +4387,13 @@ public:
             if (fastQ4) {
                 QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
                 [enc1 setTexture:texQ4Lut atIndex:0];
-                [enc1 setComputePipelineState:pQ4GemvB];
+                [enc1 setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, B)];
                 [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0];
                 [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
                 [enc1 setBuffer:bMixedInH4 offset:0 atIndex:2];
                 [enc1 setBuffer:bLogits offset:0 atIndex:3];
                 [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
-                [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc1 dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc1 setTexture:texE2M1Lut atIndex:0];
                 memBarrier(enc1);
             } else if (fastQ8) {
@@ -4571,13 +4770,13 @@ public:
             [enc dispatchThreadgroups:MTLSizeMake((gpuM + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             QuantGemvBParams qp = { gpuM, HIDDEN, B, VOCAB_SIZE };
-            [enc setComputePipelineState:(B > 4u ? pQ4GemvB16 : pQ4GemvB)];
+            [enc setComputePipelineState:aluPso((B > 4u ? pQ4GemvB16 : pQ4GemvB), pQ4GemvR4, B)];
             [enc setBuffer:q4W.qBuf offset:0 atIndex:0];
             [enc setBuffer:q4W.sBuf offset:0 atIndex:1];
             [enc setBuffer:srcH4 offset:0 atIndex:2];
             [enc setBuffer:dstLogits offset:0 atIndex:3];
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((gpuM + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(gpuM, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [enc setTexture:texE2M1Lut atIndex:0];
         [enc endEncoding];
@@ -4727,11 +4926,11 @@ public:
             } else {
                 encodeHCPreBatch(enc, mtp.finalMixer, B, bMtpHyper, true);
                 QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
-                [enc setTexture:texQ4Lut atIndex:0]; [enc setComputePipelineState:pQ4GemvB];
+                [enc setTexture:texQ4Lut atIndex:0]; [enc setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, B)];
                 [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
                 [enc setBuffer:bMixedInH4 offset:0 atIndex:2]; [enc setBuffer:bLogits offset:0 atIndex:3];
                 [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc setTexture:texE2M1Lut atIndex:0]; memBarrier(enc);
                 uint32_t V = VOCAB_SIZE;
                 [enc setComputePipelineState:pArgmax1B];
@@ -6986,12 +7185,12 @@ public:
 
     void encodeMxfp4B16(id<MTLComputeCommandEncoder> enc, const Mxfp4Ref &w, id<MTLBuffer> xH4, id<MTLBuffer> y, uint32_t B) {
         Mxfp4GemvBParams p = { w.packOff, w.scaleOff, w.M, w.K, B, 0 };
-        [enc setComputePipelineState:(B <= 4u ? pMxfp4GemvB : pMxfp4GemvB16)];
+        [enc setComputePipelineState:aluPso((B <= 4u ? pMxfp4GemvB : pMxfp4GemvB16), pMxfp4GemvR4, B)];
         [enc setBuffer:shards[w.shardIdx] offset:0 atIndex:0];
         [enc setBuffer:xH4 offset:0 atIndex:1];
         [enc setBuffer:y offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((w.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(aluTgs(w.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
     void encodeLayerDecodeMultiSess(id<MTLComputeCommandEncoder> enc, uint32_t L, uint32_t basePos,
@@ -7081,13 +7280,13 @@ public:
                 memBarrier(enc);
 
                 Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.dnOut.shardIdx] offset:0 atIndex:0];
                 [enc setBuffer:bMsCoreH4 offset:0 atIndex:1];
                 [enc setBuffer:bMsHyper offset:0 atIndex:2];
                 [enc setBuffer:bMsInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.dnOut.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnOut.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             }
         } else {
@@ -7133,13 +7332,13 @@ public:
                 memBarrier(enc);
             } else {
                 Mxfp4GemvBParams op = { lw.qsaO.packOff, lw.qsaO.scaleOff, lw.qsaO.M, lw.qsaO.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.qsaO.shardIdx] offset:0 atIndex:0];
                 [enc setBuffer:bMsCoreH4 offset:0 atIndex:1];
                 [enc setBuffer:bMsHyper offset:0 atIndex:2];
                 [enc setBuffer:bMsInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.qsaO.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.qsaO.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             }
         }
@@ -7220,13 +7419,13 @@ public:
         } else {
             QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
             [enc setTexture:texQ4Lut atIndex:0];
-            [enc setComputePipelineState:(B <= 4u ? pQ4GemvB : pQ4GemvB16)];
+            [enc setComputePipelineState:aluPso((B <= 4u ? pQ4GemvB : pQ4GemvB16), pQ4GemvR4, B)];
             [enc setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0];
             [enc setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
             [enc setBuffer:bMsMixedH4 offset:0 atIndex:2];
             [enc setBuffer:bMsLogits offset:0 atIndex:3];
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setTexture:texE2M1Lut atIndex:0];
             memBarrier(enc);
         }
@@ -9459,13 +9658,13 @@ public:
                 memBarrier(enc);
 
                 Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, S, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, S)];
                 [enc setBuffer:shards[lw.dnOut.shardIdx] offset:0 atIndex:0];
                 [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2];
                 [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.dnOut.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnOut.M, S), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             } else {
                 int fi = lw.fullIdx;
@@ -9579,13 +9778,13 @@ public:
                 memBarrier(enc);
 
                 Mxfp4GemvBParams op = { lw.qsaO.packOff, lw.qsaO.scaleOff, lw.qsaO.M, lw.qsaO.K, S, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, S)];
                 [enc setBuffer:shards[lw.qsaO.shardIdx] offset:0 atIndex:0];
                 [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2];
                 [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.qsaO.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.qsaO.M, S), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             }
 
@@ -9648,11 +9847,11 @@ public:
         encodeHCPreBatch(enc1, finalMixer, S, bHyperState, true);
         QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, S, 0 };
         [enc1 setTexture:texQ4Lut atIndex:0];
-        [enc1 setComputePipelineState:pQ4GemvB];
+        [enc1 setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, S)];
         [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0]; [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
         [enc1 setBuffer:bMixedInH4 offset:0 atIndex:2];    [enc1 setBuffer:bLogits offset:0 atIndex:3];
         [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
-        [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc1 dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, S), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc1 setTexture:texE2M1Lut atIndex:0];
         memBarrier(enc1);
 
@@ -10093,11 +10292,11 @@ public:
         } else {
             QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
             [enc setTexture:texQ4Lut atIndex:0];
-            [enc setComputePipelineState:pQ4GemvB];
+            [enc setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, B)];
             [enc setBuffer:lmHeadDraftQ4.qBuf offset:0 atIndex:0]; [enc setBuffer:lmHeadDraftQ4.sBuf offset:0 atIndex:1];
             [enc setBuffer:bMixedInH4 offset:0 atIndex:2];         [enc setBuffer:bLogits offset:0 atIndex:3];
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setTexture:texE2M1Lut atIndex:0];
             memBarrier(enc);
 
@@ -10273,11 +10472,11 @@ public:
                 memBarrier(enc);
 
                 Mxfp4GemvBParams op = { lw.dnOut.packOff, lw.dnOut.scaleOff, lw.dnOut.M, lw.dnOut.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.dnOut.shardIdx] offset:0 atIndex:0]; [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2]; [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.dnOut.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.dnOut.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             } else {
                 int fi = lw.fullIdx;
@@ -10390,11 +10589,11 @@ public:
                 memBarrier(enc);
 
                 Mxfp4GemvBParams op = { lw.qsaO.packOff, lw.qsaO.scaleOff, lw.qsaO.M, lw.qsaO.K, B, 0 };
-                [enc setComputePipelineState:pMxfp4HcInjB];
+                [enc setComputePipelineState:aluPso(pMxfp4HcInjB, pMxfp4HcInjR4, B)];
                 [enc setBuffer:shards[lw.qsaO.shardIdx] offset:0 atIndex:0]; [enc setBuffer:bCoreOutH4 offset:0 atIndex:1];
                 [enc setBuffer:bHyperState offset:0 atIndex:2]; [enc setBuffer:bInjW offset:0 atIndex:3];
                 [enc setBytes:&op length:sizeof(op) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake((lw.qsaO.M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(aluTgs(lw.qsaO.M, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 memBarrier(enc);
             }
 
@@ -10465,11 +10664,11 @@ public:
         encodeHCPreBatch(enc1, finalMixer, B, bHyperState, true);
         QuantGemvBParams qp = { VOCAB_SIZE, HIDDEN, B, 0 };
         [enc1 setTexture:texQ4Lut atIndex:0];
-        [enc1 setComputePipelineState:pQ4GemvB];
+        [enc1 setComputePipelineState:aluPso(pQ4GemvB, pQ4GemvR4, B)];
         [enc1 setBuffer:lmHeadQ8.qBuf offset:0 atIndex:0]; [enc1 setBuffer:lmHeadQ8.sBuf offset:0 atIndex:1];
         [enc1 setBuffer:bMixedInH4 offset:0 atIndex:2];    [enc1 setBuffer:bLogits offset:0 atIndex:3];
         [enc1 setBytes:&qp length:sizeof(qp) atIndex:4];
-        [enc1 dispatchThreadgroups:MTLSizeMake((VOCAB_SIZE + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc1 dispatchThreadgroups:MTLSizeMake(aluTgs(VOCAB_SIZE, B), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc1 setTexture:texE2M1Lut atIndex:0];
         memBarrier(enc1);
 
@@ -12286,6 +12485,7 @@ int main(int argc, char **argv) {
         Qwen4MetalEngine eng;
         eng.hwChip = hwc.hw.chip; eng.hwProfileName = hwc.profile.name; eng.hwGpuCores = hwc.hw.gpuCores;
         eng.daemonMode = daemonFlag;
+        eng.wantAluGemv = hwc.profile.qwenAluGemv;
         eng.useDraftShortlist = useDraftShortlistFlag;
         eng.useDeferredDn     = useDeferredDnFlag;
         if (daemonFlag) std::cout << "BOOT 10 MAPPING_ZERO_COPY_WEIGHTS\n" << std::flush;
