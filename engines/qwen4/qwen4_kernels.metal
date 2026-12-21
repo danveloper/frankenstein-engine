@@ -1866,106 +1866,19 @@ struct DeltaNetStepBParams {
     uint  outSlots[4];
 };
 
-kernel void k_deltanet_step_b(device const float* mixedQKV      [[buffer(0)]], // [B * 8192]
-                              device const float* zBuf          [[buffer(1)]], // [B * 4096]
-                              device const float* aBuf          [[buffer(2)]], // [B * 32]
-                              device const float* bBuf          [[buffer(3)]], // [B * 32]
-                              device float* recStates           [[buffer(4)]], // [5 * 32 * 16384]
-                              device const uchar* shard         [[buffer(5)]],
-                              device half4* coreOutH4           [[buffer(6)]], // [4096] half4!
-                              constant DeltaNetStepBParams& p   [[buffer(7)]],
-                              uint tid  [[thread_position_in_threadgroup]],
-                              uint h    [[threadgroup_position_in_grid]]) {
-    threadgroup float qSh[128];
-    threadgroup float kSh[128];
-    threadgroup float redQ[4];
-    threadgroup float redK[4];
-    threadgroup float colRed[4][128];
+// Keep plain decoding on its existing arithmetic. MTP uses a consistent sum
+// order for batch prefill, fallback decode, and draft verification.
+#define QWEN4_DELTANET_STEP_B k_deltanet_step_b
+#define QWEN4_DELTANET_STEP_B_MTP 0
+#include "qwen4_deltanet_step_b.h"
+#undef QWEN4_DELTANET_STEP_B_MTP
+#undef QWEN4_DELTANET_STEP_B
 
-    uint j = tid & 127u;
-    uint c = tid >> 7u;
-    uint kh = h >> 1u;
-    uint iBase = c * 32u;
-
-    float aLog = bf16_to_f32(((device const ushort*)(shard + p.aLogByteOff))[h]);
-    float dtB  = bf16_to_f32(((device const ushort*)(shard + p.dtBiasByteOff))[h]);
-    float nw   = (c == 0u) ? bf16_to_f32(((device const ushort*)(shard + p.normWByteOff))[j]) : 0.0f;
-
-    device const float* Sin = recStates + ((ulong)p.inSlot * 32ul + (ulong)h) * 16384ul;
-    float sReg[32];
-    for (uint r = 0u; r < 32u; ++r) sReg[r] = Sin[(iBase + r) * 128u + j];
-
-    half4 outPacked = half4(0.0h);
-
-    for (uint t = 0u; t < p.B; ++t) {
-        device const float* qkvT = mixedQKV + t * 8192u;
-        float qv = 0.0f, kv = 0.0f;
-        if (c == 0u) {
-            qv = qkvT[kh * 128u + j];
-            kv = qkvT[2048u + kh * 128u + j];
-            float qSq = simd_sum(qv * qv);
-            float kSq = simd_sum(kv * kv);
-            if ((j & 31u) == 0u) { redQ[j >> 5u] = qSq; redK[j >> 5u] = kSq; }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (c == 0u) {
-            float qInv = rsqrt(redQ[0] + redQ[1] + redQ[2] + redQ[3] + 1e-6f) * rsqrt(128.0f);
-            float kInv = rsqrt(redK[0] + redK[1] + redK[2] + redK[3] + 1e-6f);
-            qSh[j] = qv * qInv;
-            kSh[j] = kv * kInv;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float g    = -exp(aLog) * softplus_f32(aBuf[t * 32u + h] + dtB);
-        float dec  = exp(g);
-        float beta = sigmoid_f32(bBuf[t * 32u + h]);
-
-        float kvPart = 0.0f;
-        for (uint r = 0u; r < 32u; ++r) {
-            float s = sReg[r] * dec;
-            sReg[r] = s;
-            kvPart += s * kSh[iBase + r];
-        }
-        colRed[c][j] = kvPart;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float kvMem = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
-        float vv = qkvT[4096u + h * 128u + j];
-        float delta = (vv - kvMem) * beta;
-
-        float outPart = 0.0f;
-        bool doWrite = (p.writeAll != 0u || t + 1u == p.B);
-        device float* Sout = recStates + ((ulong)p.outSlots[t] * 32ul + (ulong)h) * 16384ul;
-        for (uint r = 0u; r < 32u; ++r) {
-            float sNew = sReg[r] + kSh[iBase + r] * delta;
-            sReg[r] = sNew;
-            if (doWrite) Sout[(iBase + r) * 128u + j] = sNew;
-            outPart += sNew * qSh[iBase + r];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        colRed[c][j] = outPart;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float outJ = 0.0f;
-        if (c == 0u) {
-            outJ = colRed[0][j] + colRed[1][j] + colRed[2][j] + colRed[3][j];
-            float oSq = simd_sum(outJ * outJ);
-            if ((j & 31u) == 0u) redQ[j >> 5u] = oSq;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (c == 0u) {
-            float invRms = rsqrt((redQ[0] + redQ[1] + redQ[2] + redQ[3]) / 128.0f + p.eps);
-            float zv = zBuf[t * 4096u + h * 128u + j];
-            half val = half((outJ * invRms * nw) * sigmoid_f32(zv));
-            if (t == 0u) outPacked.x = val;
-            else if (t == 1u) outPacked.y = val;
-            else if (t == 2u) outPacked.z = val;
-            else outPacked.w = val;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (c == 0u) coreOutH4[h * 128u + j] = outPacked;
-}
+#define QWEN4_DELTANET_STEP_B k_deltanet_step_b_mtp
+#define QWEN4_DELTANET_STEP_B_MTP 1
+#include "qwen4_deltanet_step_b.h"
+#undef QWEN4_DELTANET_STEP_B_MTP
+#undef QWEN4_DELTANET_STEP_B
 
 // Batched PLE Gate & Dilated Causal Conv1d
 kernel void k_ple_gate_b(device const float* keyNormed   [[buffer(0)]],
@@ -2369,17 +2282,15 @@ kernel void k_router_softmax_topk_dedup_b(device const float* routerLogits [[buf
     }
 }
 
-// Hybrid Single-Token / Multi-Token Deduplicated MoE Gate+Up+SwiGLU!
-// - ~75% of experts have popcount(tokMask)==1 -> uniform ZERO-DIVERGENCE fast path (4x fewer FMAs, 4x smaller midOut!)
-// - ~25% shared experts use 128-bit H4Pair branchless half4 path!
+// Group work by expert. Use the FP32 dot for every routed token so the
+// result does not depend on other tokens selecting the same expert.
 kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer(0)]],
                                        device const uchar* shard3       [[buffer(1)]],
                                        device const ExpertDesc* table   [[buffer(2)]],
                                        device const UniqExpert* uniqIn  [[buffer(3)]],
                                        device const uint* numUniqIn     [[buffer(4)]],
-                                       device const half4* Xh           [[buffer(5)]], // [2048] half4 (multi-tok)
-                                       device const half* xF16          [[buffer(6)]], // [B * 2048] half (1-tok!)
-                                       device half4* midOutH4           [[buffer(7)]], // [33 * 512] half4 (or compact half[512] for 1-tok!)
+                                       device const half* xF16          [[buffer(5)]], // [B * 2048]
+                                       device half* midOut               [[buffer(6)]], // [33 * 4 * 512]
                                        texture1d<half, access::read> lut [[texture(0)]],
                                        uint lane [[thread_index_in_simdgroup]],
                                        uint sg   [[simdgroup_index_in_threadgroup]],
@@ -2400,8 +2311,8 @@ kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer
     device const uchar*        uWs = uBase + ed.upScaleOff + (ulong)row * 64ul;
 
     uint mask = ue.tokMask;
-    if ((mask & (mask - 1u)) == 0u) {
-        uint tok = ctz(mask);
+    for (uint active = mask; active != 0u; active &= active - 1u) {
+        uint tok = ctz(active);
         device const H4Pair* x1 = (device const H4Pair*)(xF16 + tok * 2048u);
         float gAcc = 0.0f, uAcc = 0.0f;
         for (uint b = lane; b < 64u; b += 32u) {
@@ -2413,37 +2324,18 @@ kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer
         }
         float gv = simd_sum(gAcc);
         float uv = simd_sum(uAcc);
-        if (lane == 0u) {
-            ((device half*)(midOutH4 + u * 512u))[row] = half(silu_f32(gv) * uv);
-        }
-    } else {
-        float4 gAcc = float4(0.0f), uAcc = float4(0.0f);
-        for (uint b = lane; b < 64u; b += 32u) {
-            float gs = e8m0_to_f32(gWs[b]);
-            float us = e8m0_to_f32(uWs[b]);
-            device const half4* xb = Xh + b * 32u;
-            half4 gb = mxfp4_block_dot_h4(uint4(gWp[b]), xb, lut);
-            half4 ub = mxfp4_block_dot_h4(uint4(uWp[b]), xb, lut);
-            gAcc += float4(gb) * gs;
-            uAcc += float4(ub) * us;
-        }
-        float4 gv = simd_sum(gAcc);
-        float4 uv = simd_sum(uAcc);
-        if (lane == 0u) {
-            midOutH4[u * 512u + row] = half4(silu_f32(gv.x) * uv.x, silu_f32(gv.y) * uv.y,
-                                             silu_f32(gv.z) * uv.z, silu_f32(gv.w) * uv.w);
-        }
+        if (lane == 0u) midOut[(u * 4u + tok) * 512u + row] = half(silu_f32(gv) * uv);
     }
 }
 
 
-// Hybrid Single-Token / Multi-Token Deduplicated MoE Down + Weighted Sum + HC Inject (TMU-accelerated!)
+// Deduplicated MoE Down + Weighted Sum + HC Inject, with the same FP32 dot for every token.
 kernel void k_moe_down_sum_hc_inject_dedup(device const uchar* shard2       [[buffer(0)]],
                                            device const uchar* shard3       [[buffer(1)]],
                                            device const ExpertDesc* table   [[buffer(2)]],
                                            device const UniqExpert* uniqIn  [[buffer(3)]],
                                            device const uint* numUniqIn     [[buffer(4)]],
-                                           device const half4* midInH4      [[buffer(5)]], // [33 * 512] half4 (or compact half[512])
+                                           device const half* midIn        [[buffer(5)]], // [33 * 4 * 512]
                                            device float* hyperState         [[buffer(6)]], // [B * 8192]
                                            device const float* injW         [[buffer(7)]], // [B * 4]
                                            constant uint& B                 [[buffer(8)]],
@@ -2482,19 +2374,16 @@ kernel void k_moe_down_sum_hc_inject_dedup(device const uchar* shard2       [[bu
         device const uchar* dBase = (tgShardBit[u] != 0u) ? shard3 : shard2;
         float sc = e8m0_to_f32(dBase[tgScaleOff[u] + (ulong)row * 16ul + b]);
         device const packed_uint4* wp = (device const packed_uint4*)(dBase + tgPackOff[u] + (ulong)row * 256ul);
-        uint mask = tgMask[u];
-        if ((mask & (mask - 1u)) == 0u) {
-            uint tok = ctz(mask);
-            device const H4Pair* m1 = (device const H4Pair*)((device const half*)(midInH4 + u * 512u) + b * 32u);
-            float blk = mxfp4_block_dot_h1(uint4(wp[b]), m1, lut);
+        uint4 pack = uint4(wp[b]);
+        for (uint active = tgMask[u]; active != 0u; active &= active - 1u) {
+            uint tok = ctz(active);
+            device const H4Pair* mid = (device const H4Pair*)(midIn + (u * 4u + tok) * 512u + b * 32u);
+            float blk = mxfp4_block_dot_h1(pack, mid, lut);
             float4 w4 = tgW4[u];
             if      (tok == 0u) total.x += blk * (w4.x * sc);
             else if (tok == 1u) total.y += blk * (w4.y * sc);
             else if (tok == 2u) total.z += blk * (w4.z * sc);
             else                total.w += blk * (w4.w * sc);
-        } else {
-            half4 blk = mxfp4_block_dot_h4(uint4(wp[b]), midInH4 + u * 512u + b * 32u, lut);
-            total += float4(blk) * (tgW4[u] * sc);
         }
     }
     total += simd_shuffle_xor(total, 8u);
@@ -7352,11 +7241,9 @@ struct DnConvSpecB8Params {
 };
 
 // In-place causal Conv1d + SiLU on qkvBuf[B * 8192] with 8-slot speculative rollback!
-kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)]],
-                                   device float* convStates          [[buffer(1)]],
-                                   device const uchar* shardConv     [[buffer(2)]],
-                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
-                                   uint row [[thread_position_in_grid]]) {
+template <bool SoloOrder>
+inline void dn_conv_silu_spec(device float* qkvBuf, device float* convStates,
+                             device const uchar* shardConv, constant DnConvSpecB8Params& p, uint row) {
     if (row >= 8192u) return;
     device const packed_ushort4* wAll = (device const packed_ushort4*)(shardConv + p.convWByteOff);
     ushort4 rw = ushort4(wAll[row]);
@@ -7369,7 +7256,16 @@ kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)
 
     for (uint t = 0u; t < p.B; ++t) {
         float cur = qkvBuf[(ulong)t * 8192ul + row];
-        qkvBuf[(ulong)t * 8192ul + row] = silu_f32(w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur);
+        float sum;
+        if (SoloOrder) {
+            // Match the solo projection+convolution kernel's accumulation and rounding.
+            float history = fma(w1, h1, w2 * h2);
+            history = fma(w0, h0, history);
+            sum = fma(w3, cur, history);
+        } else {
+            sum = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        }
+        qkvBuf[(ulong)t * 8192ul + row] = silu_f32(sum);
         h0 = h1; h1 = h2; h2 = cur;
         if (p.writeAll != 0u || t + 1u == p.B) {
             ulong oBase = (ulong)p.outSlots[t] * 24576ul;
@@ -7378,6 +7274,22 @@ kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)
             convStates[oBase + 2u * 8192u + row] = h2;
         }
     }
+}
+
+kernel void k_dn_conv_silu_spec_b8(device float* qkvBuf              [[buffer(0)]],
+                                   device float* convStates          [[buffer(1)]],
+                                   device const uchar* shardConv     [[buffer(2)]],
+                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
+                                   uint row [[thread_position_in_grid]]) {
+    dn_conv_silu_spec<false>(qkvBuf, convStates, shardConv, p, row);
+}
+
+kernel void k_dn_conv_silu_spec_solo_order(device float* qkvBuf              [[buffer(0)]],
+                                   device float* convStates          [[buffer(1)]],
+                                   device const uchar* shardConv     [[buffer(2)]],
+                                   constant DnConvSpecB8Params& p    [[buffer(3)]],
+                                   uint row [[thread_position_in_grid]]) {
+    dn_conv_silu_spec<true>(qkvBuf, convStates, shardConv, p, row);
 }
 
 struct DeltaNetStepSpecB8Params {
@@ -7402,6 +7314,8 @@ kernel void k_deltanet_step_spec_b8(device const float* mixedQKV         [[buffe
                                     constant DeltaNetStepSpecB8Params& p [[buffer(7)]],
                                     uint tid  [[thread_position_in_threadgroup]],
                                     uint h    [[threadgroup_position_in_grid]]) {
+    // Keep the FP32 sum order consistent between the solo and fused verifiers.
+#pragma clang fp reassociate(off)
     threadgroup float qSh[128];
     threadgroup float kSh[128];
     threadgroup float redQ[4];
@@ -7794,6 +7708,8 @@ kernel void k_deltanet_step_b_deferred(device const float* mixedQKV         [[bu
                                        constant DeltaNetDeferredParams& p   [[buffer(8)]],
                                        uint tid [[thread_position_in_threadgroup]],
                                        uint h   [[threadgroup_position_in_grid]]) {
+    // Keep the FP32 sum order consistent between the solo and fused verifiers.
+#pragma clang fp reassociate(off)
     threadgroup float qSh[128];
     threadgroup float kSh[128];
     threadgroup float redQ[4];

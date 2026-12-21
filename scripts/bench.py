@@ -380,14 +380,15 @@ def print_hw_profile(model="muse", env=None, build_dir=None, hw_profile=None):
 # Daemon session
 # ----------------------------------------------------------------------------------------------
 class Daemon:
-    def __init__(self, model, env, log_path, extra_args=(), ready_timeout=1200):
+    def __init__(self, model, env, log_path, extra_args=(), ready_timeout=1200, *, command=None):
         self.model = model
         self.err = open(log_path, "w")
         self.log_path = log_path
-        args = MODELS[model]["daemon_args"] + list(extra_args)
         self.t_start = time.time()
-        self.p = subprocess.Popen([str(ROOT / "run.sh"), "--headless", "--model", model, "--"] + args,
-                                  cwd=str(ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        if command is None:
+            args = MODELS[model]["daemon_args"] + list(extra_args)
+            command = [str(ROOT / "run.sh"), "--headless", "--model", model, "--"] + args
+        self.p = subprocess.Popen(command, cwd=str(ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=self.err, text=True, bufsize=1)
         self.q = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
