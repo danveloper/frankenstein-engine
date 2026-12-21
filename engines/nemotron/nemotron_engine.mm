@@ -2515,6 +2515,17 @@ struct NemotronEngine {
     // ========================================================================
     // Metal Dispatch Helpers
     // ========================================================================
+    // Test hook (CLI, greedy): FRANKENSTEIN_NEM_TRACE_TOP2=<file> writes one line per emitted token:
+    // "<pass B> <token> <logit> <runner-up token> <runner-up logit>", read from the logits row the token
+    // was taken from. Shows how close a token was to a tie, e.g. where two builds' outputs diverge.
+    FILE *top2Trace = nullptr;
+    void traceTop2(const float *row, uint32_t tok, uint32_t B) {
+        if (!top2Trace) return;
+        uint32_t j2 = (tok == 0u) ? 1u : 0u;
+        for (uint32_t j = 0; j < NEM_V; ++j) if (j != tok && row[j] > row[j2]) j2 = j;
+        fprintf(top2Trace, "%u %u %.6f %u %.6f\n", B, tok, row[tok], j2, row[j2]);
+    }
+
     // Line-coalesced 8-bit GEMV for this call, or nil for the stock kernel. seg16 for B <= 3, quad for B >= 4.
     // Excluded: M >= 8192 at B >= 6, where the stock NR=2 kernels (gemv2_b6..8) round differently from
     // every other GEMV path (a few ulp on ~15% of rows), so neither seg16 nor quad reproduces them; quadx
@@ -4029,6 +4040,8 @@ struct NemotronEngine {
                 }
             }
             if (!rejected) bonusTok = allArgmax[Kuse];
+            if (top2Trace)
+                for (uint32_t i = 0u; i <= nAcc; ++i) traceTop2(allLogits + (size_t)i * NEM_V, allArgmax[i], Bver);
         } else {
             std::vector<std::pair<uint32_t, float>> pDist;
             for (uint32_t i = 0u; i < Kuse; ++i) {
@@ -4169,6 +4182,8 @@ struct NemotronEngine {
                 }
             }
             if (!rejected) bonusTok = allArgmax[Kuse];
+            if (top2Trace)
+                for (uint32_t i = 0u; i <= nAcc; ++i) traceTop2(allLogits + (size_t)i * NEM_V, allArgmax[i], Bver);
         } else {
             std::vector<std::pair<uint32_t, float>> pDist;
             for (uint32_t i = 0u; i < Kuse; ++i) {
@@ -5111,6 +5126,11 @@ struct NemotronEngine {
         uint32_t argm = ((const uint32_t *)bArgmax.contents)[0];
         const float *logits0 = (const float *)bLogits.contents;
         uint32_t curTok = sampleFromCandidates(0u, logits0, temp, 64, argm);
+        if (const char *tp = getenv("FRANKENSTEIN_NEM_TRACE_TOP2"); tp && *tp && temp <= 1e-4f) {
+            top2Trace = fopen(tp, "w");
+            if (!top2Trace) fprintf(stderr, "[Nemotron] FRANKENSTEIN_NEM_TRACE_TOP2: cannot open %s\n", tp);
+        }
+        traceTop2(logits0, curTok, 0u);  // B = 0: prefill
         fprintf(stderr, "[Nemotron] PREFILL %zu toks in %.1f ms (%.1f tok/s) | first_tok=%u (logit=%.3f)\n",
                 promptToks.size(), pfMs, (double)promptToks.size() / std::max(pfMs / 1000.0, 1e-4),
                 curTok, logits0[curTok]);
@@ -5179,6 +5199,7 @@ struct NemotronEngine {
                 steps++;
                 uint32_t nextA = ((const uint32_t *)bArgmax.contents)[0];
                 s.nextTok = sampleFromCandidates(0u, (const float *)bLogits.contents, temp, 64, nextA);
+                traceTop2((const float *)bLogits.contents, s.nextTok, 1u);
                 if (isStopToken(s.nextTok)) break;
                 genToks.push_back(s.nextTok);
                 emittedAfterFirst++;
@@ -5197,6 +5218,7 @@ struct NemotronEngine {
                     profDraftMs / n, profVerifyMs / n, profPostMs / n, (profDraftMs + profVerifyMs + profPostMs) / n);
         }
         dprof.report("CLI decode");
+        if (top2Trace) { fclose(top2Trace); top2Trace = nullptr; }
         printf("GEN_IDS:");
         for (uint32_t t : genToks) printf(" %u", t);
         printf("\n");
