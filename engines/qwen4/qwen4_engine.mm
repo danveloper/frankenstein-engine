@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1206,6 +1207,7 @@ static inline int64_t floor_mod(int64_t a, int64_t m) {
 
 class Qwen4MetalEngine {
 public:
+    static constexpr uint32_t MAX_CONTEXT_TOKENS = 1048576u;
     static constexpr uint32_t NUM_LAYERS = 40;
     static constexpr uint32_t HIDDEN     = 2048;
     static constexpr uint32_t HC_COUNT   = 4;
@@ -1472,7 +1474,7 @@ public:
         useAne = enableAne;
         useRtQsa = enableRtQsa;
         useRtIndexer = enableRtIndexer;
-        maxSeq    = std::max<uint32_t>(4096u, std::min<uint32_t>(1048576u, ((reqMaxCtx + 3u) / 4u) * 4u));
+        maxSeq    = std::max<uint32_t>(4096u, std::min<uint32_t>(MAX_CONTEXT_TOKENS, ((reqMaxCtx + 3u) / 4u) * 4u));
         maxGroups = maxSeq / 4u;
         kvQuant   = std::min<uint32_t>(2u, reqKvQuant);
         chunkSize = std::max<uint32_t>(32u, std::min<uint32_t>(2048u, reqChunkSize));
@@ -11912,7 +11914,16 @@ int main(int argc, char **argv) {
             else if (a == "--no-deferred-dn") useDeferredDnFlag = false;
             else if (a == "--chunk-size" && i + 1 < argc) reqChunkSize = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--mtp-k" && i + 1 < argc) { mtpK = std::max(1u, std::min(6u, (uint32_t)std::stoul(argv[++i]))); mtpKGiven = true; }
-            else if (a == "--max-ctx" && i + 1 < argc) reqMaxCtx = (uint32_t)std::stoul(argv[++i]);
+            else if (a == "--max-ctx") {
+                const char *value = i + 1 < argc ? argv[++i] : "";
+                const char *end = value + std::strlen(value);
+                auto [ptr, ec] = std::from_chars(value, end, reqMaxCtx);
+                if (ec != std::errc{} || ptr != end || reqMaxCtx > Qwen4MetalEngine::MAX_CONTEXT_TOKENS) {
+                    std::cerr << "Invalid --max-ctx: expected a decimal integer between 0 and "
+                              << Qwen4MetalEngine::MAX_CONTEXT_TOKENS << "\n";
+                    return 1;
+                }
+            }
             else if (a == "--kv-quant" && i + 1 < argc) {
                 std::string q = argv[++i];
                 if (q == "fp16" || q == "f16") reqKvQuant = 0;
@@ -11968,7 +11979,7 @@ int main(int argc, char **argv) {
             if (reqKvQuant < 0) reqKvQuant = (int)hdr.kvQuant;
         }
         uint32_t neededCtx = (uint32_t)((size_t)ckptSeqLen + promptIds.size() + (size_t)maxNew + 64);
-        if ((benchRt || bench1M || benchGridFlag) && reqMaxCtx < 1048576u) reqMaxCtx = 1048576u;
+        if (benchRt || bench1M || benchGridFlag) reqMaxCtx = Qwen4MetalEngine::MAX_CONTEXT_TOKENS;
         if (reqMaxCtx < neededCtx) reqMaxCtx = std::max<uint32_t>(4096u, ((neededCtx + 1023u) / 1024u) * 1024u);
         if (reqKvQuant < 0) reqKvQuant = (reqMaxCtx > 131072u) ? 2 : (reqMaxCtx > 16384u ? 1 : 0);
         if (useMtp && temp > 0.0f) {
