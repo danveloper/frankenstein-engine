@@ -1573,6 +1573,190 @@ struct QueuedReq {
 // ============================================================================
 // Main Muse Glimmer 1.5 Frankenstein Engine
 // ============================================================================
+// ============================================================================
+// Opt-in decode-step profiler: FRANKENSTEIN_DECODE_PROFILE=1|2 (default off).
+//   1 = per command buffer GPU time (GPUStartTime/GPUEndTime), CPU encode / submit / wake-up
+//       latency per phase (draft, verify, inject), CPU sampling time and acceptance stats.
+//   2 = level 1 plus GPU timestamps at compute-encoder boundaries. The draft and verify command
+//       buffers are split into extra encoders (one per section) so their GPU time can be
+//       attributed to attention / FFN / LM head; the splits add a little GPU time themselves.
+// When off, every hook is one predictable branch and the command buffers are unchanged.
+// ============================================================================
+struct DecodeProfiler {
+    enum Phase : int { P_DRAFT = 0, P_VERIFY, P_INJECT, P_COUNT };
+    enum Sec : int {
+        S_NONE = 0,
+        S_D_EMBED, S_D_ATTN, S_D_FFN, S_D_LMHEAD, S_D_TOPK,
+        S_V_EMBED, S_V_ATTN_PROJ, S_V_ATTN_CORE, S_V_OPROJ, S_V_FFN_GATEUP, S_V_FFN_DOWN, S_V_LMHEAD, S_V_ARGMAX,
+        S_INJECT,
+        S_COUNT
+    };
+    static const char *secName(int s) {
+        static const char *n[S_COUNT] = {
+            "-", "draft.embed", "draft.attn(5L)", "draft.ffn(5L)", "draft.lm_head", "draft.topk",
+            "verify.embed", "verify.attn.qkvg_proj", "verify.attn.core", "verify.attn.o_proj",
+            "verify.ffn.gate_up", "verify.ffn.down", "verify.lm_head", "verify.argmax", "inject"
+        };
+        return (s >= 0 && s < S_COUNT) ? n[s] : "?";
+    }
+
+    int level = 0;
+    // Per-phase accumulators (ms, summed over steps)
+    double encMs[P_COUNT] = {}, gpuMs[P_COUNT] = {}, submitMs[P_COUNT] = {}, wakeMs[P_COUNT] = {}, cbWallMs[P_COUNT] = {};
+    double latticeMs = 0, acceptMs = 0, stepWallMs = 0;
+    uint64_t steps = 0, accTot = 0, emitTot = 0;
+    uint64_t accHist[DF_BLOCK_SIZE] = {};
+    // Level 2: encoder-boundary GPU timestamps
+    double secMs[S_COUNT] = {}, secGapMs[S_COUNT] = {};
+    uint64_t secEnc[S_COUNT] = {};
+    id<MTLCounterSampleBuffer> sbuf = nil;
+    static constexpr uint32_t MAX_ENC = 1024;
+    uint32_t nEnc = 0;
+    int encSec[MAX_ENC] = {};
+    int curSec = S_NONE;
+    bool capturing = false;  // true while encoding a decode-phase command buffer at level 2
+    // Current command buffer timing
+    double tEnc0 = 0, tCommit = 0, hostCommit = 0;
+    double tStep0 = 0;
+
+    void init(id<MTLDevice> dev) {
+        const char *e = getenv("FRANKENSTEIN_DECODE_PROFILE");
+        level = (e && e[0]) ? atoi(e) : 0;
+        if (level <= 0) { level = 0; return; }
+        if (level >= 2) {
+            if (![dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                fprintf(stderr, "[DecodeProf] encoder timestamps unsupported -> level 1\n");
+                level = 1;
+            } else {
+                id<MTLCounterSet> ts = nil;
+                for (id<MTLCounterSet> cs in dev.counterSets) if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = cs;
+                MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+                d.counterSet = ts;
+                d.storageMode = MTLStorageModeShared;
+                d.sampleCount = 2 * MAX_ENC;
+                NSError *err = nil;
+                sbuf = ts ? [dev newCounterSampleBufferWithDescriptor:d error:&err] : nil;
+                if (!sbuf) { fprintf(stderr, "[DecodeProf] no counter sample buffer -> level 1\n"); level = 1; }
+            }
+        }
+        fprintf(stderr, "[DecodeProf] enabled, level %d\n", level);
+    }
+    bool on() const { return level > 0; }
+    // Same clock as MTLCommandBuffer GPUStartTime/GPUEndTime (mach_absolute_time in seconds).
+    static double hostSeconds() {
+        static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+        return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom * 1e-9;
+    }
+
+    // ---- command buffer lifecycle (level >= 1) ----
+    void cbBegin(bool sections, int firstSec) {
+        tEnc0 = nowMs();
+        capturing = (level >= 2 && sections);
+        nEnc = 0;
+        curSec = firstSec;
+    }
+    void cbCommit() { tCommit = nowMs(); hostCommit = hostSeconds(); }
+    void cbDone(int phase, id<MTLCommandBuffer> cb) {
+        double tDone = nowMs();
+        double hostDone = hostSeconds();
+        encMs[phase]    += tCommit - tEnc0;
+        cbWallMs[phase] += tDone - tCommit;
+        double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
+        if (ge > gs && gs > 0) {
+            gpuMs[phase]    += (ge - gs) * 1000.0;
+            submitMs[phase] += std::max(0.0, (gs - hostCommit) * 1000.0);
+            wakeMs[phase]   += std::max(0.0, (hostDone - ge) * 1000.0);
+        }
+        if (capturing && nEnc > 0) {
+            NSData *data = [sbuf resolveCounterRange:NSMakeRange(0, 2 * nEnc)];
+            const MTLCounterResultTimestamp *ts = data ? (const MTLCounterResultTimestamp *)data.bytes : nullptr;
+            uint64_t prevEnd = 0;
+            for (uint32_t i = 0; ts && i < nEnc; ++i) {
+                uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b < a) continue;
+                int s = encSec[i];
+                secMs[s] += (double)(b - a) * 1e-6;
+                secEnc[s]++;
+                if (prevEnd && a > prevEnd) secGapMs[s] += (double)(a - prevEnd) * 1e-6;
+                prevEnd = b;
+            }
+        }
+        capturing = false;
+    }
+
+    // ---- level 2: encoder creation with stage-boundary timestamps ----
+    id<MTLComputeCommandEncoder> newEnc(id<MTLCommandBuffer> cb) {
+        if (!capturing || nEnc >= MAX_ENC) return [cb computeCommandEncoder];
+        MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.sampleBufferAttachments[0].sampleBuffer = sbuf;
+        pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * nEnc;
+        pd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = 2 * nEnc + 1;
+        encSec[nEnc++] = curSec;
+        return [cb computeCommandEncoderWithDescriptor:pd];
+    }
+    // Start a new section: at level 2 ends the encoder and opens a new one; otherwise a no-op.
+    void section(id<MTLComputeCommandEncoder> __strong &enc, id<MTLCommandBuffer> cb, int sec) {
+        if (!capturing) return;
+        if (sec == curSec) return;
+        [enc endEncoding];
+        curSec = sec;
+        enc = newEnc(cb);
+    }
+
+    // ---- per step ----
+    void stepBegin() { if (level) tStep0 = nowMs(); }
+    void stepEnd(uint32_t accepted, uint32_t emitted) {
+        stepWallMs += nowMs() - tStep0;
+        steps++;
+        accTot += accepted;
+        emitTot += emitted;
+        accHist[std::min<uint32_t>(accepted, DF_BLOCK_SIZE - 1u)]++;
+    }
+
+    void report(const char *tag) {
+        if (!level || steps == 0) return;
+        double n = (double)steps;
+        auto pct = [&](double ms) { return 100.0 * ms / std::max(stepWallMs, 1e-9); };
+        fprintf(stderr, "[DecodeProf] ===== %s: %llu steps, %.2f ms/step wall, %.2f tok/step emitted, acc %.2f/%u drafts (%.1f%%) =====\n",
+                tag, (unsigned long long)steps, stepWallMs / n, (double)emitTot / n, (double)accTot / n,
+                DF_BLOCK_SIZE - 1u, 100.0 * (double)accTot / (n * (DF_BLOCK_SIZE - 1u)));
+        const char *pn[P_COUNT] = { "draft", "verify", "inject" };
+        double gpuSum = 0, cpuSum = 0;
+        for (int p = 0; p < P_COUNT; ++p) {
+            fprintf(stderr, "[DecodeProf] %-7s GPU %7.2f ms (%5.1f%%) | CPU encode %5.2f | commit->GPU start %5.2f | GPU end->wake %5.2f | commit->wake %7.2f\n",
+                    pn[p], gpuMs[p] / n, pct(gpuMs[p]), encMs[p] / n, submitMs[p] / n, wakeMs[p] / n, cbWallMs[p] / n);
+            gpuSum += gpuMs[p];
+            cpuSum += encMs[p] + (cbWallMs[p] - gpuMs[p]);
+        }
+        double other = stepWallMs - gpuSum - latticeMs - acceptMs;
+        for (int p = 0; p < P_COUNT; ++p) other -= (encMs[p] + cbWallMs[p] - gpuMs[p]);
+        fprintf(stderr, "[DecodeProf] CPU: draft lattice walk %.2f ms | accept/sample %.2f ms | encode+sync (non-GPU) %.2f ms | other %.2f ms\n",
+                latticeMs / n, acceptMs / n, cpuSum / n, other / n);
+        fprintf(stderr, "[DecodeProf] GPU busy %.2f ms/step (%.1f%%), GPU idle %.2f ms/step (%.1f%%)\n",
+                gpuSum / n, pct(gpuSum), (stepWallMs - gpuSum) / n, 100.0 - pct(gpuSum));
+        if (level >= 2) {
+            for (int s = 1; s < S_COUNT; ++s) {
+                if (!secEnc[s]) continue;
+                fprintf(stderr, "[DecodeProf]   %-24s %7.2f ms (%5.1f%%)  waits-before %5.2f ms  (%llu enc/step)\n",
+                        secName(s), secMs[s] / n, pct(secMs[s]), secGapMs[s] / n, (unsigned long long)(secEnc[s] / steps));
+            }
+        }
+        fprintf(stderr, "[DecodeProf] accepted-drafts histogram:");
+        for (uint32_t i = 0; i < DF_BLOCK_SIZE; ++i) fprintf(stderr, " %u:%llu", i, (unsigned long long)accHist[i]);
+        fprintf(stderr, "\n");
+        reset();
+    }
+    void reset() {
+        int lv = level; id<MTLCounterSampleBuffer> sb = sbuf;
+        for (int p = 0; p < P_COUNT; ++p) { encMs[p] = gpuMs[p] = submitMs[p] = wakeMs[p] = cbWallMs[p] = 0; }
+        latticeMs = acceptMs = stepWallMs = 0;
+        steps = accTot = emitTot = 0;
+        for (auto &h : accHist) h = 0;
+        for (int s = 0; s < S_COUNT; ++s) { secMs[s] = secGapMs[s] = 0; secEnc[s] = 0; }
+        level = lv; sbuf = sb;
+    }
+};
+
 struct MuseEngine {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
@@ -1584,6 +1768,18 @@ struct MuseEngine {
     id<MTLComputePipelineState> pFq4GemmChunk = nil, pFq4GemmChunkFast = nil, pFq4GemmSmallM = nil, pFusedGuChunk = nil;
     // Metal 4 tensor-op variants (M5+ GPU Neural Accelerators); nil unless the profile enables them.
     id<MTLComputePipelineState> pFq4GemmChunkTops = nil, pFusedGuTops = nil, pFq4GemmB16Tops = nil;
+    id<MTLComputePipelineState> pFq4GemmB16Sk32 = nil, pFq4GemmB16Sk64 = nil, pB16SplitKReduce = nil;
+    id<MTLBuffer> bSplitKPart = nil; // FP32 split-K partials [B16_SPLITK_MAX][16][rows]
+    static constexpr uint32_t B16_SPLITK_MAX = 8;
+    static constexpr uint32_t B16_SPLITK_MAX_ROWS = MUSE_I; // largest rowCount * nSplit / B16_SPLITK_MAX
+    // GEMV-style B<=16 tensor-op GEMMs (profile knob museB16Coop): variants {rows per SIMD group, KT, SIMD groups}
+    static constexpr int B16_COOP_NV = 7;
+    static constexpr uint32_t b16CoopVar[B16_COOP_NV][3] = {
+        {32, 256, 4}, {16, 256, 4}, {32, 128, 4}, {32, 64, 4}, {16, 256, 2}, {32, 256, 1}, {32, 256, 2} };
+    id<MTLComputePipelineState> pB16Coop[B16_COOP_NV] = { nil };
+    bool b16CoopOn = false;
+    // Metal 4 tensor-op prefill FlashAttention (hw profile museTensorAttn); nil -> stock BQ8 kernels
+    id<MTLComputePipelineState> pAttnSwaTops = nil, pAttnGlobTops = nil, pAttnGlobSparseTops = nil;
     id<MTLComputePipelineState> pUnpackAne = nil, pAnePackX = nil, pAneAddY = nil;
     id<MTLComputePipelineState> pAnePackXCh = nil, pMergeAneAmx = nil, pAttnGateAneCh = nil;
     id<MTLComputePipelineState> pAnePackLmX = nil, pAneMergeLm = nil;
@@ -1673,6 +1869,8 @@ struct MuseEngine {
         }
         void shutdown() { leave(); }
     } workInterval;
+    DecodeProfiler dprof;
+    bool dprofStep = false; // true inside a profiled speculative decode step
     id<MTLAccelerationStructure> rtBvh = nil;
 
     // Hardware profile (chip detection + per-chip fabric tuning)
@@ -1696,9 +1894,10 @@ struct MuseEngine {
         amxFfn.configure(p.museAmxFfnDim, p.museAmxFfnDim2S, ane.staticFfnOff(), p.museAmxOprojDim, p.amxWorkers);
         frank::logProfile(hw, "Muse");
         fprintf(stderr, "[Muse HW] prefill split: GPU ffn [0..%u) | AMX ffn [%u..%u) x%u workers | ANE ffn [%u..%u) %u tiles | "
-                        "o_proj GPU [0..%u) AMX [%u..%u) | fabrics engage at B>=%u | tensor-ops=%s\n",
+                        "o_proj GPU [0..%u) AMX [%u..%u) | fabrics engage at B>=%u | tensor-ops=%s tensor-attn=%s\n",
                 amxFfn.AMX_OFF, amxFfn.AMX_OFF, ane.staticFfnOff(), amxFfn.nWorkers, ane.staticFfnOff(), MUSE_I, ane.ffnTiles,
-                amxFfn.AMX_OPROJ_OFF, amxFfn.AMX_OPROJ_OFF, MUSE_H, p.museFabricMinB, p.museTensorOps ? "on" : "off");
+                amxFfn.AMX_OPROJ_OFF, amxFfn.AMX_OPROJ_OFF, MUSE_H, p.museFabricMinB, p.museTensorOps ? "on" : "off",
+                p.museTensorAttn ? "on" : "off");
         fprintf(stderr, "[Muse HW] 2-step B=1024 (daemon): %s | GPU ffn [0..%u) | AMX ffn [%u..%u) | ANE ffn [%u..%u)\n",
                 useTwoStep ? "on" : "off", (useAmx && amxFfn.AMX_DIM_2S) ? amxFfn.AMX_OFF_2S : ane.staticFfnOff(),
                 amxFfn.AMX_OFF_2S, ane.staticFfnOff(), ane.staticFfnOff(), MUSE_I);
@@ -1725,6 +1924,143 @@ struct MuseEngine {
     uint32_t lastDiskSavedPos = 0;
     uint64_t lastDiskSavedHash = 0;
     std::future<bool> diskKvWrite;
+
+    // ------------------------------------------------------------------------
+    // Tensor-op prefill FlashAttention (muse_tensor_kernels.metal): one kernel per cache type,
+    // 8 tokens x 16 query heads per threadgroup. Needs one slot for the whole launch and nSplits == 1.
+    // mode 0 = SWA FP16 ring, 1 = global Q4 (dense causal), 2 = global Q4 Quest-sparse.
+    // ------------------------------------------------------------------------
+    static constexpr uint32_t ATTN_TOPS_BQ = 8;
+    void encodeAttnTops(id<MTLComputeCommandEncoder> enc, uint32_t mode, uint32_t idx, uint32_t B,
+                        id<MTLBuffer> posBuf, id<MTLBuffer> slotBuf, const AttnParams &ap, id<MTLBuffer> outBuf = nil) {
+        id<MTLComputePipelineState> pso = (mode == 0u) ? pAttnSwaTops : (mode == 1u) ? pAttnGlobTops : pAttnGlobSparseTops;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bQ offset:0 atIndex:0];
+        if (mode == 0u) {
+            [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
+            [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
+            [enc setBuffer:kGlobPack[0] offset:0 atIndex:3];   // unused by this mode
+            [enc setBuffer:kGlobMeta[0] offset:0 atIndex:4];
+            [enc setBuffer:vGlobPack[0] offset:0 atIndex:5];
+            [enc setBuffer:vGlobMeta[0] offset:0 atIndex:6];
+        } else {
+            [enc setBuffer:kSwa[0] offset:0 atIndex:1];        // unused by these modes
+            [enc setBuffer:vSwa[0] offset:0 atIndex:2];
+            [enc setBuffer:kGlobPack[idx] offset:0 atIndex:3];
+            [enc setBuffer:kGlobMeta[idx] offset:0 atIndex:4];
+            [enc setBuffer:vGlobPack[idx] offset:0 atIndex:5];
+            [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:6];
+        }
+        [enc setBuffer:posBuf offset:0 atIndex:7];
+        [enc setBuffer:slotBuf offset:0 atIndex:8];
+        [enc setBuffer:(outBuf ? outBuf : bAttnOut) offset:0 atIndex:9];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:10];
+        [enc setBuffer:bSparseIdx offset:0 atIndex:11];
+        [enc setBuffer:bSparseCount offset:0 atIndex:12];
+        [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + ATTN_TOPS_BQ - 1u) / ATTN_TOPS_BQ, 1)
+            threadsPerThreadgroup:MTLSizeMake(32u * ATTN_TOPS_BQ, 1, 1)];
+    }
+
+    // ------------------------------------------------------------------------
+    // Opt-in prefill attention timing (FRANKENSTEIN_ATTN_PROF=1). Each attention block of a
+    // forward is moved into its own compute encoder carrying GPU timestamp samples at its start
+    // and end (stage-boundary counter sampling), so attention's GPU time can be compared with
+    // the whole command buffer's GPU time. Off by default: no extra encoders, no samples.
+    // ------------------------------------------------------------------------
+    struct AttnProf {
+        bool on = false;
+        id<MTLCounterSampleBuffer> sb = nil;
+        static constexpr uint32_t CAP = 1024;   // sample slots (2 per attention block)
+        uint32_t n = 0;                         // samples used by the current command buffer
+        uint8_t kind[CAP / 2] = {0};            // 0 = SWA, 1 = Global
+        MTLTimestamp cpu0 = 0, gpu0 = 0;        // clock calibration (GPU ticks vs wall clock)
+        double wall0Ms = 0;
+        double sumAttnMs[2] = {0, 0}, sumCbMs = 0, sumWallMs = 0;
+        uint64_t sumTok = 0;
+    } attnProf;
+
+    struct AttnCheck {
+        int layer = -1;
+        id<MTLBuffer> stockOut = nil, topsOut = nil;
+        uint32_t pendingB = 0;
+    } attnCheck;
+
+    void attnProfInit() {
+        if (const char *c = getenv("FRANKENSTEIN_ATTN_CHECK"); c && *c) {
+            attnCheck.layer = atoi(c);
+            size_t n = (size_t)MAX_B * MUSE_HQ * MUSE_HD * 4ULL;
+            attnCheck.stockOut = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+            attnCheck.topsOut  = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+            fprintf(stderr, "[AttnCheck] comparing tensor-op vs stock attention on layer %d\n", attnCheck.layer);
+        }
+        const char *e = getenv("FRANKENSTEIN_ATTN_PROF");
+        if (!e || e[0] != '1') return;
+        if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            fprintf(stderr, "[AttnProf] stage-boundary counter sampling unsupported\n");
+            return;
+        }
+        id<MTLCounterSet> ts = nil;
+        for (id<MTLCounterSet> s in device.counterSets) if ([s.name isEqualToString:MTLCommonCounterSetTimestamp]) ts = s;
+        if (!ts) return;
+        MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+        d.counterSet = ts;
+        d.storageMode = MTLStorageModeShared;
+        d.sampleCount = AttnProf::CAP;
+        NSError *err = nil;
+        attnProf.sb = [device newCounterSampleBufferWithDescriptor:d error:&err];
+        if (!attnProf.sb) { fprintf(stderr, "[AttnProf] sample buffer: %s\n", err.localizedDescription.UTF8String); return; }
+        [device sampleTimestamps:&attnProf.cpu0 gpuTimestamp:&attnProf.gpu0];
+        attnProf.wall0Ms = nowMs();
+        attnProf.on = true;
+        fprintf(stderr, "[AttnProf] prefill attention GPU timing ON\n");
+    }
+    // Wrap an attention block: call Begin before its dispatches and End after them.
+    id<MTLComputeCommandEncoder> attnProfBegin(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc, uint32_t kind) {
+        if (!attnProf.on || attnProf.n + 2u > AttnProf::CAP) return enc;
+        [enc endEncoding];
+        MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+        pd.sampleBufferAttachments[0].sampleBuffer = attnProf.sb;
+        pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = attnProf.n;
+        pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = attnProf.n + 1u;
+        attnProf.kind[attnProf.n / 2u] = (uint8_t)kind;
+        attnProf.n += 2u;
+        return [cb computeCommandEncoderWithDescriptor:pd];
+    }
+    id<MTLComputeCommandEncoder> attnProfEnd(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
+        if (!attnProf.on) return enc;
+        [enc endEncoding];
+        return [cb computeCommandEncoder];
+    }
+    // After waitUntilCompleted: resolve this command buffer's samples and print one line.
+    void attnProfReport(id<MTLCommandBuffer> cb, const char *tag, uint32_t B, uint32_t pos, double wallMs) {
+        if (!attnProf.on) return;
+        uint32_t n = attnProf.n;
+        attnProf.n = 0;
+        if (n == 0) return;
+        NSData *data = [attnProf.sb resolveCounterRange:NSMakeRange(0, n)];
+        if (!data) return;
+        MTLTimestamp c1 = 0, g1 = 0;
+        [device sampleTimestamps:&c1 gpuTimestamp:&g1];
+        double gpuTickNs = (g1 > attnProf.gpu0) ? ((nowMs() - attnProf.wall0Ms) * 1e6) / (double)(g1 - attnProf.gpu0) : 1.0;
+        const MTLCounterResultTimestamp *r = (const MTLCounterResultTimestamp *)data.bytes;
+        double ms[2] = {0, 0};
+        uint32_t blocks[2] = {0, 0};
+        for (uint32_t i = 0; i + 1u < n; i += 2u) {
+            if (r[i].timestamp == MTLCounterErrorValue || r[i + 1].timestamp == MTLCounterErrorValue) continue;
+            if (r[i + 1].timestamp <= r[i].timestamp) continue;
+            uint32_t k = attnProf.kind[i / 2u] ? 1u : 0u;
+            ms[k] += (double)(r[i + 1].timestamp - r[i].timestamp) * gpuTickNs * 1e-6;
+            blocks[k]++;
+        }
+        double cbMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        attnProf.sumAttnMs[0] += ms[0]; attnProf.sumAttnMs[1] += ms[1];
+        attnProf.sumCbMs += cbMs; attnProf.sumWallMs += wallMs; attnProf.sumTok += B;
+        double tot = ms[0] + ms[1];
+        fprintf(stderr, "[AttnProf] %s pos=%u B=%u wall=%.1fms cbGPU=%.1fms attn=%.1fms (%.1f%%: swa %.1fms x%u, glob %.1fms x%u) | cum %llu tok: attn %.1f%% of GPU\n",
+                tag, pos, B, wallMs, cbMs, tot, 100.0 * tot / std::max(cbMs, 1e-3), ms[0], blocks[0], ms[1], blocks[1],
+                (unsigned long long)attnProf.sumTok,
+                100.0 * (attnProf.sumAttnMs[0] + attnProf.sumAttnMs[1]) / std::max(attnProf.sumCbMs, 1e-3));
+    }
 
     static constexpr uint32_t SPARSE_BLK_SZ   = 64;
     static constexpr uint32_t SPARSE_QGRP_SZ  = 64;  // 8 groups/512-tok chunk -> 8x faster Quest select + 100% SLC sharing across BQ=8!
@@ -1849,6 +2185,7 @@ struct MuseEngine {
         if (!device) { fprintf(stderr, "[Muse] No Metal device\n"); return false; }
         applyHwProfile();
         queue = [device newCommandQueue];
+        attnProfInit();
         NSError *err = nil;
         library = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:metallibPath.c_str()]] error:&err];
         if (!library) { fprintf(stderr, "[Muse] Failed loading metallib %s: %s\n", metallibPath.c_str(), err.localizedDescription.UTF8String); return false; }
@@ -1871,6 +2208,37 @@ struct MuseEngine {
             pFq4GemmB16Tops   = makePSO("k_muse_fq4_gemm_b16_tops", true);
             fprintf(stderr, "[Muse HW] Metal 4 tensor-op GEMMs: %s\n",
                     (pFq4GemmChunkTops && pFusedGuTops && pFq4GemmB16Tops) ? "ENABLED (GPU Neural Accelerators)" : "unavailable in metallib -> simdgroup_matrix");
+            if (hw.profile.museB16Coop) {
+                bool ok = true;
+                for (int v = 0; v < B16_COOP_NV; ++v) {
+                    char nm[96];
+                    snprintf(nm, sizeof(nm), "k_muse_fq4_gemm_b16_coop_%u_%u_%u", b16CoopVar[v][0], b16CoopVar[v][1], b16CoopVar[v][2]);
+                    pB16Coop[v] = makePSO(nm, true);
+                    ok = ok && pB16Coop[v];
+                }
+                if (!pB16SplitKReduce) pB16SplitKReduce = makePSO("k_muse_fq4_b16_splitk_reduce", true);
+                b16CoopOn = ok && pB16SplitKReduce;
+                fprintf(stderr, "[Muse HW] decode B<=16 GEMV-style tensor-op GEMMs: %s\n", b16CoopOn ? "ENABLED (pending self-test)" : "unavailable");
+                initB16CoopPlan();
+            }
+            if (hw.profile.museB16SplitK) {
+                pFq4GemmB16Sk32  = makePSO("k_muse_fq4_gemm_b16_tops_sk32", true);
+                pFq4GemmB16Sk64  = makePSO("k_muse_fq4_gemm_b16_tops_sk64", true);
+                if (!pB16SplitKReduce) pB16SplitKReduce = makePSO("k_muse_fq4_b16_splitk_reduce", true);
+                if (!pFq4GemmB16Sk32 || !pFq4GemmB16Sk64 || !pB16SplitKReduce) {
+                    pFq4GemmB16Sk32 = pFq4GemmB16Sk64 = nil;
+                }
+                fprintf(stderr, "[Muse HW] decode B<=16 split-K tensor-op GEMMs: %s\n", pFq4GemmB16Sk32 ? "ENABLED" : "unavailable");
+                initB16Plan();
+            }
+        }
+        if (hw.profile.museTensorAttn) {
+            pAttnSwaTops        = makePSO("k_muse_attn_swa_gqa16_tops", true);
+            pAttnGlobTops       = makePSO("k_muse_attn_global_gqa16_tops", true);
+            pAttnGlobSparseTops = makePSO("k_muse_attn_global_gqa16_sparse_tops", true);
+            if (!(pAttnSwaTops && pAttnGlobTops && pAttnGlobSparseTops)) pAttnSwaTops = pAttnGlobTops = pAttnGlobSparseTops = nil;
+            fprintf(stderr, "[Muse HW] Metal 4 tensor-op prefill attention: %s\n",
+                    pAttnSwaTops ? "ENABLED (GPU Neural Accelerators)" : "unavailable in metallib -> simdgroup_matrix BQ8");
         }
         pUnpackAne      = makePSO("k_muse_unpack_fq4_ane");
         pAnePackX       = makePSO("k_muse_ane_pack_x");
@@ -2152,6 +2520,7 @@ struct MuseEngine {
         bAttnGatedF16 = mkBuf((size_t)MAX_B * MUSE_HQ * MUSE_HD * 2ULL, true); // Shared: zero-copy CPU AMX Split O_proj input!
         bAttnGatedF32 = mkBuf((size_t)MAX_B * MUSE_HQ * MUSE_HD * 4ULL);
         bPartO        = mkBuf((size_t)MAX_B * MUSE_HQ * MAX_SPLITS * MUSE_HD * 4ULL);
+        if (pB16SplitKReduce) bSplitKPart = mkBuf((size_t)B16_SPLITK_MAX * 16ULL * B16_SPLITK_MAX_ROWS * 4ULL);
         bPartML       = mkBuf((size_t)MAX_B * MUSE_HQ * MAX_SPLITS * 8ULL);
         bFfnGate      = mkBuf((size_t)MAX_B * MUSE_I * 4ULL);
         bFfnUp        = mkBuf((size_t)MAX_B * MUSE_I * 4ULL);
@@ -2190,6 +2559,7 @@ struct MuseEngine {
             ane.init(device, shards, lmHeadW, lmLayers, useStaticAne, syncStaticAne || !daemonMode);
         }
         workInterval.init(4.0);
+        dprof.init(device);
 
         // Init Fabric 4b: Undocumented Raw Apple Silicon AMX_FMA16 (profile-sized 1-step / Big Dawg 2-step FFN slices + split O_proj)
         if (useFrankenstein && useAmx) {
@@ -2237,6 +2607,8 @@ struct MuseEngine {
             loadSlotFromDisk(0);
         }
 
+        coopSelfTest();
+
         memKvGb = (double)kvBytes / (1024.0 * 1024.0 * 1024.0);
         memEngineGb = std::max(physFootprintGb(), (double)(totalWeightBytes + kvBytes) / (1024.0 * 1024.0 * 1024.0));
         prevTelemMs = nowMs();
@@ -2251,6 +2623,179 @@ struct MuseEngine {
                 useTwoStep ? "ON(1024-2S+BQ8-Log2)" : "OFF",
                 useDiskCache ? "ON" : "OFF");
         return true;
+    }
+
+    // Split-K plan for decode-shaped (B<=16) tensor-op GEMMs (profile knob museB16SplitK).
+    // Shape classes and {KT, split}; KT 0 keeps the stock kernel choice (k_muse_fq4_gemm_b16_tops for
+    // >= 4096 rows, which also stays on the 169K-row LM head where it already streams at ~180 GB/s).
+    // Measured with per-section GPU timestamps of one DFlash verify (FRANKENSTEIN_DECODE_PROFILE=2,
+    // M5 Pro, 52 layers summed, ms per verify, stock -> plan):
+    //   0 gate/up  rows >= 16384 (19968 x K6656)  stock            (KT 32 split 2: 51.7 -> 49.4, see below)
+    //   1 down     K >= 16384    (6656 x K19968)  KT 32, split 4   34.7 -> 26.5 (split 8: 25.0)
+    //   2 o_proj   rows >= 6656  (6656 x K4096)   stock            (KT 64 / split 2 were slower in the engine)
+    //   3 q/gate   rows >= 4096  (4096 x K6656)   KT 64, split 4   } q/k/v/gate together
+    //   4 small    k/v 256 x K6656, draft k/v 1024 KT 32, split 8   } 18.4 -> 15.3
+    // Split-K only changes the FP32 summation order (~1e-6 relative). This default plan gives
+    // token-identical greedy output on the reference decode prompt; "gu:32:2,down:32:8" is ~3 ms
+    // faster per verify but flips a near-tie argmax there (token 79), so it is left opt-in via
+    // FRANKENSTEIN_MUSE_B16_PLAN. The draft model and DFlash context injection use the same plan.
+    uint32_t b16Plan[5][2] = { {0u, 1u}, {32u, 4u}, {0u, 1u}, {64u, 4u}, {32u, 8u} };
+    void initB16Plan() {
+        // Debug/tuning override: FRANKENSTEIN_MUSE_B16_PLAN="gu:64:1,down:32:4,o:0:1,qg:64:4,kv:32:8"
+        const char *e = getenv("FRANKENSTEIN_MUSE_B16_PLAN");
+        if (!e || !*e) return;
+        static const char *names[5] = { "gu", "down", "o", "qg", "kv" };
+        std::stringstream ss(e);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            char nm[16] = {0}; unsigned kt = 0, sp = 1;
+            if (sscanf(item.c_str(), "%15[^:]:%u:%u", nm, &kt, &sp) < 2) continue;
+            for (int c = 0; c < 5; ++c) if (strcmp(nm, names[c]) == 0) { b16Plan[c][0] = kt; b16Plan[c][1] = std::max(1u, sp); }
+        }
+        fprintf(stderr, "[Muse HW] B16 split-K plan override: gu %u:%u down %u:%u o %u:%u qg %u:%u kv %u:%u\n",
+                b16Plan[0][0], b16Plan[0][1], b16Plan[1][0], b16Plan[1][1], b16Plan[2][0], b16Plan[2][1],
+                b16Plan[3][0], b16Plan[3][1], b16Plan[4][0], b16Plan[4][1]);
+    }
+    void b16SplitKPlan(uint32_t rows, uint32_t kEff, uint32_t &kt, uint32_t &split) const {
+        kt = 0u; split = 1u;
+        if (kEff % 32u != 0u) return;
+        int c = (rows >= 16384u) ? 0 : (kEff >= 16384u) ? 1 : (rows >= 6656u) ? 2 : (rows >= 4096u) ? 3 : 4;
+        kt = b16Plan[c][0]; split = b16Plan[c][1];
+        if (kt == 0u) { split = 1u; return; }
+        if (kt == 64u && kEff % 64u != 0u) kt = 32u;
+        // K must split into whole KT stages; drop to fewer splits when it does not.
+        while (split > 1u && ((kEff / split) % kt != 0u || (kEff / kt) < split * 4u)) split >>= 1u;
+        if (split > B16_SPLITK_MAX || (uint64_t)rows * split > (uint64_t)B16_SPLITK_MAX * B16_SPLITK_MAX_ROWS) split = 1u;
+    }
+
+    // Plan for the GEMV-style B<=16 GEMMs (profile knob museB16Coop): per shape class {variant, split},
+    // variant -1 = not used (falls through to the split-K / stock kernels). Microbenchmark on M5 Pro,
+    // B=16, weights streamed from DRAM, ms (GB/s), stock k_muse_fq4_gemm_b16_tops -> this plan:
+    //   0 gate/up  rows 16384..MUSE_I (19968 x K6656)  32/256/4, split 1   0.442 (155) -> 0.313 (219)
+    //   1 down     K >= 16384  (6656 x K19968)         32/256/2, split 2   0.669 (103) -> 0.333 (206)
+    //   2 o_proj   rows >= 6656 (6656 x K4096)         32/128/4, split 1   0.098 (143) -> 0.067 (211)
+    //   3 q/gate   rows >= 4096 (4096 x K6656)         32/64/4,  split 4   0.108 (130) -> 0.068 (207)
+    //   4 small    k/v 256 x K6656, draft projections  16/256/4, split 4   0.086 (10)  -> 0.016 (57)
+    //   5 LM head  rows > MUSE_I (169280 x K6656)      16/256/4, split 1   3.281 (177) -> 2.583 (225)
+    // (the split-K kernels reached 0.424 on down, 0.097 on q/gate, 0.016 on k/v).
+    // Down split 4 or 8 is 0.304-0.308 ms, but the reference coding prompt has a 0.009-logit argmax
+    // near-tie at generated token 74: split 4 flips it, split 8 flips a later one (token 81), split 2
+    // keeps greedy output token-identical to the stock path (the split, not the variant, sets the
+    // FP32 summation order). Down split 4 would save another ~1.3 ms per verify.
+    // Override: FRANKENSTEIN_MUSE_B16_COOP_PLAN="gu:0:1,down:6:2,o:2:1,qg:3:4,kv:1:4,lm:1:1" (variant index
+    // into b16CoopVar, -1 = off).
+    int b16CoopPlan[6][2] = { {0, 1}, {6, 2}, {2, 1}, {3, 4}, {1, 4}, {1, 1} };
+    void initB16CoopPlan() {
+        const char *e = getenv("FRANKENSTEIN_MUSE_B16_COOP_PLAN");
+        if (!e || !*e) return;
+        static const char *names[6] = { "gu", "down", "o", "qg", "kv", "lm" };
+        std::stringstream ss(e);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            char nm[16] = {0}; int v = 0; unsigned sp = 1;
+            if (sscanf(item.c_str(), "%15[^:]:%d:%u", nm, &v, &sp) < 2) continue;
+            for (int c = 0; c < 6; ++c)
+                if (strcmp(nm, names[c]) == 0) { b16CoopPlan[c][0] = (v >= 0 && v < B16_COOP_NV) ? v : -1; b16CoopPlan[c][1] = (int)std::max(1u, sp); }
+        }
+        fprintf(stderr, "[Muse HW] B16 coop plan override: gu %d:%d down %d:%d o %d:%d qg %d:%d kv %d:%d lm %d:%d\n",
+                b16CoopPlan[0][0], b16CoopPlan[0][1], b16CoopPlan[1][0], b16CoopPlan[1][1], b16CoopPlan[2][0], b16CoopPlan[2][1],
+                b16CoopPlan[3][0], b16CoopPlan[3][1], b16CoopPlan[4][0], b16CoopPlan[4][1], b16CoopPlan[5][0], b16CoopPlan[5][1]);
+    }
+    bool encodeB16Coop(id<MTLComputeCommandEncoder> enc, const Fq4Weight &w, id<MTLBuffer> shPack, id<MTLBuffer> shScale,
+                       id<MTLBuffer> shOff, id<MTLBuffer> xF16, id<MTLBuffer> yF32, id<MTLBuffer> yF16,
+                       const Fq4MatParams &p, uint32_t rowCount, uint32_t kLimit) {
+        uint32_t kEff = (kLimit > 0u) ? kLimit : w.K;
+        int c = (rowCount > MUSE_I) ? 5 : (rowCount >= 16384u) ? 0 : (kEff >= 16384u) ? 1 : (rowCount >= 6656u) ? 2 : (rowCount >= 4096u) ? 3 : 4;
+        int v = b16CoopPlan[c][0];
+        if (v < 0) return false;
+        uint32_t rowsPerTg = b16CoopVar[v][0] * b16CoopVar[v][2], kt = b16CoopVar[v][1];
+        if (rowCount % rowsPerTg != 0u || kEff % kt != 0u || w.K % 256u != 0u) return false;
+        uint32_t split = (uint32_t)b16CoopPlan[c][1];
+        uint32_t kChunk = kEff, nSplit = 1u;
+        if (split > 1u && bSplitKPart) {
+            kChunk = ((kEff / split + kt - 1u) / kt) * kt;
+            nSplit = (kEff + kChunk - 1u) / kChunk;
+            if (nSplit > B16_SPLITK_MAX || (uint64_t)rowCount * nSplit > (uint64_t)B16_SPLITK_MAX * B16_SPLITK_MAX_ROWS) { kChunk = kEff; nSplit = 1u; }
+        }
+        [enc setComputePipelineState:pB16Coop[v]];
+        [enc setBuffer:shPack  offset:0 atIndex:0];
+        [enc setBuffer:xF16    offset:0 atIndex:1];   // like the other B<=16 kernels: no x/y byte offsets
+        [enc setBuffer:yF32    offset:0 atIndex:2];
+        [enc setBuffer:(yF16 ? yF16 : yF32) offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc setBuffer:shScale offset:0 atIndex:5];
+        [enc setBuffer:shOff   offset:0 atIndex:6];
+        [enc setBuffer:(bSplitKPart ? bSplitKPart : yF32) offset:0 atIndex:7];
+        [enc setBytes:&kChunk length:4 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(rowCount / rowsPerTg, nSplit, 1) threadsPerThreadgroup:MTLSizeMake(32u * b16CoopVar[v][2], 1, 1)];
+        if (nSplit > 1u) {
+            [enc setComputePipelineState:pB16SplitKReduce];
+            [enc setBuffer:bSplitKPart offset:0 atIndex:0];
+            [enc setBuffer:yF32 offset:0 atIndex:1];
+            [enc setBuffer:(yF16 ? yF16 : yF32) offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc setBytes:&nSplit length:4 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(rowCount, p.B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        return true;
+    }
+    // The coop kernels rely on the cooperative-tensor element layout of the current OS. Check every
+    // planned shape class against the stock B=16 kernel on real layer-0 weights (B=16 and B=5,
+    // random X) and disable the path if any output differs by more than FP32-reordering noise.
+    void coopSelfTest() {
+        if (!b16CoopOn) return;
+        if (!pFq4GemmB16Tops) { b16CoopOn = false; return; }   // no reference kernel: never run unverified
+        // layer 0 plus the first layer whose weights are only 8-byte aligned in the file
+        uint32_t l2 = 0;
+        for (uint32_t l = 0; l < MUSE_NL; ++l) if (lmLayers[l].mlpGate.packOff % 16u != 0u) { l2 = l; break; }
+        const MuseLayerW &L = lmLayers[0], &L2 = lmLayers[l2];
+        const Fq4Weight *ws[10] = { &L.mlpGate, &L.mlpDown, &L.oProj, &L.qProj, &L.kProj,
+                                    &L2.mlpGate, &L2.mlpDown, &L2.oProj, &L2.qProj, &L2.kProj };
+        uint32_t kMax = 0, rMax = 0;
+        for (auto *w : ws) { kMax = std::max(kMax, w->K); rMax = std::max(rMax, w->M); }
+        id<MTLBuffer> x = [device newBufferWithLength:16ull * kMax * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ya = [device newBufferWithLength:16ull * rMax * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> yb = [device newBufferWithLength:16ull * rMax * 4 options:MTLResourceStorageModeShared];
+        uint32_t seed = 12345u;
+        __fp16 *xh = (__fp16 *)x.contents;
+        for (size_t i = 0; i < 16ull * kMax; ++i) { seed = seed * 1664525u + 1013904223u; xh[i] = (__fp16)(((int)(seed >> 9) % 2001 - 1000) / 1000.0f); }
+        double worst = 0.0;
+        bool ok = true;
+        for (uint32_t B : { 16u, 5u }) {
+            for (auto *w : ws) {
+                if (!w->valid()) continue;
+                Fq4MatParams p{ w->packOff, w->scaleOff, w->offOff, B, w->M, w->K, 0u, 0u, w->M, w->M, 0u, 0u, 1.0f, 0.0f };
+                // xF16 rows are read with stride K: repack X for this K
+                id<MTLBuffer> xk = [device newBufferWithBytes:x.contents length:16ull * w->K * 2 options:MTLResourceStorageModeShared];
+                memset(ya.contents, 0, 16ull * rMax * 4); memset(yb.contents, 0, 16ull * rMax * 4);
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                bool used = encodeB16Coop(enc, *w, shards[w->shardIdx].mtlBuf, shards[w->scaleShardIdx].mtlBuf, shards[w->offShardIdx].mtlBuf,
+                                          xk, ya, nil, p, w->M, 0u);
+                [enc setComputePipelineState:pFq4GemmB16Tops];
+                [enc setBuffer:shards[w->shardIdx].mtlBuf offset:0 atIndex:0];
+                [enc setBuffer:xk offset:0 atIndex:1];
+                [enc setBuffer:yb offset:0 atIndex:2];
+                [enc setBuffer:yb offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setBuffer:shards[w->scaleShardIdx].mtlBuf offset:0 atIndex:5];
+                [enc setBuffer:shards[w->offShardIdx].mtlBuf offset:0 atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(w->M / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (!used) continue;
+                const float *a = (const float *)ya.contents, *b = (const float *)yb.contents;
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < (size_t)B * w->M; ++i) { num += fabs((double)a[i] - b[i]); den += fabs((double)b[i]); }
+                double rel = num / std::max(den, 1e-30);
+                if (!(rel < 1e-4)) ok = false;
+                worst = std::max(worst, std::isfinite(rel) ? rel : 1e9);
+            }
+        }
+        b16CoopOn = ok;
+        fprintf(stderr, "[Muse HW] decode B<=16 GEMV-style tensor-op GEMMs: self-test %s (max mean rel diff vs stock %.2e)\n",
+                ok ? "passed -> ENABLED" : "FAILED -> disabled", worst);
     }
 
     // Helper: dispatch fractional_q4 GEMV (B=1), Split-K=8 (B=2..16), or Fast Pipelined/Small-M (B>16)
@@ -2276,7 +2821,38 @@ struct MuseEngine {
             [enc setBuffer:shOff   offset:0 atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((rowCount + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (B <= 16u) {
-            if (pFq4GemmB16Tops && rowCount >= 4096u && (rowCount % 64u == 0u) && ((((kLimit > 0u) ? kLimit : w.K) % 32u) == 0u)) {
+            // GEMV-style tensor-op GEMM (fq4_gemm_b16_coop in muse_tensor_kernels.metal); falls back below
+            // for shapes it does not cover.
+            if (b16CoopOn && encodeB16Coop(enc, w, shPack, shScale, shOff, xF16, yF32, yF16, p, rowCount, kLimit)) return;
+            uint32_t skKt = 0u, skSplit = 1u;
+            if (pFq4GemmB16Sk32 && bSplitKPart && rowCount <= B16_SPLITK_MAX_ROWS && (rowCount % 64u == 0u)) b16SplitKPlan(rowCount, (kLimit > 0u) ? kLimit : w.K, skKt, skSplit);
+            if (skKt) {
+                // M5 decode-shaped GEMMs (DFlash draft/verify/inject, multi-slot decode): split-K + per-shape
+                // K-stage, see k_muse_fq4_gemm_b16_tops_sk in muse_tensor_kernels.metal.
+                uint32_t kEff = (kLimit > 0u) ? kLimit : w.K;
+                uint32_t kChunk = ((kEff / skSplit + skKt - 1u) / skKt) * skKt;
+                uint32_t nSplit = (kEff + kChunk - 1u) / kChunk;
+                [enc setComputePipelineState:(skKt == 64u ? pFq4GemmB16Sk64 : pFq4GemmB16Sk32)];
+                [enc setBuffer:shPack  offset:0 atIndex:0];
+                [enc setBuffer:xF16    offset:0 atIndex:1];   // like the other B<=16 kernels: no x/y byte offsets
+                [enc setBuffer:yF32    offset:0 atIndex:2];
+                [enc setBuffer:(yF16 ? yF16 : yF32) offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setBuffer:shScale offset:0 atIndex:5];
+                [enc setBuffer:shOff   offset:0 atIndex:6];
+                [enc setBuffer:bSplitKPart offset:0 atIndex:7];
+                [enc setBytes:&kChunk length:4 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(rowCount / 64u, nSplit, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (nSplit > 1u) {
+                    [enc setComputePipelineState:pB16SplitKReduce];
+                    [enc setBuffer:bSplitKPart offset:0 atIndex:0];
+                    [enc setBuffer:yF32 offset:0 atIndex:1];
+                    [enc setBuffer:(yF16 ? yF16 : yF32) offset:0 atIndex:2];
+                    [enc setBytes:&p length:sizeof(p) atIndex:3];
+                    [enc setBytes:&nSplit length:4 atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(rowCount, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else if (pFq4GemmB16Tops && rowCount >= 4096u && (rowCount % 64u == 0u) && ((((kLimit > 0u) ? kLimit : w.K) % 32u) == 0u)) {
                 // M5 tensor ops (DFlash-2 verify, multi-slot decode). M5 Pro, B=16, K=6656:
                 // 4096 rows 1.32x, 6656 rows 1.62x, 19968 rows 1.35x the simdgroup B16 kernel;
                 // below 4096 rows (K/V proj) too few threadgroups -> stock kernel is faster.
@@ -2854,6 +3430,8 @@ struct MuseEngine {
                             id<MTLBuffer> visEmbBuf = nil, uint32_t nVisToks = 0, const int32_t *visSlots = nullptr) {
         if (B <= 16u) workInterval.beginStep();
         else          workInterval.leave();
+        const bool pf = (dprof.level > 0 && dprofStep && B <= 16u);
+        if (pf) dprof.cbBegin(true, DecodeProfiler::S_V_EMBED);
         memcpy(bTokIds.contents,  tokIds,  B * 4ULL);
         memcpy(bPosArr.contents,  posArr,  B * 4ULL);
         memcpy(bSlotArr.contents, slotArr, B * 4ULL);
@@ -2909,6 +3487,7 @@ struct MuseEngine {
         }
         bool useGqa16Tiled  = (B >= 8u && sameSlot && pAttnSwaGqa16 != nil && pAttnGlobGqa16 != nil);
         bool useGqa16Bq8    = (useGqa16Tiled && B >= 128u && pAttnSwaGqa16Bq8 != nil && pAttnGlobGqa16Bq8 != nil);
+        bool useAttnTops    = (useGqa16Bq8 && pAttnSwaTops != nil);   // M5 tensor-op FlashAttention (same B >= 128 gate)
         bool doSparseGlob   = (useFrankenstein && useSparseAttn && useGqa16Tiled && maxPos >= (SPARSE_MAX_ACT * SPARSE_BLK_SZ)
                                && pGlobBlockSelect != nil && pAttnGlobSparse != nil);
         uint32_t globSplits = (B <= 16u && maxPos >= 2048u)
@@ -2928,7 +3507,7 @@ struct MuseEngine {
 
         // Unified single Command Buffer with hardware MTLSharedEvent <-> ANE & CPU AMX!
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = dprof.newEnc(cb);
 
         // 1. Token Embeddings + Weightless embed_norm
         {
@@ -3084,6 +3663,7 @@ struct MuseEngine {
                 continue;
             }
 
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_PROJ);
             bool useStatFfnL  = (canStat512 && ane.staticFfnReady[il].load(std::memory_order_acquire) && pAnePackXCh && pMergeAneAmx);
             bool useStatGateL = (canStat512 && ane.staticGateReady[il].load(std::memory_order_acquire) && pAnePackXCh && pAttnGateAneCh);
             bool useAmxL      = (useStatFfnL && useAmx && amxFfn.ready && amxFfn.AMX_DIM > 0u);
@@ -3095,7 +3675,7 @@ struct MuseEngine {
                 [enc endEncoding];
                 amxDeqV = ++amxFfn.evCounter;
                 [cb encodeSignalEvent:amxFfn.mtlEv value:amxDeqV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
             }
 
             // Capture target hidden_states at INPUT to layers [1, 13, 25, 37, 49] for DFlash-2!
@@ -3131,7 +3711,7 @@ struct MuseEngine {
                 gateSigV = ++ane.evCounter;
                 [cb encodeSignalEvent:ane.mtlEv value:wV];
                 aneJobs.push_back({ ANE_MUSE_STATIC_GATE_512, il, wV, gateSigV });
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 statGateLayersUsed++;
             }
 
@@ -3144,6 +3724,7 @@ struct MuseEngine {
             }
 
             // QK-Norm + RoPE (SWA only) + KV Store (FP16 SWA ring or QAT fractional_q4 Global)
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ATTN_CORE);
             {
                 uint32_t idx = isGlob ? museGlobalIdx(il) : museSwaIdx(il);
                 QkRopeKvParams qp{
@@ -3208,19 +3789,28 @@ struct MuseEngine {
             }
 
             // FlashAttention (GQA-16 simdgroup_matrix Tiled for B>=8 single-slot = 7x-10x faster, else Split-KV!)
+            enc = attnProfBegin(cb, enc, isGlob ? 1u : 0u);
+            // FRANKENSTEIN_ATTN_CHECK=<layer>: on that layer, also run the stock kernel into a side
+            // buffer and compare it with the tensor-op output after the command buffer (debug only).
+            const bool checkThis = (attnCheck.layer == (int)il && useAttnTops);
+            for (uint32_t attnPass = 0; attnPass < (checkThis ? 2u : 1u); ++attnPass) {
+            const bool topsPass = useAttnTops && attnPass == 0u;
+            id<MTLBuffer> attnOutBuf = (attnPass == 0u) ? bAttnOut : attnCheck.stockOut;
             {
                 uint32_t idx = isGlob ? museGlobalIdx(il) : museSwaIdx(il);
                 uint32_t sp = isGlob ? globSplits : 1u;
                 AttnParams ap{ B, MUSE_HQ, MUSE_HKV, MUSE_SWA_WIN, isGlob ? maxCtx : MUSE_SWA_STRIDE, sp, MUSE_ATTN_SCALE, 0u, SPARSE_QGRP_SZ };
                 if (!isGlob) {
-                    if (useGqa16Bq8) {
+                    if (topsPass) {
+                        encodeAttnTops(enc, 0u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
+                    } else if (useGqa16Bq8) {
                         [enc setComputePipelineState:pAttnSwaGqa16Bq8];
                         [enc setBuffer:bQ offset:0 atIndex:0];
                         [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
                         [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
                         [enc setBuffer:bPosArr offset:0 atIndex:3];
                         [enc setBuffer:bSlotArr offset:0 atIndex:4];
-                        [enc setBuffer:bAttnOut offset:0 atIndex:5];
+                        [enc setBuffer:attnOutBuf offset:0 atIndex:5];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                     } else if (useGqa16Tiled) {
@@ -3230,7 +3820,7 @@ struct MuseEngine {
                         [enc setBuffer:vSwa[idx] offset:0 atIndex:2];
                         [enc setBuffer:bPosArr offset:0 atIndex:3];
                         [enc setBuffer:bSlotArr offset:0 atIndex:4];
-                        [enc setBuffer:bAttnOut offset:0 atIndex:5];
+                        [enc setBuffer:attnOutBuf offset:0 atIndex:5];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
@@ -3242,7 +3832,7 @@ struct MuseEngine {
                         [enc setBuffer:bSlotArr offset:0 atIndex:4];
                         [enc setBuffer:bK offset:0 atIndex:5];
                         [enc setBuffer:bV offset:0 atIndex:6];
-                        [enc setBuffer:bAttnOut offset:0 atIndex:7];
+                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
                         [enc setBuffer:bPartO offset:0 atIndex:8];
                         [enc setBuffer:bPartML offset:0 atIndex:9];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
@@ -3265,6 +3855,9 @@ struct MuseEngine {
                         [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, nQGroups, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
                         bool useSpBq8 = (useGqa16Bq8 && pAttnGlobSparseBq8 != nil);
+                        if (topsPass && sp == 1u) {
+                            encodeAttnTops(enc, 2u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
+                        } else {
                         [enc setComputePipelineState:(useSpBq8 ? pAttnGlobSparseBq8 : pAttnGlobSparse)];
                         [enc setBuffer:bQ             offset:0 atIndex:0];
                         [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
@@ -3273,7 +3866,7 @@ struct MuseEngine {
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
                         [enc setBuffer:bPosArr        offset:0 atIndex:5];
                         [enc setBuffer:bSlotArr       offset:0 atIndex:6];
-                        [enc setBuffer:bAttnOut       offset:0 atIndex:7];
+                        [enc setBuffer:attnOutBuf       offset:0 atIndex:7];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
                         [enc setBuffer:bPartO         offset:0 atIndex:9];
                         [enc setBuffer:bPartML        offset:0 atIndex:10];
@@ -3284,11 +3877,12 @@ struct MuseEngine {
                         } else {
                             [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, (B + 1u) / 2u, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         }
+                        }
                         if (sp > 1u) {
                             [enc setComputePipelineState:pAttnReduce];
                             [enc setBuffer:bPartO   offset:0 atIndex:0];
                             [enc setBuffer:bPartML  offset:0 atIndex:1];
-                            [enc setBuffer:bAttnOut offset:0 atIndex:2];
+                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -3300,6 +3894,8 @@ struct MuseEngine {
                         rtQueriesAccum.fetch_add((uint64_t)nMid * 2ULL * nQGroups, std::memory_order_relaxed);
                         rtBvhBlocks = totBlks;
                         rtBvhMb = (double)(MUSE_N_GLOBAL * (size_t)totBlks * 2ULL * 512ULL) / (1024.0 * 1024.0);
+                    } else if (topsPass && sp == 1u) {
+                        encodeAttnTops(enc, 1u, idx, B, bPosArr, bSlotArr, ap, attnOutBuf);
                     } else if (useGqa16Tiled) {
                         [enc setComputePipelineState:(useGqa16Bq8 ? pAttnGlobGqa16Bq8 : pAttnGlobGqa16)];
                         [enc setBuffer:bQ offset:0 atIndex:0];
@@ -3309,7 +3905,7 @@ struct MuseEngine {
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
                         [enc setBuffer:bPosArr offset:0 atIndex:5];
                         [enc setBuffer:bSlotArr offset:0 atIndex:6];
-                        [enc setBuffer:bAttnOut offset:0 atIndex:7];
+                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
                         [enc setBuffer:bPartO offset:0 atIndex:9];
                         [enc setBuffer:bPartML offset:0 atIndex:10];
@@ -3322,7 +3918,7 @@ struct MuseEngine {
                             [enc setComputePipelineState:pAttnReduce];
                             [enc setBuffer:bPartO offset:0 atIndex:0];
                             [enc setBuffer:bPartML offset:0 atIndex:1];
-                            [enc setBuffer:bAttnOut offset:0 atIndex:2];
+                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -3337,7 +3933,7 @@ struct MuseEngine {
                         [enc setBuffer:vGlobMeta[idx] offset:0 atIndex:4];
                         [enc setBuffer:bPosArr offset:0 atIndex:5];
                         [enc setBuffer:bSlotArr offset:0 atIndex:6];
-                        [enc setBuffer:bAttnOut offset:0 atIndex:7];
+                        [enc setBuffer:attnOutBuf offset:0 atIndex:7];
                         [enc setBuffer:bPartO offset:0 atIndex:8];
                         [enc setBuffer:bPartML offset:0 atIndex:9];
                         [enc setBytes:&ap length:sizeof(ap) atIndex:10];
@@ -3346,7 +3942,7 @@ struct MuseEngine {
                             [enc setComputePipelineState:pAttnReduce];
                             [enc setBuffer:bPartO offset:0 atIndex:0];
                             [enc setBuffer:bPartML offset:0 atIndex:1];
-                            [enc setBuffer:bAttnOut offset:0 atIndex:2];
+                            [enc setBuffer:attnOutBuf offset:0 atIndex:2];
                             uint32_t hq = MUSE_HQ;
                             [enc setBytes:&hq length:4 atIndex:3];
                             [enc setBytes:&sp length:4 atIndex:4];
@@ -3370,12 +3966,22 @@ struct MuseEngine {
                     }
                 }
             }
+            }
+            if (checkThis) {
+                [enc endEncoding];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:bAttnOut sourceOffset:0 toBuffer:attnCheck.topsOut destinationOffset:0 size:(NSUInteger)B * MUSE_HQ * MUSE_HD * 4ULL];
+                [bl endEncoding];
+                enc = [cb computeCommandEncoder];
+                attnCheck.pendingB = B;
+            }
+            enc = attnProfEnd(cb, enc);
 
             // Gated Attention: attn_gated = sigmoid(gate) * attn_out (from ANE or GPU!)
             if (useStatGateL) {
                 [enc endEncoding];
                 [cb encodeWaitForEvent:ane.mtlEv value:gateSigV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 uint32_t S = AneMuseFleet::PREFILL_S512, D = MUSE_HQ * MUSE_HD;
                 [enc setComputePipelineState:pAttnGateAneCh];
                 [enc setBuffer:bAttnOut offset:0 atIndex:0];
@@ -3398,23 +4004,25 @@ struct MuseEngine {
             }
 
             // o_proj -> bProjOut (Split GPU [0..4095] + Raw AMX_FMA16 [4096..6655] when B>=320!) + Post-Attn RMSNorm + Residual Add!
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_OPROJ);
             uint64_t amxOWaitV = 0, amxODoneV = 0;
             if (useAmxL) {
                 [enc endEncoding];
                 amxOWaitV = ++amxFfn.evCounter;
                 amxODoneV = ++amxFfn.evCounter;
                 [cb encodeSignalEvent:amxFfn.mtlEv value:amxOWaitV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 encodeFq4Mat(enc, L.oProj, bAttnGatedF32, bAttnGatedF16, bProjOut, nil, B, 0, amxFfn.AMX_OPROJ_OFF, MUSE_H, 0, 0);
                 [enc endEncoding];
                 [cb encodeWaitForEvent:amxFfn.mtlEv value:amxODoneV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
             } else {
                 encodeFq4Mat(enc, L.oProj, bAttnGatedF32, bAttnGatedF16, bProjOut, nil, B, 0, MUSE_H, MUSE_H, 0, 0);
             }
             encodeRmsNorm(enc, bProjOut, L.postAttnNorm, bHidden, nil, B, MUSE_H, 1u, MUSE_POST_EPS, false, true);
 
             // Pre-FFN RMSNorm (eps=1e-5, 1+w) -> writes shared bNormF16 (zero-copy CPU AMX input!)
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_GATEUP);
             encodeRmsNorm(enc, bHidden, L.preFfnNorm, bNormF32, bNormF16, B, MUSE_H, 1u, MUSE_RMS_EPS, (B > 1u), false);
 
             // =========================================================================
@@ -3453,7 +4061,7 @@ struct MuseEngine {
                     amxJobs.push_back({ il, B, amxDeqV, amxOWaitV, amxODoneV, amxGemmV, amxDoneV });
                     amxLayersUsed++;
                 }
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
             } else if (useDynAneL) {
                 uint32_t S = doDynFfn512 ? AneMuseFleet::PREFILL_S512 : AneMuseFleet::PREFILL_S256;
                 id<MTLBuffer> bAX = doDynFfn512 ? ane.bFfnX512 : ane.bFfnX256;
@@ -3500,7 +4108,7 @@ struct MuseEngine {
                 [cb encodeSignalEvent:ane.mtlEv value:wV];
                 aneJobs.push_back({ doDynFfn512 ? ANE_MUSE_FFN_512 : ANE_MUSE_FFN_256, il, wV, ffnSigV });
                 dynAneLayersUsed++;
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
             }
 
             // GPU MLP Slice: Fused Gate+Up+SwiGLU -> FP16 directly when B > 16!
@@ -3518,13 +4126,14 @@ struct MuseEngine {
                 [enc setBytes:&N length:4 atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_FFN_DOWN);
             encodeFq4Mat(enc, L.mlpDown, bFfnActF32, bFfnActF16, bProjOut, nil, B, 0, MUSE_H, MUSE_H, 0, 0, 1.0f, 0.0f, (gpuFfnRows < MUSE_I) ? gpuFfnRows : 0u);
 
             if (useStatFfnL) {
                 [enc endEncoding];
                 [cb encodeWaitForEvent:ane.mtlEv value:ffnSigV];
                 if (useAmxL) [cb encodeWaitForEvent:amxFfn.mtlEv value:amxDoneV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 uint32_t S = AneMuseFleet::PREFILL_S512, H = MUSE_H, hasA = useAmxL ? 1u : 0u;
                 [enc setComputePipelineState:pMergeAneAmx];
                 [enc setBuffer:ane.bStatFfnY offset:0 atIndex:0];
@@ -3538,7 +4147,7 @@ struct MuseEngine {
             } else if (useDynAneL) {
                 [enc endEncoding];
                 [cb encodeWaitForEvent:ane.mtlEv value:ffnSigV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 id<MTLBuffer> bAY = doDynFfn512 ? ane.bFfnY512 : ane.bFfnY256;
                 uint32_t H = MUSE_H;
                 [enc setComputePipelineState:pAneAddY];
@@ -3553,6 +4162,7 @@ struct MuseEngine {
 
         // 3. Final RMSNorm (DIRECT BF16 weight — NO +1.0 offset!) + LM_HEAD + Output Multiplier + Softcap(20.0)
         if (computeLogits) {
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_LMHEAD);
             id<MTLBuffer> normIn = bHidden;
             uint64_t normInOff = logitsOnlyLast ? (uint64_t)(B - 1u) * MUSE_H * 4ULL : 0ULL;
             RmsNormParams fnp{ finalNormW.byteOff, logitB, MUSE_H, 2u, MUSE_RMS_EPS, (logitB > 1u || doAneLmHead) ? 1u : 0u, 0u };
@@ -3581,7 +4191,7 @@ struct MuseEngine {
                 lmSigV = ++ane.evCounter;
                 [cb encodeSignalEvent:ane.mtlEv value:wV];
                 aneJobs.push_back({ ANE_MUSE_LMHEAD, 0u, wV, lmSigV });
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
             }
 
             // GPU computes rows [0 .. gpuVocabRows-1] concurrently with ANE computing tail 32,768 rows!
@@ -3590,7 +4200,7 @@ struct MuseEngine {
             if (doAneLmHead) {
                 [enc endEncoding];
                 [cb encodeWaitForEvent:ane.mtlEv value:lmSigV];
-                enc = [cb computeCommandEncoder];
+                enc = dprof.newEnc(cb);
                 AneLmMergeParams mp{ logitB, MUSE_V, gpuVocabRows, AneMuseFleet::LM_SLICE_ROWS, AneMuseFleet::LM_STRIDE_H, MUSE_OUT_MULT, MUSE_SOFTCAP };
                 [enc setComputePipelineState:pAneMergeLm];
                 [enc setBuffer:ane.bLmY offset:0 atIndex:0];
@@ -3600,6 +4210,7 @@ struct MuseEngine {
             }
 
             // Argmax for greedy fast path
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_V_ARGMAX);
             [enc setComputePipelineState:pArgmax];
             [enc setBuffer:bLogits offset:0 atIndex:0];
             [enc setBuffer:bArgmax offset:0 atIndex:1];
@@ -3612,13 +4223,36 @@ struct MuseEngine {
         [enc endEncoding];
         if (!aneJobs.empty()) ane.submitAsync(std::move(aneJobs));
         if (!amxJobs.empty()) amxFfn.submitAsync(std::move(amxJobs));
+        if (pf) dprof.cbCommit();
         [cb commit];
         [cb waitUntilCompleted];
+        if (pf) dprof.cbDone(DecodeProfiler::P_VERIFY, cb);
         workInterval.endStep();
         if (!aneJobs.empty()) ane.waitDone();
         if (!amxJobs.empty()) amxFfn.waitDone();
 
         double dtMs = nowMs() - t0;
+        if (B > 1u) attnProfReport(cb, "fwd", B, minPos, dtMs);
+        else attnProf.n = 0;                 // decode steps are not reported
+        if (attnCheck.pendingB) {
+            const float *a = (const float *)attnCheck.stockOut.contents, *t = (const float *)attnCheck.topsOut.contents;
+            size_t n = (size_t)attnCheck.pendingB * MUSE_HQ * MUSE_HD;
+            double maxAbs = 0, maxRef = 0, sumAbs = 0, sumRef = 0, maxRel = 0;
+            for (size_t i = 0; i < n; ++i) {
+                double d = std::fabs((double)a[i] - t[i]);
+                maxAbs = std::max(maxAbs, d); sumAbs += d;
+                maxRef = std::max(maxRef, (double)std::fabs(a[i])); sumRef += std::fabs(a[i]);
+            }
+            // relative error per (token, head) row: max |d| / max |stock| over the row's 128 dims
+            for (size_t r = 0; r < n / MUSE_HD; ++r) {
+                double md = 0, mr = 0;
+                for (uint32_t d = 0; d < MUSE_HD; ++d) { md = std::max(md, (double)std::fabs(a[r * MUSE_HD + d] - t[r * MUSE_HD + d])); mr = std::max(mr, (double)std::fabs(a[r * MUSE_HD + d])); }
+                if (mr > 0) maxRel = std::max(maxRel, md / mr);
+            }
+            fprintf(stderr, "[AttnCheck] layer %d pos=%u B=%u: max|d|=%.3e (max|o|=%.3f) mean rel=%.3e max row rel=%.3e\n",
+                    attnCheck.layer, minPos, attnCheck.pendingB, maxAbs, maxRef, sumAbs / std::max(sumRef, 1e-30), maxRel);
+            attnCheck.pendingB = 0;
+        }
         lastGpuMs = dtMs;
         lastGpuBw = 14.36 / std::max(dtMs / 1000.0, 1e-4);
         double offloadedFrac = ((double)statFfnLayersUsed * 0.252 + (double)statGateLayersUsed * 0.056
@@ -3777,9 +4411,12 @@ struct MuseEngine {
                 }
             }
 
+            enc = attnProfBegin(cb, enc, isGlob ? 1u : 0u);
             {
                 AttnParams ap{ HB, MUSE_HQ, MUSE_HKV, MUSE_SWA_WIN, isGlob ? maxCtx : MUSE_SWA_STRIDE, 1u, MUSE_ATTN_SCALE, 0u, SPARSE_QGRP_SZ };
-                if (!isGlob) {
+                if (pAttnSwaTops != nil && !(isGlob && doSparse)) {
+                    encodeAttnTops(enc, isGlob ? 1u : 0u, idx, HB, posBuf, slotBuf, ap);
+                } else if (!isGlob) {
                     [enc setComputePipelineState:pAttnSwaGqa16Bq8];
                     [enc setBuffer:bQ offset:0 atIndex:0];
                     [enc setBuffer:kSwa[idx] offset:0 atIndex:1];
@@ -3804,6 +4441,9 @@ struct MuseEngine {
                     [enc setBytes:&ssp length:sizeof(ssp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, nQGroups, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 
+                    if (pAttnSwaTops != nil) {
+                        encodeAttnTops(enc, 2u, idx, HB, posBuf, slotBuf, ap);
+                    } else {
                     [enc setComputePipelineState:pAttnGlobSparseBq8];
                     [enc setBuffer:bQ             offset:0 atIndex:0];
                     [enc setBuffer:kGlobPack[idx] offset:0 atIndex:1];
@@ -3819,6 +4459,7 @@ struct MuseEngine {
                     [enc setBuffer:bSparseIdx     offset:0 atIndex:11];
                     [enc setBuffer:bSparseCount   offset:0 atIndex:12];
                     [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, HB / 8u, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                    }
 
                     uint32_t totBlks = (halfMaxPos + SPARSE_BLK_SZ) / SPARSE_BLK_SZ;
                     uint32_t nMid = (totBlks > SPARSE_MAX_ACT) ? (totBlks - SPARSE_SINKS - SPARSE_LOCAL) : 0u;
@@ -3842,6 +4483,7 @@ struct MuseEngine {
                     [enc dispatchThreadgroups:MTLSizeMake(MUSE_HKV, HB / 8u, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 }
             }
+            enc = attnProfEnd(cb, enc);
 
             {
                 uint32_t N = HB * MUSE_HQ * MUSE_HD;
@@ -3995,6 +4637,7 @@ struct MuseEngine {
         if (!amxJobs.empty()) amxFfn.waitDone();
 
         double dtMs = nowMs() - t0;
+        attnProfReport(cb, "2S", 2u * HB, basePos, dtMs);
         lastGpuMs = dtMs;
         lastGpuBw = 28.72 / std::max(dtMs / 1000.0, 1e-4);
         lastGpuTflops = (50.3 * 1024.0 * 0.45) / std::max(dtMs, 0.1);
@@ -4005,11 +4648,13 @@ struct MuseEngine {
     // ========================================================================
     void dflash2InjectContext(const uint32_t *posArr, const uint32_t *slotArr, uint32_t B) {
         if (!hasDFlash || B == 0u) return;
+        const bool pf = (dprof.level > 0 && dprofStep);
+        if (pf) dprof.cbBegin(true, DecodeProfiler::S_INJECT);
         memcpy(bPosArr.contents,  posArr,  B * 4ULL);
         memcpy(bSlotArr.contents, slotArr, B * 4ULL);
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = dprof.newEnc(cb);
 
         // 1. fc [6656, 33280] -> bDfInpG -> hidden_norm (standard direct BF16 RMSNorm!)
         if (B == 1u) {
@@ -4057,8 +4702,10 @@ struct MuseEngine {
         }
 
         [enc endEncoding];
+        if (pf) dprof.cbCommit();
         [cb commit];
         [cb waitUntilCompleted];
+        if (pf) dprof.cbDone(DecodeProfiler::P_INJECT, cb);
     }
 
     // ========================================================================
@@ -4072,6 +4719,8 @@ struct MuseEngine {
                              float    (*outProbs)[DF_SEL_TOPK]   = nullptr,
                              float    *outPickProb               = nullptr) {
         workInterval.beginStep();
+        const bool pf = (dprof.level > 0 && dprofStep);
+        if (pf) dprof.cbBegin(true, DecodeProfiler::S_D_EMBED);
         uint32_t blkToks[DF_BLOCK_SIZE], blkPos[DF_BLOCK_SIZE], blkSlot[DF_BLOCK_SIZE];
         blkToks[0] = anchorTok;
         blkPos[0]  = anchorPos;
@@ -4088,7 +4737,7 @@ struct MuseEngine {
         bool doAneLm = (useFrankenstein && ane.lmReady);
         std::vector<MuseAneJob> aneJobs;
         id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = dprof.newEnc(cb);
 
         // 1. Target embed_tokens (NO embed_norm for DFlash-2!)
         {
@@ -4108,6 +4757,7 @@ struct MuseEngine {
         TensorRef noBias{};
         for (uint32_t il = 0; il < DF_NL; ++il) {
             const auto &DL = dfLayers[il];
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_ATTN);
             // input_layernorm (standard direct BF16!)
             encodeRmsNorm(enc, bDfHidden, DL.inNorm, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
 
@@ -4194,6 +4844,7 @@ struct MuseEngine {
             }
 
             // post_attention_layernorm -> mlp_conv side=0 -> SwiGLU -> mlp_conv side=1 + residual add!
+            if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_FFN);
             encodeRmsNorm(enc, bDfHidden, DL.postAttnNorm, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
             encodeBf16Gemm(enc, DL.mlpConvProj, noBias, bDfNormF16, bDfConvDyn, nil, DF_BLOCK_SIZE, 4u * DF_CONV_NGROUPS, MUSE_H, 0, false);
             {
@@ -4234,6 +4885,7 @@ struct MuseEngine {
         }
 
         // 3. Final DFlash norm (direct BF16) + CandidateSelector hidden_projection + Target lm_head (RAW: mult=1, no softcap!)
+        if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_LMHEAD);
         encodeRmsNorm(enc, bDfHidden, dfFinalNormW, bDfNormF32, bDfNormF16, DF_BLOCK_SIZE, MUSE_H, 2u, MUSE_RMS_EPS, true, false);
         encodeBf16Gemm(enc, dfSelHiddenW, noBias, bDfNormF16, bDfSelGate, nil, DF_BLOCK_SIZE, DF_SEL_RANK, MUSE_H, 0, false);
 
@@ -4254,13 +4906,13 @@ struct MuseEngine {
             lmSigV = ++ane.evCounter;
             [cb encodeSignalEvent:ane.mtlEv value:wV];
             aneJobs.push_back({ ANE_MUSE_LMHEAD, 0u, wV, lmSigV });
-            enc = [cb computeCommandEncoder];
+            enc = dprof.newEnc(cb);
         }
         encodeFq4Mat(enc, lmHeadW, bDfNormF32, bDfNormF16, bLogits, nil, DF_BLOCK_SIZE, 0, gpuVocabRows, MUSE_V, 0, 0);
         if (doAneLm) {
             [enc endEncoding];
             [cb encodeWaitForEvent:ane.mtlEv value:lmSigV];
-            enc = [cb computeCommandEncoder];
+            enc = dprof.newEnc(cb);
             AneLmMergeParams mp{ DF_BLOCK_SIZE, MUSE_V, gpuVocabRows, AneMuseFleet::LM_SLICE_ROWS, AneMuseFleet::LM_STRIDE_H, 1.0f, 0.0f };
             [enc setComputePipelineState:pAneMergeLm];
             [enc setBuffer:ane.bLmY offset:0 atIndex:0];
@@ -4270,6 +4922,7 @@ struct MuseEngine {
         }
 
         // 4. Fast 2-Pass GPU Top-16 on [16, 202048] logits!
+        if (pf) dprof.section(enc, cb, DecodeProfiler::S_D_TOPK);
         TopKParams tkp{ DF_BLOCK_SIZE, MUSE_V, 64u };
         [enc setComputePipelineState:pTopK1];
         [enc setBuffer:bLogits offset:0 atIndex:0];
@@ -4288,16 +4941,20 @@ struct MuseEngine {
 
         [enc endEncoding];
         if (!aneJobs.empty()) ane.submitAsync(std::move(aneJobs));
+        if (pf) dprof.cbCommit();
         [cb commit];
         [cb waitUntilCompleted];
+        if (pf) dprof.cbDone(DecodeProfiler::P_DRAFT, cb);
         workInterval.endStep();
         if (doAneLm) ane.waitDone();
+        double tLat0 = pf ? nowMs() : 0.0;
 
         // 5. Fabric 4: 2x CPU AMX CandidateSelector Bigram Lattice Walk (slots 1..15!)
         const uint32_t *candIds = (const uint32_t *)bDfTopKI.contents + DF_SEL_TOPK; // skip slot 0 (anchor)
         const float    *uVals   = (const float *)bDfTopKV.contents    + DF_SEL_TOPK;
         const float    *g256    = (const float *)bDfSelGate.contents  + DF_SEL_RANK;
         amxSel.walkBlock(anchorTok, candIds, uVals, g256, temperature, rng, outDraft, outCandIds, outProbs, outPickProb);
+        if (pf) dprof.latticeMs += nowMs() - tLat0;
     }
 
     // Build exact top-k + temperature + top-p 0.95 nucleus distribution for a single target logit row
@@ -4920,6 +5577,7 @@ struct MuseEngine {
     }
 
     void finishSlot(MuseSlot &s, const char *reason) {
+        if (dprof.level) dprof.report(("daemon req " + s.reqId).c_str()); // DFlash-route steps only
         double dtDec = std::max((nowMs() - s.decodeStartMs) / 1000.0, 1e-3);
         if (s.genCount > 0 && s.decodeStartMs > 0) s.decodeTps = (double)s.genCount / dtDec;
         printf("DONE %s %s %zu %u %u %.2f %.2f\n",
@@ -5707,6 +6365,7 @@ struct MuseEngine {
                 if (akChoice.route == frank::AdaptiveKController::Route::Model && canDFlash) {
                     s.lastSpecK = DF_BLOCK_SIZE - 1u;
                     double tStep0 = nowMs();
+                    if (dprof.level) { dprofStep = true; dprof.stepBegin(); }
                     uint32_t draft[DF_BLOCK_SIZE - 1u];
                     uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
                     float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
@@ -5730,8 +6389,10 @@ struct MuseEngine {
                     const uint32_t *allArgmax = (const uint32_t *)bArgmax.contents;
                     uint32_t accepted = 0, bonusTok = 0;
                     bool hitStop = false;
+                    double tAcc0 = dprof.level ? nowMs() : 0.0;
                     verifyDFlashBlock(allLogits, allArgmax, draft, draftCands, draftProbs, draftPickP,
                                       s.temp, s.topK, accepted, bonusTok, hitStop);
+                    if (dprof.level) dprof.acceptMs += nowMs() - tAcc0;
 
                     // Commit accepted+1 tokens (anchor + accepted drafts) into history & inject into DFlash-2 KV!
                     uint32_t nCommitted = 1u + accepted;
@@ -5769,6 +6430,7 @@ struct MuseEngine {
 
                     double roundMs = std::max(nowMs() - tStep0, 0.1);
                     s.adaptiveK.observe({ frank::AdaptiveKController::Route::Model, DF_BLOCK_SIZE - 1u, accepted, (float)roundMs });
+                    if (dprof.level) { dprof.stepEnd(accepted, emittedNow); dprofStep = false; }
                     reflexCalib.costMs = s.adaptiveK.costMs; reflexCalib.copyCostMs = s.adaptiveK.copyCostMs;
                     reflexCalib.pricedRound = s.adaptiveK.pricedRound; reflexCalib.rounds = s.adaptiveK.rounds;
                     reflexCalib.accHits = s.adaptiveK.accHits; reflexCalib.accTrials = s.adaptiveK.accTrials;
@@ -5962,6 +6624,7 @@ struct MuseEngine {
                 uint32_t draftCands[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
                 float    draftProbs[DF_BLOCK_SIZE - 1u][DF_SEL_TOPK];
                 float    draftPickP[DF_BLOCK_SIZE - 1u];
+                if (dprof.level) { dprofStep = true; dprof.stepBegin(); }
                 double td0 = nowMs();
                 dflash2ProposeBlock(0u, pos, curTok, temp, draft, draftCands, draftProbs, draftPickP);
                 double td1 = nowMs();
@@ -5981,8 +6644,10 @@ struct MuseEngine {
                 const uint32_t *argm      = (const uint32_t *)bArgmax.contents;
                 uint32_t acc = 0, bonus = 0;
                 bool stopped = false;
+                double tAcc0 = dprof.level ? nowMs() : 0.0;
                 verifyDFlashBlock(allLogits, argm, draft, draftCands, draftProbs, draftPickP,
                                   temp, 64, acc, bonus, stopped);
+                if (dprof.level) dprof.acceptMs += nowMs() - tAcc0;
                 for (uint32_t i = 0; i < acc; ++i) {
                     generated.push_back(draft[i]);
                     if (isStopToken(draft[i]) || generated.size() >= maxGen) { stopped = true; break; }
@@ -5998,6 +6663,7 @@ struct MuseEngine {
                 } else {
                     curTok = generated.back();
                 }
+                if (dprof.level) { dprof.stepEnd(acc, acc + (stopped ? 0u : 1u)); dprofStep = false; }
             } else {
                 uint32_t pArr[1] = { pos }, sArr[1] = { 0u };
                 forwardTargetBatch(&curTok, pArr, sArr, 1u, false, true, true);
@@ -6015,6 +6681,7 @@ struct MuseEngine {
         printf("GEN_IDS");
         for (uint32_t t : generated) printf(" %u", t);
         printf("\n");
+        dprof.report("cli");
     }
 
     // Standalone Cross-Slot GPU Blit + System-Prompt Snapshot Bit-Exact Parity Test
@@ -6112,7 +6779,7 @@ int main(int argc, char **argv) {
         std::string draftDir   = (envDraftDir && envDraftDir[0]) ? std::string(envDraftDir) : (modelDir + "-assistant");
         std::string metallib   = exeDir + "/muse_kernels.metallib";
         std::string promptFile, imgBinFile;
-        bool daemonMode = false, dumpParity = false, cloneTest = false;
+        bool daemonMode = false, dumpParity = false, cloneTest = false, printHwProfile = false;
         uint32_t maxGen = 64;
         float cliTemp = 0.0f;
 
@@ -6133,6 +6800,7 @@ int main(int argc, char **argv) {
             else if (a == "--no-amx") eng.useAmx = false;
             else if (a == "--no-sparse-attn") eng.useSparseAttn = false;
             else if (a == "--hw-profile" && i + 1 < argc) eng.hwProfileName = argv[++i];
+            else if (a == "--print-hw-profile") printHwProfile = true;
             else if (a == "--no-last-layer-tail") eng.useLastLayerTail = false;
             else if (a == "--test-parity") dumpParity = true;
             else if (a == "--test-clone") cloneTest = true;
@@ -6146,6 +6814,11 @@ int main(int argc, char **argv) {
             else if (a == "--image-file"  && i + 1 < argc) imgBinFile = argv[++i];
             else if (a == "--max-tokens"  && i + 1 < argc) maxGen = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--temp"        && i + 1 < argc) cliTemp = std::stof(argv[++i]);
+        }
+        if (printHwProfile) {
+            // Resolved hardware profile as key = value lines (no weights loaded). Used by scripts/calibrate.py.
+            frank::printProfile(frank::selectProfile(nil, eng.hwProfileName));
+            return 0;
         }
         // Automatically clamp slots to 2 at 1M context so KV stays <= 7.5 GiB on 48 GB unified RAM!
         if (eng.maxCtx >= 524288u && eng.maxSlots > 2u) eng.maxSlots = 2u;

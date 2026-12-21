@@ -10,15 +10,23 @@ See [inference performance on M5 Max](INFERENCE_PERF.md) for daemon and decode b
 
 ## How a profile is chosen
 
-1. `--hw-profile <name>` on the engine command line, or `FRANKENSTEIN_HW_PROFILE=<name>`.
-2. Otherwise the detected chip name and GPU core count are matched against the built-in profiles
+1. `--hw-profile <name>` on the engine command line, or `FRANKENSTEIN_HW_PROFILE=<name>`, with a
+   built-in profile name. Two special names: `builtin` ignores the local calibrated profile below,
+   and `local` (or the file's own name, e.g. `calibrated-m5-pro`) forces it even if it was made on
+   another chip.
+2. Otherwise a **local calibrated profile** (written by `./run.sh --calibrate`, see
+   [Adding a profile for another chip](#adding-a-profile-for-another-chip)) is used if its chip name
+   and GPU core count match this machine. Its knobs are applied on top of the profile that steps
+   3 and 4 would pick, so a knob missing from the file keeps its built-in value.
+3. Otherwise the detected chip name and GPU core count are matched against the built-in profiles
    ("Apple M5 Pro" with a 20-core GPU matches `m5-pro`).
-3. Otherwise a profile is derived from the closest tuned profile of the same GPU generation:
+4. Otherwise a profile is derived from the closest tuned profile of the same GPU generation:
    M5-family chips (Metal GPU family Apple10, which has tensor ops) start from `m5-pro`, and older
    chips start from `m3-max`. The derived profile scales the GPU peak by core count and sets the
    AMX worker count to the number of performance cores. It is marked "untuned".
-4. `FRANKENSTEIN_*` environment variables then override single knobs (see below).
-5. Tensor ops are forced off on GPUs that do not support them.
+5. `FRANKENSTEIN_*` environment variables then override single knobs (see below), whatever the
+   source.
+6. Tensor ops are forced off on GPUs that do not support them.
 
 Detection uses `machdep.cpu.brand_string` and `hw.perflevelN.*` from sysctl, the IOKit
 `AGXAccelerator` `gpu-core-count`, and `MTLDevice supportsFamily`.
@@ -27,10 +35,21 @@ Both engines log what they picked:
 
 ```
 [Muse HW] Apple M5 Pro | 20-core GPU (Apple10) | CPU 6S+12P (3 big clusters) | 64 GB -> profile 'm5-pro' (matched)
-[Muse HW] prefill split: GPU ffn [0..12288) | AMX ffn [12288..12288) x6 workers | ANE ffn [12288..19968) 5 tiles | ...
+[Muse HW] prefill split: GPU ffn [0..12288) | AMX ffn [12288..12288) x6 workers | ANE ffn [12288..19968) 5 tiles | ... | tensor-ops=on tensor-attn=on
 [Muse HW] Metal 4 tensor-op GEMMs: ENABLED (GPU Neural Accelerators)
+[Muse HW] Metal 4 tensor-op prefill attention: ENABLED (GPU Neural Accelerators)
 [Qwen4 HW] fabrics: ANE=on AMX=on MTP-K=3 (profile)
 ```
+
+With a calibrated profile the first line names it, its date and the file:
+
+```
+[Muse HW] Apple M5 Pro | 20-core GPU (Apple10) | CPU 6S+12P (3 big clusters) | 64 GB -> profile 'calibrated-m5-pro' (calibrated 2026-12-20, 7 knobs over m5-pro [matched], /Users/you/.config/frankenstein-engine/hw_profile.conf)
+```
+
+A calibrated file that does not match the chip is reported (`ignoring calibrated profile ...`) and
+skipped. `muse_engine --print-hw-profile` and `qwen4_engine --print-hw-profile` print the resolved
+profile as `key = value` lines without loading any weights.
 
 The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chip`, `hw_profile`,
 `gpu_cores`, `tensor_ops` and `amx`.
@@ -47,11 +66,14 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Smallest chunk that uses ANE/AMX | 320 | 320 | `MUSE_FABRIC_MIN_B` |
 | AMX worker threads | 12 | 6 | `AMX_WORKERS` |
 | Muse Metal 4 tensor-op GEMMs | off | **on** | `MUSE_TENSOR_OPS` |
+| Muse split-K tensor-op GEMMs for decode (B ≤ 16, needs tensor ops) | off | **on** | `MUSE_B16_SPLITK` |
+| Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
+| Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
 | Qwen4 default MTP depth | 3 | 3 | `QWEN_MTP_K` |
 | Qwen4 ANE fleet under `--frankenstein` | on | on | `QWEN_ANE` |
 | Qwen4 AMX PLE under `--frankenstein` | on | on | `QWEN_AMX` |
 | Telemetry GPU peak (TFLOP/s) | 14.3 | 22.0 | `GPU_PEAK_TFLOPS` |
-| Telemetry memory bandwidth (GB/s) | 380 | 300 | — |
+| Telemetry memory bandwidth (GB/s) | 380 | 300 | `MEM_BW_GBS` |
 
 If either AMX dimension is 0, Muse skips the AMX prefill path entirely, and does not allocate its
 FP16 weight copies.
@@ -65,8 +87,9 @@ The M5 GPU has a matrix unit in each core, the Neural Accelerator. Shaders reach
 Metal 4 tensor ops (`MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d`). The stock kernels use
 `simdgroup_matrix`, which runs on the regular ALUs and never touches these units.
 
-`engines/muse/muse_tensor_kernels.metal` adds three kernels. They are compiled with `-std=metal4.0`
-into the same metallib; toolchains without Metal 4 skip them with a warning.
+`engines/muse/muse_tensor_kernels.metal` adds three GEMM kernels (below) and the prefill attention
+kernels (next section). They are compiled with `-std=metal4.0` into the same metallib; toolchains
+without Metal 4 skip them with a warning, and the engine falls back to the stock kernels.
 
 | Kernel | Replaces | Used for |
 |---|---|---|
@@ -109,6 +132,121 @@ Tile search for the 512-token GEMM (TFLOP/s):
 The tensor-op kernels are at least as accurate as the stock ones. End-to-end, Muse logits move by
 about 1e-3 relative (FP32 accumulation order), the first token is unchanged, and greedy output
 matches token for token until the first near-tie.
+
+### Prefill attention (`MUSE_TENSOR_ATTN`)
+
+With the GEMMs on the Neural Accelerators, prefill attention became the part of a chunk that grows
+with context: the stock BQ8 FlashAttention kernels (`simdgroup_matrix`) run at about 4.5–5 TFLOP/s,
+and on long prompts they took about a quarter of the GPU time of every 512-token chunk.
+
+`muse_tensor_kernels.metal` adds one tensor-op FlashAttention kernel, instantiated for the three
+prefill cases:
+
+| Kernel | Replaces | Cache |
+|---|---|---|
+| `k_muse_attn_swa_gqa16_tops` | `k_muse_attn_swa_gqa16_bq8` | 39 sliding-window layers, FP16 ring (2,048 window) |
+| `k_muse_attn_global_gqa16_tops` | `k_muse_attn_global_gqa16_bq8` | 13 global layers, fractional_q4 cache, dense causal |
+| `k_muse_attn_global_gqa16_sparse_tops` | `k_muse_attn_global_gqa16_sparse_bq8` | global layers past 8,192 tokens (Quest-selected 64-token blocks) |
+
+A threadgroup handles one KV head, 8 tokens and their 16 query heads (8 simdgroups, one token
+each). 32-key K and V tiles are staged in threadgroup memory and shared by all 128 query rows; the
+next tile's loads are issued into registers before the current tile's matmuls. Each simdgroup runs
+`S = Q·Kᵀ` (16×32, K = 128) and `O += P·V` (16×128, K = 32) with `matmul2d`; Q stays in a cooperative
+input tensor for the whole kernel and O in a cooperative destination. The math is the stock
+kernels': Q is pre-scaled by `scale·log2(e)` and rounded to half, the Q4 cache is dequantised with
+the same half arithmetic, S and O accumulate in FP32, the online softmax works in the exp2 domain
+with the same lazy rescale (the running max only moves when a tile exceeds it by more than 10), P is
+rounded to half for PV, and the masks (window, causal, sparse block lists) and KV ranges per
+8-token group are identical. It is used for single-slot chunks of B ≥ 128 (the same gate as the
+BQ8 kernels): CLI chunks and both halves of the two-step daemon step. Smaller batches, decode and
+DFlash verify keep the stock kernels.
+
+Microbenchmark, B = 512 chunk, 32 query heads, 2 KV heads, against the stock BQ8 kernels on the same
+inputs (K/V written by the engine's own QK-norm/RoPE/KV-store kernel; median of 10; ranges are two
+sessions):
+
+| Case | Stock BQ8 | Tensor ops | Speed-up |
+|---|---|---|---|
+| SWA, chunk at 0 (causal 512) | 0.61–0.66 ms | 0.20–0.24 ms | 2.5–3.3× |
+| SWA, chunk at 1,536 | 3.24–3.33 ms (4.6 TFLOP/s) | 1.01–1.12 ms (13.4–15.0) | 2.9–3.3× |
+| SWA, full 2,048 window (chunk at 15,872) | 3.61–3.73 ms (4.7 TFLOP/s) | 1.11–1.26 ms (13.7–15.5) | 2.9–3.4× |
+| Q4 global, chunk at 1,536 | 3.16–3.21 ms (4.7 TFLOP/s) | 0.90 ms (16.7) | 3.5× |
+| Q4 global, chunk at 7,680 | 13.5 ms (4.9 TFLOP/s) | 3.89–3.94 ms (17.0) | 3.5× |
+| Q4 sparse global, chunk at 15,872 (128 blocks) | 13.9 ms | 4.07–4.16 ms (16.5–16.8) | 3.3–3.4× |
+| Q4 sparse global, chunk at 60,416 | 13.9–14.0 ms | 4.04–4.25 ms (16.1–17.0) | 3.3–3.5× |
+
+Variants tried: 4 simdgroups (4 tokens) per threadgroup was 1.5× slower on SWA (each K/V tile is
+reused by half as many rows) and the same on Q4; without the register prefetch SWA was 1.5 ms. A
+single 4-simdgroup `matmul2d` per tile is not possible because cooperative input tensors need a
+single simdgroup.
+
+Numerics on the same inputs: tensor ops vs stock differ by a mean relative 4e-6–5e-5 (max
+2.6e-3 absolute on outputs up to 4.5), and both are equally far from an FP64 reference computed from
+the same half-rounded Q and dequantised K/V (mean relative 7e-5 for SWA, 2e-4 for Q4; this is the
+half rounding of P that both kernels share). On the real model (`FRANKENSTEIN_ATTN_CHECK`, below),
+layers 0, 3, 26 and 47 of the 2,159-token parity prompt agree with the stock kernel to a mean
+relative 1e-6–7e-6 and at most 9e-4 of the row maximum.
+
+`--test-parity` on the 2,159-token prompt:
+
+| Configuration | `PARITY_LM_TOP5` |
+|---|---|
+| `m3-max` (stock, upstream) | `328:18.2747 1043:8.7942 200023:8.3950 38:7.8670 43:7.6956` |
+| `m3-max` + tensor-op attention only | `328:18.2541 1043:8.7852 200023:8.4454 38:7.8666 43:7.7505` |
+| `m5-pro` with `MUSE_TENSOR_ATTN=0` (GEMMs only) | `328:18.3253 1043:8.8909 200023:8.4505 38:7.9435 43:7.8222` |
+| `m5-pro` | `328:18.2918 1043:9.1185 200023:8.6209 38:8.1944 43:8.1756` |
+
+On its own the attention kernel moves the top logits by at most 0.055, less than the tensor-op GEMMs
+did (0.05–0.13). Combined with them, the perturbations compound through the 52 layers to at most
+0.35; the top-5 order is unchanged.
+
+#### End-to-end effect
+
+Attention's share of GPU time over a whole CLI prefill (`FRANKENSTEIN_ATTN_PROF=1`; the 16K figure is
+from the first 16K tokens of the 61K prompt):
+
+| Prompt | Stock BQ8 | Tensor ops | Per 512-token chunk, at the end of the prompt |
+|---|---|---|---|
+| 2,159 tokens | 5.6% | 2.3% | 162 → 60 ms (chunk at 1,536) |
+| 16,384 tokens | 20.0% | 7.4% | 360 → 120 ms |
+| 61,189 tokens | 24.0% | 8.9% | 355–390 → 120–148 ms |
+
+In the daemon's two-step B = 1,024 steps at 9–12K tokens, attention went from 807–818 ms (25%) to
+262–267 ms (9.6%) per step.
+
+Prefill throughput, `m5-pro` with `MUSE_TENSOR_ATTN=0` against `=1`, same build, runs alternated on
+the same machine (two runs each, five for the daemon at 2K):
+
+| Prompt | CLI, B = 512 chunks | Daemon, two-step |
+|---|---|---|
+| 2,159 tokens | 437–441 → 438–455 tok/s (+2%) | 341–376 → 373–402 tok/s (+7%, median of 5; noisy) |
+| 16,384 tokens | 344–347 → 374–377 tok/s (+9%) | 323–325 → 363–369 tok/s (+12%) |
+| 61,189 tokens | 321–329 → 372–373 tok/s (+15%) | 314–316 → 352–358 tok/s (+13%) |
+
+Daemon prefill is measured as prompt tokens over time to first token, with a different prompt per
+request so the prefix cache never hits. At 2K the last chunk (fewer than 128 tokens) still runs on the
+stock kernel, and attention was only 6% of the time to begin with.
+
+Greedy output: through the daemon, the 2,159-token and 16,384-token prompts give the same 48 tokens
+with and without the kernel. On the 61K needle prompt the answers are coherent either way, but
+long-context runs are not deterministic even on the stock path (two stock runs at 16K differ by up to
+0.44 in the second logit, and at 61K by 0.12 in the top logit), so they are not token-for-token
+comparable. Of two tensor-op runs, one recalled "PURPLE-OTTER-7731" exactly and one said it
+could not find a passphrase; two stock runs answered "PURPLE-OTTER-7777" and "PURPLE-RAINBOW-??". On the real model, layers 3 (global,
+sparse past 8K) and 40 (SWA) match the stock kernel in every chunk of the 16K prompt (mean relative
+4e-6–8e-6, at most 6.4e-4 of the row maximum), so the kernel does not drift at long context.
+
+#### Measuring attention's share of prefill
+
+Two opt-in debug switches (off by default, no cost when unset):
+
+- `FRANKENSTEIN_ATTN_PROF=1` moves every prefill attention block into its own compute encoder with
+  GPU timestamps at its start and end (stage-boundary counter sampling) and prints, per forward,
+  the command buffer's GPU time and the SWA and global attention time:
+  `[AttnProf] fwd pos=15360 B=512 wall=1474.6ms cbGPU=1473.4ms attn=359.6ms (24.4%: swa 170.7ms x39, glob 189.0ms x12) | cum 16384 tok: attn 20.0% of GPU`.
+  It covers CLI chunks (`fwd`) and daemon two-step steps (`2S`).
+- `FRANKENSTEIN_ATTN_CHECK=<layer>` runs the stock kernel next to the tensor-op one on that layer of
+  every CLI chunk and prints the difference.
 
 ## How `m5-pro` was tuned
 
@@ -177,6 +315,202 @@ spends 7.3 ms in MoE GEMMs, against about 5.7 ms needed just to read the weights
 about 6 GFLOP per token, so it is not limited by matmul throughput either. Porting its MXFP4 MoE
 kernels to tensor ops is left for later.
 
+Its prefill attention (`k_qsa_attend_sparse_chunk`, 10 of 40 layers) is not ported either. Each
+token attends to its own top-2,048 selection of KV positions, so tokens in a chunk share no K/V tiles,
+and the tile reuse that makes the Muse kernel fast does not exist. A tensor-op version would have to
+work one token at a time (8 query heads sharing a 256-dimension KV head), with gathered K/V rows.
+
+## Muse decode: where one speculative step goes
+
+### Profiling a decode step
+
+`FRANKENSTEIN_DECODE_PROFILE=1` (CLI or daemon) prints a per-step breakdown to stderr when a
+decode finishes. It is off by default; when off, each hook is a single branch and the command
+buffers are unchanged.
+In the daemon, only DFlash-2 (model-draft) steps are profiled; steps that the adaptive
+controller routes to prompt-suffix copy drafts or plain B=1 decode are not counted.
+
+- Level 1: GPU time of each command buffer (`GPUStartTime`/`GPUEndTime`) for the draft, verify
+  and inject passes, CPU encode time, commit-to-GPU-start and GPU-end-to-wake latency, CPU time in
+  the draft lattice walk and in acceptance/sampling, and an accepted-drafts histogram.
+- Level 2: adds GPU timestamps at compute-encoder boundaries (`MTLCounterSampleBuffer`). The draft
+  and verify command buffers are split into one encoder per section (attention projections,
+  attention core, o_proj, FFN gate+up, FFN down, LM head), which costs about 2% of the step.
+
+### Breakdown on M5 Pro (greedy, 186-token coding prompt, 256 tokens)
+
+One step = draft 15 tokens (DFlash-2, 5 layers + LM head), verify 16 tokens (B=16 forward of the
+52-layer target), accept, then inject the accepted tokens' features into the draft KV cache.
+Level-2 runs, ms per step (wall 142.2 → 131.4 ms at level 2; 139.3 → 130.6 ms at level 1). The
+unchanged o_proj / gate+up kernels show the run-to-run noise of about ±3%:
+
+| Phase | Before | % | After (`MUSE_B16_SPLITK`) |
+|---|---|---|---|
+| Draft (GPU) | 19.3 | 13.6 | 17.9 |
+| &nbsp;&nbsp;attention, 5 layers | 4.3 | 3.0 | 4.1 |
+| &nbsp;&nbsp;FFN, 5 layers | 10.6 | 7.5 | 9.3 |
+| &nbsp;&nbsp;LM head (GPU rows; ANE tail rows in parallel) | 4.2 | 2.9 | 4.2 |
+| Verify (GPU) | 119.6 | 84.1 | 110.7 |
+| &nbsp;&nbsp;q/k/v/gate projections | 18.4 | 13.0 | 15.3 |
+| &nbsp;&nbsp;attention core (QK-norm, RoPE, KV store, FlashAttention, gating) | 4.4 | 3.1 | 4.7 |
+| &nbsp;&nbsp;o_proj (unchanged kernel) | 6.4 | 4.5 | 6.9 |
+| &nbsp;&nbsp;FFN gate + up (+ SwiGLU, norm; unchanged kernel) | 50.5 | 35.5 | 52.0 |
+| &nbsp;&nbsp;FFN down | 34.7 | 24.4 | 26.5 |
+| &nbsp;&nbsp;LM head (GPU rows; ANE tail rows in parallel) | 3.9 | 2.7 | 3.9 |
+| Inject (GPU) | 1.5 | 1.1 | 1.2 |
+| CPU encode + submit + wake-up, all 3 passes | 1.5 | 1.1 | 1.6 |
+| Draft lattice walk (CPU, Accelerate) + accept | 0.2 | 0.1 | 0.1 |
+| GPU idle | 1.8 | 1.2 | 1.7 |
+
+The GPU is busy 99% of the step. CPU work, command-buffer submit/wait and synchronisation are
+about 1.5 ms per step together, so merging command buffers or overlapping draft and verify on
+the CPU side cannot save much. The ANE (LM-head tail rows) never stalls the GPU (under 0.05 ms of
+waits), and AMX is not used during decode on `m5-pro` (the lattice walk is about 0.1 ms).
+
+The verify pass reads about 13.6 GB of FQ4 weights, which takes about 45 ms at 300 GB/s. It takes
+110–120 ms because the B=16 GEMMs stream weights at only 100–160 GB/s, while the B=1 GEMV
+reaches 260–285 GB/s on the same matrices. A microbenchmark with a weight pool larger than the SLC
+shows the limit is the stage loop (load → dequantise → threadgroup store → barrier), not the
+tensor units: the same kernel with the matmul removed still runs at only 163 GB/s.
+
+### Split-K B ≤ 16 GEMMs (`MUSE_B16_SPLITK`)
+
+At B=16 the stock tensor-op kernel launches rows/64 threadgroups, which is 64–104 for
+q/gate/o/down and 4 for the K/V projections. `k_muse_fq4_gemm_b16_tops_sk` splits K across
+`grid.y`, and a second dispatch sums the FP32 partials in a fixed order. The shape plan in
+`b16SplitKPlan()` keeps the stock kernel where it was already best (gate/up, o_proj, LM head):
+
+| GEMM (B=16) | Plan | Microbenchmark, ms | Engine, ms per verify (52 layers) |
+|---|---|---|---|
+| down 6656 × K19968 | KT 32, split 4 | 0.675 → 0.424 | 34.7 → 26.5 |
+| q/gate 4096 × K6656 | KT 64, split 4 | 0.110 → 0.097 | } 18.4 → 15.3 |
+| k/v 256 × K6656 | KT 32, split 8 | 0.038 → 0.016 | } |
+
+The draft model and the DFlash context injection (including its 6656 × K33280 `fc`) use the same
+plan. `FRANKENSTEIN_MUSE_B16_PLAN="gu:32:2,down:32:8,o:0:1,qg:64:4,kv:32:8"` overrides it
+(KT 0 = stock kernel). `gu:32:2,down:32:8` saves another ~3 ms per verify, but it flips a
+near-tie argmax in the reference prompt (token 79), so the default keeps output token-identical.
+
+| Greedy decode, 256 tokens | Before | After |
+|---|---|---|
+| CLI, 186-token coding prompt | 26.1–26.4 tok/s (139–140 ms/step) | 27.8–28.1 tok/s (129–130 ms/step) |
+| Daemon, same prompt (two runs) | 25.5 / 25.4 tok/s (145.2 ms/step, 3.70 tok/step) | 28.2 / 28.3 tok/s (139.4 ms/step, 3.92 tok/step) |
+| Daemon, `dbench.py` decode request (two runs) | 22.3 / 22.5 tok/s (146.9 ms/step, 3.27 tok/step) | 29.4 / 29.3 tok/s (138.3 ms/step, 4.05 tok/step) |
+| Greedy output, CLI | | identical (256/256 tokens) |
+| `PARITY_LM_TOP5` (m5-pro / forced m3-max) | | unchanged |
+
+In the daemon, part of the gain is a change in acceptance, because the greedy text changes after
+about 76–81 tokens. That stretch of the reference prompt contains near-ties that flip whenever
+the FP32 summation order changes anywhere: with split-K off, the daemon's output already differs
+from the CLI's at token 76 (the daemon prefills with the two-step B=1024 path, the CLI in B=512
+chunks). With split-K on, the daemon matches the CLI up to token 126. The step-time change
+(4–6% in the daemon, 7% in the CLI) is the part that does not depend on the prompt.
+
+### GEMV-style B ≤ 16 GEMMs (`MUSE_B16_COOP`)
+
+`k_muse_fq4_gemm_b16_coop_<MR>_<KT>_<SGS>` (`muse_tensor_kernels.metal`) drops the threadgroup
+stage loop. Each SIMD group owns MR = 16 or 32 weight rows and streams them straight from device
+memory into a cooperative-tensor `matmul2d` operand (W as the left M×32 operand, the 16 activation
+rows as the right 32×16 operand, FP32 accumulator), with no threadgroup memory and no barriers,
+like the B=1 GEMV. The trick that makes the loads contiguous: in the hardware layout each lane
+holds fixed 4-element k-runs of both operands, and the contraction only pairs equal k, so k is
+permuted inside a KT tile identically for W and X. Each lane then reads one KT/8-byte chunk per
+row and step. Apple does not document the layout, so at startup the engine compares every planned
+shape class against the stock kernel on real weights (B=16 and B=5, two layers with different
+file alignment) and disables the path if the mean relative difference reaches 1e-4 (it is 1.4e-6).
+
+Removing the dequantisation entirely does not speed it up, so the remaining limit is the issue
+rate of these small matmuls, not the ALU work. Other layouts were slower: X as the left operand
+(121 GB/s), several row blocks per SIMD group, preloading X, KT 512 (register spills). Per-shape
+plan (`b16CoopPlan` in `muse_engine.mm`), microbenchmark with weights streamed from DRAM, B=16:
+
+| GEMM (B=16) | Variant MR/KT/SIMD groups, split | Stock, ms (GB/s) | Split-K, ms | Coop, ms (GB/s) |
+|---|---|---|---|---|
+| gate / up 19968 × K6656 | 32/256/4, 1 | 0.442 (155) | stock | 0.313 (219) |
+| down 6656 × K19968 | 32/256/2, 2 | 0.669 (103) | 0.424 | 0.333 (206) |
+| o_proj 6656 × K4096 | 32/128/4, 1 | 0.098 (143) | stock | 0.067 (211) |
+| q / gate 4096 × K6656 | 32/64/4, 4 | 0.108 (130) | 0.097 | 0.068 (207) |
+| k / v 256 × K6656 (also the draft's small projections) | 16/256/4, 4 | 0.086 (10) | 0.016 | 0.016 (57) |
+| LM head GPU rows 169280 × K6656 | 16/256/4, 1 | 3.28 (177) | stock | 2.58 (225) |
+
+Down with split 4 or 8 is faster (0.304–0.308 ms), but split 4 flips a near-tie in the
+reference coding prompt: at generated token 74 the top two logits differ by 0.009 (15.1155 against
+15.1069), and every single shape class moved to the new kernel flips it on its own, except
+the LM head. Split 8 keeps token 74 but flips token 81. With split 2, greedy output stays identical
+to the stock path. The split sets the FP32 summation order; the variant does not (16/256/4 and
+32/256/2 at split 2 give bit-identical logits). `FRANKENSTEIN_MUSE_B16_COOP_PLAN=
+"gu:0:1,down:6:2,o:2:1,qg:3:4,kv:1:4,lm:1:1"` overrides the plan (variant index into `b16CoopVar`,
+-1 falls back to the split-K / stock kernels).
+
+Level-2 profile, greedy coding prompt, 256 tokens (same text before and after), ms per step:
+
+| Phase | Split-K | Coop |
+|---|---|---|
+| Draft (GPU) | 17.9 | 15.3 |
+| &nbsp;&nbsp;attention, 5 layers | 4.1 | 3.8 |
+| &nbsp;&nbsp;FFN, 5 layers | 9.3 | 7.5 |
+| &nbsp;&nbsp;LM head | 4.2 | 3.7 |
+| Verify (GPU) | 110.7 | 90.1 |
+| &nbsp;&nbsp;q/k/v/gate projections | 15.3 | 12.7 |
+| &nbsp;&nbsp;attention core | 4.7 | 4.4 |
+| &nbsp;&nbsp;o_proj | 6.9 | 5.9 |
+| &nbsp;&nbsp;FFN gate + up (+ SwiGLU, norm) | 52.0 | 40.6 |
+| &nbsp;&nbsp;FFN down | 26.5 | 21.9 |
+| &nbsp;&nbsp;LM head | 3.9 | 3.4 |
+| Inject (GPU) | 1.2 | 1.0 |
+| Step (wall) | 131.4 | 108.0 |
+
+Verify now streams its 13.6 GB of weights at about 150 GB/s, including the non-GEMM work
+(about 170 GB/s over the gate+up and down sections).
+
+| Greedy decode, 256 tokens (two runs each) | Split-K (`MUSE_B16_COOP=0`) | Coop |
+|---|---|---|
+| CLI, coding prompt | 28.6 / 28.3 tok/s (126 / 127 ms/step) | 34.6 / 34.7 tok/s (105.6 / 105.4 ms/step) |
+| CLI, copy prompt (1,092 tokens) | 87.6 / 88.7 tok/s (139 / 137 ms/step) | 105.6 / 106.0 tok/s (115 / 115 ms/step) |
+| Daemon, coding prompt (two runs) | 27.2 / 29.5 tok/s (134–145 ms/step, 3.92 tok/step) | 36.8 / 35.8 tok/s (109–112 ms/step, 3.98 tok/step) |
+| Daemon, `dbench.py` decode request | 30.5 / 30.8 tok/s (132–133 ms/step, 4.05 tok/step) | 31.5 / 29.8 tok/s (108–115 ms/step, 3.40 tok/step) |
+| Daemon, copy prompt | 54.1 / 57.3 tok/s (144–153 ms/step, 8.2 tok/step) | 69.3 / 70.5 tok/s (121–123 ms/step, 8.5 tok/step) |
+| Greedy output, CLI (coding and copy prompts) | | identical (256/256 tokens) |
+| `PARITY_LM_TOP5` (m5-pro / forced m3-max) | | unchanged |
+
+The step is 17–20% shorter everywhere. Daemon tokens per second also move with acceptance, because
+the daemon prefills with the two-step B=1024 path and lands on the other side of the same
+near-ties: with coop on, its coding-prompt text leaves the CLI's at token 74 (with it off, at 126),
+and the `dbench.py` request changes at token 81, which costs that request 16% of its accepted
+tokens. The daemon's copy-prompt text is the same with coop on and off (it differs from the CLI's
+from token 27 either way, which is why the daemon accepts fewer drafts on it).
+
+### Acceptance
+
+With greedy decoding on the coding prompt, 2.6 of 15 drafts are accepted per step (17%), for
+3.6 tokens per step. About a third of the steps accept no draft at all. The step costs the same
+whatever is accepted, so decode speed is proportional to tokens per step. The README's 90 tok/s at
+temperature 0 is quoted with "up to 11.43 tok/step greedy". A copy-heavy prompt (1,092 tokens:
+"copy this C++ code exactly") reproduces it on the M5 Pro with the same build and settings:
+
+| Greedy, 256 tokens, CLI | Accepted drafts / step | Tokens / step | Step | Decode |
+|---|---|---|---|---|
+| Coding prompt ("write a Python function…", 186 tokens) | 2.6 / 15 (17%) | 3.6 | 130 ms | 27.8–28.1 tok/s |
+| Copy prompt (1,092 tokens) | 11.7 / 15 (78%); 14 of 21 steps accept all 15 | 12.2 | 135 ms | 90.2 tok/s |
+
+So the gap to the README is the prompt (how predictable the continuation is), not the hardware or
+the settings.
+
+The daemon decodes more slowly than the CLI for two reasons, both visible in
+`FRANKENSTEIN_DECODE_PROFILE=1` (before split-K, greedy, 256 tokens):
+
+| | Prompt | Tokens / step | Step | Decode |
+|---|---|---|---|---|
+| CLI | coding prompt | 3.66 | 139.6 ms | 26.1 tok/s |
+| Daemon | same prompt | 3.70 | 145.2 ms | 25.5 tok/s |
+| Daemon, `bench/dbench.py` request | coding prompt with token 2 replaced | 3.27 | 146.9 ms | 22.3 tok/s |
+
+`dbench.py` changes token 2 of every prompt so that the prefix cache cannot be reused. That changes
+the decoded text (it differs from the CLI's after about 75 tokens) and lowers acceptance by 11%.
+The rest is a step about 4% slower in the daemon (verify 122–124 ms against 118 ms), with the same
+CPU overhead (about 1 ms) and GPU busy 99% of the time. Compare daemon and CLI decode speeds only
+on the same prompt.
+
 ## End-to-end results (M5 Pro, 64 GB)
 
 ### Against upstream `78fe8ad` (two-step daemon pipeline)
@@ -217,11 +551,190 @@ acceptance pattern on this prompt (4.49 vs 3.66 tokens per step).
 
 ## Adding a profile for another chip
 
+### Automatic: `./run.sh --calibrate`
+
+The calibrator automates the manual tuning above. It needs the built binaries, the model weights
+and the Python virtualenv from `./setup.sh` (for the tokenizer):
+
+```bash
+./run.sh --calibrate --quick                 # Muse, about 10-15 minutes
+./run.sh --calibrate                         # Muse, full sweep (about an hour)
+./run.sh --calibrate --model qwen4 --quick   # Qwen4 knobs (needs ~59 GB of RAM free)
+./run.sh --calibrate --model all             # both, one after the other
+./run.sh --calibrate -- --show               # print the saved profile and what the engines resolve
+./run.sh --calibrate-reset                   # delete the saved profile
+```
+
+Options after `--` go to `scripts/calibrate.py` (`--help` lists them): `--out FILE`, `--no-save`,
+`--weights`, `--min-gain`, `--decode-guard`, `--reps`, `--long`, `--lock`, `--log-dir`.
+
+**What it measures.** Every configuration is a set of `FRANKENSTEIN_*` overrides, so nothing is
+rebuilt. For each one, `scripts/bench.py` starts a fresh Muse (or Qwen4) daemon, the same process
+the HUD and the OpenAI server use (Muse with `--no-disk-cache --wait-ane`, so the ANE models are
+loaded before timing starts), and sends it requests over stdin:
+
+- prefill speed = prompt tokens / time to first token, on a ~2K-token prompt and a long prompt
+  (~6K in quick mode, ~16K in full mode). The daemon's own `DONE` prefill figure only covers the
+  last chunk, so it is not used;
+- decode speed, greedy, from the timestamps of the streamed tokens (128 tokens quick, 256 full).
+
+Each request uses a different variant of its prompt, so no prefix or KV cache can hit. The prompt
+token files are generated from this repository's own source text with the model's tokenizer
+bridge, and cached under `build/bench/<model>/`.
+
+**How it searches.** Coordinate descent from the profile the engine would pick without
+calibration (built-in or derived), one knob group at a time, coarse first:
+
+| Stage | Quick | Full |
+|---|---|---|
+| Muse tensor-op GEMMs (only on chips that have them) | toggle | toggle |
+| Muse tensor-op prefill attention (only on chips that have tensor ops) | toggle | toggle |
+| Muse decode B ≤ 16 GEMMs (when tensor-op GEMMs are on) | – | GEMV-style + split-K, split-K only, stock tensor-op |
+| Muse AMX split (FFN / o_proj / two-step FFN channels) | off, or 3072/2560/3072 if the baseline has AMX off | off, 2S-only 3072, 3072/2560/3072, 4608/2560/6144 |
+| AMX worker threads (when AMX is on) | – | first CPU cluster, all big cores, profile value |
+| Muse two-step B=1024 daemon prefill | toggle | toggle |
+| Muse ANE tiles | ±2, then ±1 around a better one | 2, 4, 6, 8, then ±1 around the best |
+| Qwen4 ANE fleet, AMX PLE offload | toggle each | toggle each |
+| Qwen4 MTP draft depth | ±1 | ±1, ±2 |
+
+Then the best configurations (two in quick mode, three in full) and the baseline are measured
+again in fresh daemons, in interleaved order, and the decision is made again on all the samples.
+
+**How it scores.** For each configuration, using medians over all repetitions:
+
+```
+score = 0.35 * prefill_short / baseline + 0.45 * prefill_long / baseline + 0.20 * decode / baseline
+```
+
+Prefill dominates and decode acts as a tie-break. Change the weights with
+`--weights pf_short=0.2,pf_long=0.6,decode=0.2` (normalised to sum to 1). A configuration whose
+decode is more than 8% below the baseline is rejected whatever its prefill (`--decode-guard`).
+
+**Noise.** Run-to-run variation on the M5 Pro is about ±5–10%. A configuration must beat the
+current choice by `--min-gain` (5% of the baseline score) to replace it. Among all configurations
+within that margin of the best, the calibrator keeps the one with the fewest changes from the
+baseline, then the one without AMX, and only then the highest score. A configuration that is not
+clearly better therefore never replaces a simpler one.
+
+**Correctness.** For Muse, the winner and the baseline each run the CLI
+`--prompt-file <2K prompt> --test-parity` prefill. The winner must give the same top-1 token and
+the same set of top-5 tokens (`PARITY_LM_TOP5`); `--parity top1` relaxes this to the top-1 token.
+The check is strict on purpose: on the M5 Pro, 7 ANE tiles instead of 5 keeps the top 4 tokens of
+the 2K parity prompt but swaps the 5th (logits within 0.4 of each other), so the calibrator would
+reject 7 tiles even if it were faster. Tensor ops off and the `m3-max` split both keep the same
+top-5 set. Qwen4 has no top-5 dump; since its MTP decode is lossless greedy, the first 16 greedy
+decode tokens of the benchmark's decode request must equal the baseline's. A configuration that
+changes the output is rejected and the next-best one is checked. The report also shows, for
+information only, how many greedy decode tokens and how many first tokens of the prefill-only
+requests match the baseline: any change of numerics, such as moving work between the GPU and the
+ANE, can flip a near-tie.
+
+**The profile file.** The result goes to `~/.config/frankenstein-engine/hw_profile.conf`
+(`$XDG_CONFIG_HOME` is honoured; `FRANKENSTEIN_HW_PROFILE_FILE=<path>` or `--out` moves it). It is a
+flat `key = value` file; `#` starts a comment:
+
+```
+format = 1
+name = calibrated-m5-pro
+chip = Apple M5 Pro
+gpu_cores = 20
+cpu = 6S+12P
+mem_gb = 64
+date = 2026-12-20T14:03:11
+engine_git = 558d036
+base_profile = m5-pro
+models = muse
+
+muse_tensor_ops = 1
+muse_amx_ffn_dim = 0
+...
+muse_ane_ffn_tiles = 5
+measured.muse.baseline.pf_long = 351.4
+measured.muse.chosen.pf_long = 352.0
+measured.muse.parity = baseline (unchanged)
+```
+
+The knob keys are the `FRANKENSTEIN_*` names in lower case. The engines read only `chip`,
+`gpu_cores`, `name`, `date` and the knob keys, and skip everything else, including the
+`measured.*` results, so the file can be edited by hand. Calibrating one model keeps the other
+model's keys from an earlier calibration of the same chip.
+
+Precedence, highest first: `--hw-profile <built-in name>` / `FRANKENSTEIN_HW_PROFILE` > the
+calibrated file (when chip and GPU core count match) > the built-in profile for the chip > the
+derived fallback; single `FRANKENSTEIN_<KNOB>` variables apply on top of all of them. To ignore the
+file for one run use `--hw-profile builtin` or `FRANKENSTEIN_HW_PROFILE_FILE=none`.
+
+**Sharing the machine.** Set `FRANKENSTEIN_BENCH_LOCK=<path>` (or `--lock`) and every engine run
+of the benchmark or the calibrator takes an exclusive `flock` on that file for one configuration at
+a time (a few minutes at most), then releases it. It is compatible with `/usr/bin/lockf -k <path>`,
+so other jobs can wait their turn on the same file.
+
+**Busy GPU.** Another app that renders continuously (a Unity-based 3D editor, a game, another
+local LLM server) can halve the measured numbers without any sign in the engine logs. Before each
+engine launch, the benchmark and the calibrator sample the GPU's utilization from the IORegistry.
+Above 20% they name the busiest GPU clients and wait up to 120 s for the GPU to go idle, then
+measure anyway with a warning, which is also recorded in the result (`gpu_busy_pct`).
+`FRANKENSTEIN_BENCH_GPU_MAX` (0 disables) and `FRANKENSTEIN_BENCH_GPU_WAIT`, or `--gpu-max` and
+`--gpu-wait` on `scripts/bench.py`, change this.
+
+**Benchmarks on their own.** `scripts/bench.py` runs the same measurement for any configuration:
+
+```bash
+scripts/bench.py --model muse                                      # the profile the engine picks
+scripts/bench.py --model muse --set MUSE_ANE_FFN_TILES=6 --reps 3 --long 16k
+scripts/bench.py --model muse --configs '[{}, {"MUSE_TWO_STEP": 0}]' --clean-env --hw-profile-file none
+scripts/bench.py --model muse --parity --set MUSE_TENSOR_OPS=0      # plus the --test-parity top-5
+scripts/bench.py --model nemotron --long 16k                       # Nemotron (no profile knobs)
+```
+
+It prints one JSON line per configuration and a summary table.
+
+**Result on the M5 Pro.** A quick Muse calibration on the 64 GB M5 Pro (8 engine launches, 13.5
+minutes including about 3 minutes waiting for the machine lock) chose exactly the hand-tuned `m5-pro`
+settings. Medians in tok/s, 2,056- and 6,311-token prompts, 128-token greedy decode; the baseline and
+the runner-up were each measured in two separate launches:
+
+| Configuration | Prefill 2K | Prefill 6K | Decode | Score | |
+|---|---|---|---|---|---|
+| `m5-pro` (baseline) | 406 | 373 | 26.6 | 1.000 | chosen |
+| two-step off | 389 | 372 | 26.3 | 0.983 | within noise |
+| ANE 7 tiles | 345 | 364 | 26.8 | 0.938 | |
+| ANE 3 tiles | 368 | 330 | 26.5 | 0.915 | |
+| AMX 3072 / o_proj 2560 / two-step 3072 | 331 | 328 | 25.5 | 0.872 | |
+| tensor ops off | 186 | 165 | 21.0 | 0.518 | rejected by the decode guard |
+
+This agrees with the manual sweeps above: AMX slices only slow the M5 down, two-step on and off are
+about the same, and 5 ANE tiles is at least as good as its neighbours. A second quick run an hour
+later, with the machine busier (other jobs between launches), measured everything about 10% lower
+(baseline 362 / 331 / 25.8) and again chose the `m5-pro` settings; two-step off (1.008) and 7 ANE
+tiles (0.986) were again within noise of the baseline.
+
+A quick Qwen4 calibration (7 launches; about 36 s each, plus waiting for the lock) also kept the
+`m5-pro` settings:
+
+| Configuration | Prefill 2K | Prefill 6K | Decode | Score | |
+|---|---|---|---|---|---|
+| `m5-pro` (ANE on, AMX on, MTP K=3) | 801 | 683 | 112 | 1.000 | chosen |
+| AMX off | 831 | 707 | 113 | 1.029 | within the 5% margin, so the simpler baseline is kept |
+| MTP K=4 | 786 | 672 | 108 | 0.979 | |
+| MTP K=2 | 769 | 692 | 110 | 0.988 | rejected: greedy output differs from token 7 |
+| ANE off | 674 | 576 | 103 | 0.858 | |
+
+**Limits.** The calibrator tunes the daemon path (HUD and OpenAI server). The CLI's one-step
+B=512 prefill uses the same ANE tile count and tensor-op setting, but its AMX split
+(`MUSE_AMX_FFN_DIM`, `MUSE_AMX_OPROJ_DIM`) is only probed through the daemon's sub-1024 chunks.
+`MUSE_FABRIC_MIN_B` and the telemetry peaks are not swept. The first launch with a new ANE tile count
+compiles that tile's ANE models (cached afterwards), which only makes that launch's load slower.
+
+### By hand
+
 1. Run with a forced base profile and override knobs one at a time, for example
    `FRANKENSTEIN_MUSE_ANE_FFN_TILES=5 FRANKENSTEIN_MUSE_AMX_FFN_DIM=0 ./run.sh --headless --model muse -- --prompt-file p.tok --max-tokens 1 --chunk-size 512 --test-parity`.
    Compare the steady `[Prof] chunk ... B=512` lines, and check that `PARITY_LM_TOP5` stays close.
-2. Add a block to `builtinProfiles()` in `engines/common/hw_profile.h`. Its `name` must be the chip
-   slug (lower-case, spaces to `-`, without "Apple", e.g. `m4-max`), and `gpuCoresHint` must be the
-   GPU core count.
+   `scripts/bench.py --set KNOB=VALUE` does the daemon-mode equivalent.
+2. To ship it, add a block to `builtinProfiles()` in `engines/common/hw_profile.h`. Its `name` must
+   be the chip slug (lower-case, spaces to `-`, without "Apple", e.g. `m4-max`), and `gpuCoresHint`
+   must be the GPU core count. The knob values of a calibrated profile file can be copied
+   straight across.
 3. Changing the number of ANE tiles makes the first run compile new ANE models; they are cached after
    that.

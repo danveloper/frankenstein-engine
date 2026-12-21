@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1247,6 +1248,7 @@ static inline int64_t floor_mod(int64_t a, int64_t m) {
 
 class Qwen4MetalEngine {
 public:
+    static constexpr uint32_t MAX_CONTEXT_TOKENS = 1048576u;
     static constexpr uint32_t NUM_LAYERS = 40;
     static constexpr uint32_t HIDDEN     = 2048;
     static constexpr uint32_t HC_COUNT   = 4;
@@ -1514,7 +1516,7 @@ public:
         useAne = enableAne;
         useRtQsa = enableRtQsa;
         useRtIndexer = enableRtIndexer;
-        maxSeq    = std::max<uint32_t>(4096u, std::min<uint32_t>(1048576u, ((reqMaxCtx + 3u) / 4u) * 4u));
+        maxSeq    = std::max<uint32_t>(4096u, std::min<uint32_t>(MAX_CONTEXT_TOKENS, ((reqMaxCtx + 3u) / 4u) * 4u));
         maxGroups = maxSeq / 4u;
         kvQuant   = std::min<uint32_t>(2u, reqKvQuant);
         chunkSize = std::max<uint32_t>(32u, std::min<uint32_t>(2048u, reqChunkSize));
@@ -8608,6 +8610,11 @@ public:
         sl.dnBaseSlot        = 0; dnBaseSlot = 0;
         sl.dnReplayKeep      = 0; dnReplayKeep = 0;
         sl.pos               = sp.pos;
+        // Snapshots share the slot's attention KV. Prefill after a rewind can
+        // overwrite later positions even if the new request is cancelled.
+        for (auto &snapshot : sl.snaps) {
+            if (snapshot.pos > sl.pos) snapshot.hasSnap = false;
+        }
         sl.mtpPos            = sp.mtpPos;
         sl.tokens            = sp.tokens;
         sl.ngramHist0        = sp.ngH0;  ngramHist0  = sp.ngH0;
@@ -10311,7 +10318,7 @@ public:
     }
 
     // Verification test: Prefix Cache Exactness + Concurrent 2-Slot Fused Decode Parity!
-    void testMultiSlotParity() {
+    bool testMultiSlotParity() {
         initDaemonSlots(2);
         const uint32_t baseA[32] = { 248045, 872, 198, 840, 20772, 304, 2797, 7716, 1246, 6512, 13448, 4944, 72579, 975, 13, 248046,
                                      198, 248045, 77091, 198, 248068, 271, 248069, 271, 45882, 4944, 72579, 525, 6188, 311, 2506, 279 };
@@ -10518,6 +10525,43 @@ public:
                       << " -> " << (refLongTok == slicedTok ? "EXACT" : "DIFF") << "\n";
             abortActivePrefillChunkForSlot(-1);
         }
+
+        // 6. Rewind to a shared prefix, overwrite the original suffix, and cancel
+        // before a new pre-decode snapshot can replace the old one.
+        bindSlot(1); resetState();
+        s1.tokens.clear(); s1.pos = 0;
+        s1.needMtpBridge = false; s1.hasMtpBridgeToken = false;
+        s1.pendingPrompt.assign(pFull.begin(), pFull.begin() + 32);
+        s1.prefillOffset = 0;
+        prefillSlotStep(1, 128u, wMs, gMs, done);
+        saveSlotSnapshot(1, 0);
+
+        s1.pendingPrompt.assign(pFull.begin() + 32, pFull.end());
+        s1.prefillOffset = 0;
+        prefillSlotStep(1, 128u, wMs, gMs, done);
+        saveSlotSnapshot(1, 1);
+        const bool savedFullPrompt = s1.snaps[1].hasSnap && s1.snaps[1].pos == pFull.size();
+        const uint32_t expectedRetry = s1.nextTok;
+
+        restoreSlotSnapshot(1, 0);
+        s1.pendingPrompt.assign(256, baseA[7]);
+        s1.prefillOffset = 0;
+        prefillSlotStep(1, 128u, wMs, gMs, done);
+        const bool overwroteSuffix = s1.pos == pFull.size() && s1.tokens != pFull;
+        prefillSlotStep(1, 128u, wMs, gMs, done, 10u);
+        abortActivePrefillChunkForSlot(1);
+
+        const bool safeRetry = savedFullPrompt && overwroteSuffix &&
+                               s1.snaps[0].hasSnap && !s1.snaps[1].hasSnap;
+        if (safeRetry) {
+            restoreSlotSnapshot(1, 0);
+            s1.pendingPrompt.assign(pFull.begin() + 32, pFull.end());
+            s1.prefillOffset = 0;
+            prefillSlotStep(1, 128u, wMs, gMs, done);
+        }
+        const bool retryMatches = safeRetry && s1.nextTok == expectedRetry;
+        std::cerr << "  [DIVERGENT PREFILL CANCEL SNAPSHOT VALIDITY] " << (retryMatches ? "PASS" : "FAIL") << "\n";
+        return retryMatches;
     }
 
     // Speculative decode: fixed widths and adaptive policies versus direct B=1 greedy decode.
@@ -11983,6 +12027,7 @@ int main(int argc, char **argv) {
         bool mtpKGiven = false;
         bool frankensteinFlag = false;
         std::string hwProfileName;
+        bool printHwProfile = false;
         uint32_t reqMaxCtx = 0;
         uint32_t reqChunkSize = 256;
         int reqKvQuant = -1; // -1 = auto
@@ -12013,6 +12058,7 @@ int main(int argc, char **argv) {
             else if (a == "--dump-vis-out" && i + 1 < argc) dumpVisOutPath = argv[++i];
             else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
+            else if (a == "--print-hw-profile") printHwProfile = true;
             else if (a == "--daemon") { daemonFlag = true; }
             else if (a == "--test-batch") testBatch = true;
             else if (a == "--test-chunk-parity") testChunk = true;
@@ -12023,7 +12069,16 @@ int main(int argc, char **argv) {
             else if (a == "--no-deferred-dn") useDeferredDnFlag = false;
             else if (a == "--chunk-size" && i + 1 < argc) reqChunkSize = (uint32_t)std::stoul(argv[++i]);
             else if (a == "--mtp-k" && i + 1 < argc) { mtpK = std::max(1u, std::min(6u, (uint32_t)std::stoul(argv[++i]))); mtpKGiven = true; }
-            else if (a == "--max-ctx" && i + 1 < argc) reqMaxCtx = (uint32_t)std::stoul(argv[++i]);
+            else if (a == "--max-ctx") {
+                const char *value = i + 1 < argc ? argv[++i] : "";
+                const char *end = value + std::strlen(value);
+                auto [ptr, ec] = std::from_chars(value, end, reqMaxCtx);
+                if (ec != std::errc{} || ptr != end || reqMaxCtx > Qwen4MetalEngine::MAX_CONTEXT_TOKENS) {
+                    std::cerr << "Invalid --max-ctx: expected a decimal integer between 0 and "
+                              << Qwen4MetalEngine::MAX_CONTEXT_TOKENS << "\n";
+                    return 1;
+                }
+            }
             else if (a == "--kv-quant" && i + 1 < argc) {
                 std::string q = argv[++i];
                 if (q == "fp16" || q == "f16") reqKvQuant = 0;
@@ -12064,6 +12119,11 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        if (printHwProfile) {
+            // Resolved hardware profile as key = value lines (no weights loaded). Used by scripts/calibrate.py.
+            frank::printProfile(frank::selectProfile(nil, hwProfileName));
+            return 0;
+        }
         if (promptIds.empty() && imgBinPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
             std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein]\n";
             return 1;
@@ -12079,7 +12139,7 @@ int main(int argc, char **argv) {
             if (reqKvQuant < 0) reqKvQuant = (int)hdr.kvQuant;
         }
         uint32_t neededCtx = (uint32_t)((size_t)ckptSeqLen + promptIds.size() + (size_t)maxNew + 64);
-        if ((benchRt || bench1M || benchGridFlag) && reqMaxCtx < 1048576u) reqMaxCtx = 1048576u;
+        if (benchRt || bench1M || benchGridFlag) reqMaxCtx = Qwen4MetalEngine::MAX_CONTEXT_TOKENS;
         if (reqMaxCtx < neededCtx) reqMaxCtx = std::max<uint32_t>(4096u, ((neededCtx + 1023u) / 1024u) * 1024u);
         if (reqKvQuant < 0) reqKvQuant = (reqMaxCtx > 131072u) ? 2 : (reqMaxCtx > 16384u ? 1 : 0);
         if (useMtp && temp > 0.0f) {
@@ -12109,7 +12169,7 @@ int main(int argc, char **argv) {
         if (daemonFlag) { eng.runDaemon(mtpK); return 0; }
         if (testBatch) { eng.testBatchParity(); return 0; }
         if (testChunk) { eng.testChunkParity(); return 0; }
-        if (testMultiSlot) { eng.testMultiSlotParity(); return 0; }
+        if (testMultiSlot) return eng.testMultiSlotParity() ? 0 : 1;
         if (benchMtpKFlag) { eng.benchMtpK(promptIds, maxNew); return 0; }
         if (benchRt)   { eng.benchRtIndexer();  return 0; }
         if (bench1M)       { eng.bench1MDecode(saveCtxPath, (uint32_t)std::max(16, maxNew), mtpK); return 0; }

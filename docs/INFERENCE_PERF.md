@@ -194,3 +194,17 @@ The Qwen4 launcher response grew from 4,339 to 5,572 generated tokens. The gener
 launchers passed 21/24 cases with upstream and 23/24 with the PR on both Bash 3.2 and 5.3.
 Both Qwen4 launchers accepted an overflowing context length. The two Muse launchers
 passed 24/24 on both Bash versions.
+
+## Review retest on upstream `2d8b215`
+
+The Qwen4 multislot check now covers a divergent prefill that overwrites the original
+suffix and is cancelled before saving a replacement snapshot. The check failed before
+invalidating the newer checkpoint on rewind. With invalidation, the retry rebuilt the
+suffix from the earlier snapshot and matched the original first token. The existing
+exact-repeat fixture still reused all 5,796 tokens and matched all 96 generated tokens.
+
+Muse restored all 4,645 cached tokens on both builds. On this newer upstream, the
+32-token continuation after restart differed from the live continuation at the fifth
+token on both builds. The live and restored sequences were identical across builds,
+and the synchronous upstream writer and background writer produced byte-identical
+175,127,196-byte snapshots for the same prompt.
