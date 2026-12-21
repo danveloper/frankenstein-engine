@@ -70,6 +70,7 @@ The Muse daemon's `READY` packet and the HUD's `GET /health` also report `hw_chi
 | Muse GEMV-style tensor-op GEMMs for decode (B ≤ 16, needs tensor ops; replaces split-K where it applies) | off | **on** | `MUSE_B16_COOP` |
 | Muse Metal 4 tensor-op prefill attention | off | **on** | `MUSE_TENSOR_ATTN` |
 | Muse line-coalesced bf16 GEMM for the DFlash-2 draft projections (B ≤ 16) | off | **on** | `MUSE_WIDE_BF16` |
+| Muse daemon: fused multi-slot speculation with 2–4 decoding requests ([Muse concurrency](#muse-concurrency)) | off | **on** | `MUSE_FUSED_SPEC` |
 | Nemotron line-coalesced 8-bit dense GEMVs for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_GEMV` |
 | Nemotron line-coalesced 4-bit routed-expert kernels for decode/verify (B ≤ 8) | off | **on** | `NEM_WIDE_MOE` |
 | Nemotron line-coalesced 8-bit GEMVs also for M ≥ 8192 at B = 6–8 (needs `NEM_WIDE_GEMV`; bit-identical with this Metal compiler, otherwise within a tolerance) | off | **on** | `NEM_WIDE_LARGE_B` |
@@ -85,7 +86,8 @@ FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
 gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
-Derived (untuned) profiles keep the Nemotron knobs, `QWEN_ALU_GEMV` and `MUSE_WIDE_BF16` off.
+Derived (untuned) profiles keep the Nemotron knobs, `QWEN_ALU_GEMV`, `MUSE_WIDE_BF16` and
+`MUSE_FUSED_SPEC` off.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
@@ -664,6 +666,161 @@ the drafter's bf16 projections, now 3.3× faster, which takes 2.6 ms (19%) off t
 2–3% off a CLI step. What remains in a step is the B=16 verify (80 ms of 94), at 170–200 GB/s per
 section.
 
+## Muse concurrency
+
+The Muse daemon serves up to 4 requests at once (slots). This section is about decoding while 2–4
+of them are generating.
+
+### How the daemon scheduled before
+
+Each loop iteration first runs at most one prefill chunk, then one decode round:
+
+- **One decoding slot:** a full DFlash-2 step. The drafter proposes a 16-token block (or the
+  prompt-suffix copy drafter proposes a run), one B = 16 target pass verifies it, and the accepted
+  rows are injected into the drafter's context. On the M5 Pro this takes about 93 ms (draft 11.4,
+  verify 80, inject 1) and emits 4–5 tokens on the coding prompt.
+- **Two or more decoding slots:** speculation was dropped. One plain pass took one row per slot,
+  so B = N, and each slot got one token per pass. That pass costs 59 ms at B = 1 and about 70 ms at
+  B = 2.
+
+So a second request cut aggregate throughput from 48 to 27 tok/s. Each request ran at 14 tok/s,
+less than a third of its solo speed. Four requests only got back to 53 tok/s aggregate.
+
+### Fused multi-slot speculation (`MUSE_FUSED_SPEC`)
+
+A B ≤ 16 verify pass costs almost the same whatever B is: the coop GEMMs read every weight once
+per pass. The 16 rows can therefore be shared between slots instead of being spent on one slot's
+16-token block. With 2–4 decoding slots, one fused step does the following:
+
+1. **Choose a route per slot.** Each slot gets a block of 16 / N rows (2 × 8, 3 × 5, 4 × 4). It
+   uses copy drafting (the same rule and `AdaptiveK` estimate as the solo step) or DFlash-2 drafts.
+   A slot with no drafts left (its last token) takes one row.
+2. **One drafter pass for all DFlash-2 slots.** `dflash2ProposeBlocks` runs the 5 drafter layers
+   over N blocks of anchor + masks, each attending to its own slot's drafter KV. The lattice walk
+   then runs per block on AMX.
+3. **One target pass for all slots.** The rows are contiguous per-slot segments. GEMMs, norms, RoPE
+   and the KV writes run once over all rows. Attention runs once per segment, at that slot's positions and
+   split count, with the kernel a pass of that many rows would use (tiled from 8 rows).
+4. **Accept and commit per slot.** The same `verifyDFlashBlock` / copy-verify code runs on each
+   segment's logits (greedy, or exact rejection sampling for temp > 0). Then one drafter-context
+   injection covers all rows. Rejected rows sit past each slot's new head and are overwritten
+   before they are read.
+
+A fused step takes 95–99 ms for about 15.5 rows. It emits 7–9 tokens on the coding prompt (2–4
+requests), against 4–5 for a solo step. While a prefill is pending, the daemon runs 4 fused steps
+between prefill chunks (the dense path ran 6 passes). A single decoding slot still takes the solo
+step, and more than 4 would fall back to dense passes; the default slot count is 4. Memory doesn't
+change: the drafter KV and per-slot state were already allocated for every slot.
+
+Measured on M5 Pro (64 GB, `m5-pro` profile): N simultaneous greedy daemon requests, each a
+256-token answer to a variant of the `bench.py` coding prompt. The variants differ in one system
+token, so there are no prefix-cache hits. Aggregate tok/s is counted while all N decode. Two
+interleaved runs per build, upstream `6e0edb8` against this change:
+
+| Requests | Upstream aggregate (per request) | Fused aggregate (per request) |
+|---|---|---|
+| 1 | 48.3, 48.4 | 48.0, 48.0 |
+| 2 | 27.3, 27.1 (14.0–14.3) | **80.2, 80.1** (38.5–41.1) |
+| 3 | 40.5, 39.3 (12.7–13.8) | **90.0, 90.4** (28.2–33.3) |
+| 4 | 53.0, 52.3 (12.3–13.5) | **104.8, 105.6** (24.1–29.7) |
+| Footprint | 15.9 GB | 15.9 GB |
+
+Re-measured after the review fixes (upstream attention-kernel threshold, prefix-cache margin), two
+rounds: 48.2–50.2 / 68.6–80.3 / 87.4–94.4 / 105.9–112.7 tok/s at 1 / 2 / 3 / 4 requests.
+Single-request `bench.py` gave 40.3 upstream against 40.4, with prefill unchanged.
+
+On a low-acceptance prompt (a 191-token request for a surreal short story, 10% of solo drafts
+accepted), two runs each:
+
+| Requests | Upstream | Fused |
+|---|---|---|
+| 1 | 25.5, 24.2 | 25.5, 24.6 |
+| 2 | 27.3, 26.4 | **54.9, 54.7** |
+| 3 | 40.0, 39.2 | **71.5, 71.3** |
+| 4 | 52.5, 51.8 | **76.1, 75.7** |
+
+Fused steps beat dense passes on both prompts at every N from 2 to 4. A fused step that accepts
+nothing still emits one token per slot, just like a dense pass, so there is no prompt where dense
+wins and no gating rule.
+
+Other designs that were measured and not kept (coding prompt):
+
+| Variant | 2 requests | 3 requests | 4 requests |
+|---|---|---|---|
+| Fused, 16 / N rows per slot (kept) | 80.1–80.3 | 90.0–90.5 | 104.8–106.0 |
+| Fused, 6 rows per slot (12-row pass) | 70.6, 70.6 | | |
+| Fused, 4 rows per slot | 60.8 | 82.9, 83.1 | (= kept) |
+| Round-robin: one solo DFlash-2 step per slot in turn | 38.4 | 40.2 | 38.4 |
+
+Fewer rows don't make the pass meaningfully cheaper, so they only cost accepted tokens.
+Round-robin keeps each slot's full 16-token block but pays for a whole 93 ms step per slot.
+
+Single request and prefill (`bench.py --decode-tokens 256`, 2 prompts × 2 reps per daemon,
+interleaved upstream / fused / upstream / fused): decode 48.3, 49.4 against 49.5, 48.2 tok/s.
+Prefill 2K medians 449, 468 against 469, 458; 6K 440, 461 against 463, 449. These differences are
+run-to-run spread, since neither path changed.
+
+### Output under concurrency
+
+Attention keeps upstream's kernel choice: the tiled GQA-16 kernels from 8 rows, the per-token
+kernels below. So a single request decodes exactly as on upstream. On the four coding-prompt
+variants, the solo token streams are identical to the upstream build.
+
+A slot's rows are verified in a 16-row pass when it decodes alone, but in a 4–8-row segment when
+fused. That can change the attention kernel, and with it the last bits of the logits, so a greedy
+stream can fork from its solo run at a near-tie. Upstream's dense multi-slot decode already
+behaves like this (it runs every slot as one row of a batched pass). Fresh daemon per phase, same
+four prompt variants, 256 tokens, first token that differs from the solo run:
+
+| Requests | Upstream | This change |
+|---|---|---|
+| 2 | 121, — | —, — |
+| 4 | 121, —, 127, — | 241, —, 127, — |
+
+An earlier version forced the tiled kernels for every pass of 2 or more rows, solo included, and
+matched solo output on short prompts. It was dropped:
+- It changed single-request output on `m5-pro`.
+- Past 8K tokens it sent short solo copy-draft passes through Quest sparse attention instead of
+  exact split-KV.
+- It could not hold the guarantee past about 2K tokens anyway. A tiled row's result depends on
+  its pair partner and on the split boundaries, and both move with the step's anchor. On a
+  4,000-token prompt, A alone and A beside another request first differed at token 48.
+  `FRANKENSTEIN_MUSE_TILED_MIN_B=2` reproduces it.
+
+Past 8K tokens, Muse isn't run-to-run reproducible even on upstream. Two upstream runs of a
+9,000-token prompt first differed at tokens 124–238, so solo streams at that length can't be
+compared between builds.
+
+Checked with the daemon protocol:
+- A cancel after 40 tokens while two others continue.
+- Staggered arrival: a request every 30 tokens, the last a 2K-token prompt that prefills while
+  three slots decode.
+- An early finish: a 32-token request beside two 256-token ones.
+- Temp 0.8 with 3 requests: coherent, distinct streams.
+
+All of these finished correctly.
+
+The prefix-cache "live head" check also keeps a block-size margin now. A speculative step writes up
+to 16 rows past the head, rejected drafts included, and those overwrite the sliding-window ring
+entries just behind the reusable window. Solo steps always did this to the target ring. Fused
+steps now also write every row into the drafter's ring.
+
+### Knobs and debug switches
+
+| Variable | Effect |
+|---|---|
+| `FRANKENSTEIN_MUSE_FUSED_SPEC=0/1` | profile knob: dense passes (upstream) or fused speculation with 2–4 decoding slots |
+| `FRANKENSTEIN_MUSE_FUSED_BLOCK=n` | debug: cap the rows per slot in a fused step at n (default 16 / N) |
+| `FRANKENSTEIN_MUSE_TILED_MIN_B=n` | debug: smallest pass or segment that uses the tiled attention kernels (default 8, as upstream) |
+| `FRANKENSTEIN_MUSE_ROUTE_TRACE=1` | debug: one stderr line per decode step and slot (route, K, accepted, rows) |
+
+With `FRANKENSTEIN_DECODE_PROFILE=1` the daemon logs `[Muse Fused] N steps: rows, tok emitted,
+ms per step` every 64 fused steps.
+
+`m5-pro` turns the knob on. `m3-max` keeps the dense passes: its B = 16 verify uses different
+GEMM kernels and was not measured here. To try it there, set `FRANKENSTEIN_MUSE_FUSED_SPEC=1` and
+compare aggregate throughput with 2–4 concurrent requests.
+
 ## Nemotron decode: where a speculative step goes
 
 Nemotron Cascade-3 (52 layers: 23 Mamba-2, 23 MoE with 128 experts and top-6, 6 attention) decodes
@@ -1140,10 +1297,78 @@ between runs (2.74 against 2.97 in that pair). Prefill does not use these kernel
   knob off, knob on, profiler levels 1 and 2, and `--hw-profile m3-max` on both builds (whose plan
   line reads stock kernels).
 - `--test-multislot`: every parity line EXACT, knob on and off.
-- 2,055-token prompt: the CLI output is not deterministic run to run, already on the upstream build
-  (cause not investigated): 3 of 4 upstream runs gave one stream, one diverged at token 57; knob off
-  gave that stream in 2 of 2 runs and knob on in 3 of 4 (the fourth also diverged at token 57). With
-  `FRANKENSTEIN_QWEN_ANE=0` two upstream runs already differ from each other.
+- 2,055-token prompt: the CLI output was not deterministic run to run, already on the upstream build:
+  3 of 4 upstream runs gave one stream, one diverged at token 57; knob off gave that stream in 2 of 2
+  runs and knob on in 3 of 4 (the fourth also diverged at token 57). With `FRANKENSTEIN_QWEN_ANE=0` two
+  upstream runs already differed from each other. The cause was the QSA Top-512 selection, fixed since
+  (next section).
+
+### Determinism past 2,048 tokens
+
+Up to 2,048 tokens every QSA layer and the MTP head attend densely. Past that (more than 512 complete
+4-token groups) each query attends to 512 groups chosen by the indexer: score every group, build a
+2,048-bin histogram of the scores' top 12 bits, find the threshold bin, then collect the groups above
+it plus as many threshold-bin groups as fit. The collect kernels took their output slots from
+`atomic_fetch_add`, so
+
+- the slot order depended on GPU scheduling, and `k_qsa_attend_sparse_*` accumulates in slot order, so
+  the attention output was rounded differently each run;
+- when the threshold bin held more groups than free slots (common: a bin spans 12.5% of the score),
+  which tied groups got in depended on scheduling too.
+
+This was scheduling-order nondeterminism, not a race: no kernel read data before its producer had
+finished, and every run attended to a valid Top-512 by the indexer's own criterion, just not always
+the same one. In the CLI (2,055-token prompt, K = 3, 256 tokens, upstream 6980030) the last prefill
+logits hashed differently in each of 6 runs, the top-2 gaps of the first verify step varied by up to
+0.15, and the streams split where the margin was small: an MTP draft flip at step 16 changes the verify
+batch alignment from there on (the logits of a position move by ~0.002 with its slot in the B = 4
+batch), and the target flipped at token 57 on a top-2 gap of 0.08. 6 runs gave 3 token streams and
+2 acceptance counts; on a 5,565-token prompt, 6 runs gave 5 streams.
+
+Deterministic kernels now replace the collect at every dispatch site (decode, verify, MTP draft,
+chunked prefill, multi-slot daemon paths, the benchmarks). The selection is now the groups above the
+threshold bin plus the lowest-index threshold-bin groups, in ascending group order. Each 256-group
+block finds its output slots from the strict / tie counts of the blocks before it plus a threadgroup
+scan of its own groups. Up to 32 blocks (8,192 groups, ~32K tokens), `k_qsa_idx_top512_select{,_sb}`
+does this in the same single dispatch the collect used, with each block recounting the scores before
+it. Past that, `k_qsa_idx_top512_count` first stores the per-block counts in the histogram region
+(dead once the threshold is known), and `k_qsa_idx_top512_scatter{,_sb}` follows after a barrier. With
+the two-pass path forced at 2K and 5.5K, the token streams and acceptance were the same; on a
+33,645-token prompt (two-pass for real) two runs were identical.
+
+| Run (CLI, greedy, MTP K = 3, 256 tokens) | Before | After |
+|---|---|---|
+| 2,055-token prompt, 6 runs: token streams / acceptance counts / prefill logit hashes | 3 / 2 / 6 | 1 / 1 / 1 |
+| same, without the logit trace: runs / token streams | 20 / 6 | 12 / 1 |
+| same with `FRANKENSTEIN_QWEN_ANE=0`: runs / token streams | 2 / 2 | 4 / 1 |
+| 5,565-token prompt: runs / token streams | 6 / 5 | 9 / 1 |
+| 1,700-token prompt (dense only) | 1 stream | same stream, same logit hashes per step |
+
+Cost, measured on runs interleaved with upstream under one lock (the GPU was shared with another
+agent's runs, so single figures move by about ±0.5%):
+
+| Measure | Upstream | Deterministic |
+|---|---|---|
+| CLI verify ms per step, 2,055-token prompt (6 + 6 runs) | 18.58 (18.46–18.61) | 18.69 (18.66–18.72), +0.6% |
+| CLI verify ms per step, 5,565-token prompt (3 + 3 runs) | 18.63 | 18.54, −0.5% |
+| CLI MTP draft ms per step, both prompts | 2.81–2.86 | 2.82–2.83 |
+| CLI prefill, 2,055 / 5,565 tokens, tok/s | 602–603 / 573 | 603 / 574 |
+| `bench.py` prefill 2K / 6K, tok/s (9 reps each) | 889 / 809 | 892 / 810 |
+
+A first version always ran the count pass, which meant one more dispatch and barrier per selection:
++0.18 ms per verify step at 2K (+1.0%). That is why there is a single-pass variant up to 32K tokens.
+`bench.py`'s decode figure uses a 60-token prompt and never reaches the sparse path (154.4 vs 155.5
+tok/s, noise).
+
+Still not bit-reproducible run to run:
+
+- The daemon's adaptive controller picks the route and K from measured step times. The token stream
+  depends on the draft acceptance pattern (above), so a different choice can change greedy output.
+- `--rt-indexer` past 8,192 tokens: `k_qsa_rt_trace_cands` and `k_qsa_rt_top512_collect` still hand out
+  slots atomically.
+- `FRANKENSTEIN_QWEN_ANE=0` and `--no-draft-shortlist` are each reproducible, but give a different
+  stream from the default (different shared-expert numerics; different drafts, so different batch
+  alignment).
 
 ## End-to-end results (M5 Pro, 64 GB)
 
