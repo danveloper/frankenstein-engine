@@ -36,6 +36,7 @@
 #include <deque>
 #include <functional>
 #include "../common/hw_profile.h"
+#include "ple_ssd.h"
 #include "../common/prompt_reflex.h"
 
 // ============================================================================
@@ -1139,21 +1140,34 @@ static bool parseSafetensorsHeader(const std::string &path,
         return false;
     }
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0 || st.st_size < 8) {
+        close(fd);
+        return false;
+    }
     outShard.fd = fd;
     outShard.fileSize = (size_t)st.st_size;
 
     uint64_t hdrLen = 0;
-    if (pread(fd, &hdrLen, 8, 0) != 8) return false;
+    if (preadFull(fd, &hdrLen, 8, 0) || hdrLen > outShard.fileSize - 8u) {
+        close(fd);
+        outShard.fd = -1;
+        return false;
+    }
     outShard.dataBase = 8 + hdrLen;
 
     std::vector<char> hdrJson(hdrLen);
-    if (pread(fd, hdrJson.data(), hdrLen, 8) != (ssize_t)hdrLen) return false;
+    if (preadFull(fd, hdrJson.data(), hdrLen, 8)) {
+        close(fd);
+        outShard.fd = -1;
+        return false;
+    }
 
     NSData *jdata = [NSData dataWithBytesNoCopy:hdrJson.data() length:hdrLen freeWhenDone:NO];
     NSError *err = nil;
     NSDictionary *dict = [NSJSONSerialization JSONObjectWithData:jdata options:0 error:&err];
     if (!dict) {
+        close(fd);
+        outShard.fd = -1;
         std::cerr << "JSON parse error in " << path << ": " << [[err localizedDescription] UTF8String] << "\n";
         return false;
     }
@@ -1203,13 +1217,6 @@ static bool parseSafetensorsHeader(const std::string &path,
         });
     }
     return true;
-}
-
-static inline float bf16_cpu(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
 }
 
 static inline int64_t floor_mod(int64_t a, int64_t m) {
@@ -2113,15 +2120,25 @@ public:
         if (enableNgram && access(ngPath.c_str(), R_OK) == 0) {
             MappedShard sh1;
             std::unordered_map<std::string, TensorRef> ngMap;
-            if (parseSafetensorsHeader(ngPath, 2, sh1, ngMap, dev, false)) {
-                ngramFd = sh1.fd;
-                for (int s = 0; s < 128; s++) {
-                    std::string k = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
-                    ngramShardOff[s] = ngMap.at(k).byteOff;
-                }
-                useNgramSSD = true;
-                std::cout << "Attached 40.96 GB PLE N-gram table directly on SSD (0 B GPU RAM!)\n" << std::flush;
+            if (!parseSafetensorsHeader(ngPath, 2, sh1, ngMap, dev, false)) {
+                std::cerr << "Failed to read PLE N-gram table header: " << ngPath << "\n";
+                return false;
             }
+            for (int s = 0; s < 128; s++) {
+                std::string k = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                auto it = ngMap.find(k);
+                if (it == ngMap.end() || it->second.byteOff > sh1.fileSize ||
+                    it->second.byteSize != NGRAM_SHARD_ROWS * 256ULL ||
+                    it->second.byteSize > sh1.fileSize - it->second.byteOff) {
+                    std::cerr << "Invalid or truncated PLE N-gram table shard: " << k << "\n";
+                    close(sh1.fd);
+                    return false;
+                }
+                ngramShardOff[s] = it->second.byteOff;
+            }
+            ngramFd = sh1.fd;
+            useNgramSSD = true;
+            std::cout << "Attached 40.96 GB PLE N-gram table directly on SSD (0 B GPU RAM!)\n" << std::flush;
         } else {
             std::cout << "NOTE: Running WITHOUT 40.96 GB N-gram table (model-00001 not present or --no-ngram)\n" << std::flush;
         }
@@ -2930,10 +2947,7 @@ public:
             uint64_t foff = it.foff;
             uint32_t doff = it.dstOff;
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + doff;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + doff);
             });
         }
     }
@@ -2980,10 +2994,7 @@ public:
         for (int h = 0; h < 16; h++) {
             uint64_t foff = fileOffs[h];
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + h * 128;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + h * 128);
             });
         }
     }
@@ -6001,12 +6012,9 @@ public:
         dispatch_group_async(chPleGroup[slot], chPleWorker, ^{
             // 16 parallel NVMe SSD reader workers (16 * T random 256B preads overlapped behind GPU!)
             dispatch_apply(16, parQ, ^(size_t h) {
-                uint16_t raw[128];
                 for (uint32_t b = 0; b < T; b++) {
                     uint64_t foff = (*offs)[(size_t)b * 16 + h];
-                    pread(fd, raw, 256, (off_t)foff);
-                    float *out = dstEmb + (size_t)b * 2048 + h * 128;
-                    for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                    readPleRow(fd, foff, dstEmb + (size_t)b * 2048 + h * 128);
                 }
             });
             // Fabric #3: 2x CPU AMX cblas_sgemm (2.87 TFLOPS FP32!) right after SSD reads complete!
@@ -10056,10 +10064,7 @@ public:
             uint64_t foff = it.foff;
             uint32_t doff = it.dstOff;
             dispatch_group_async(ssdGroup, ssdQueue, ^{
-                uint16_t raw[128];
-                pread(fd, raw, 256, (off_t)foff);
-                float *out = dstFloat + doff;
-                for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                readPleRow(fd, foff, dstFloat + doff);
             });
         }
     }
@@ -10914,10 +10919,7 @@ public:
             for (const auto &it : items) {
                 uint64_t foff = it.foff; uint32_t doff = it.dstOff;
                 dispatch_group_async(ssdGroup, ssdQueue, ^{
-                    uint16_t raw[128];
-                    pread(fd, raw, 256, (off_t)foff);
-                    float *out = dstFloat + doff;
-                    for (int i = 0; i < 128; i++) out[i] = bf16_cpu(raw[i]);
+                    readPleRow(fd, foff, dstFloat + doff);
                 });
             }
         }
