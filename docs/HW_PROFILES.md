@@ -787,9 +787,13 @@ matched solo output on short prompts. It was dropped:
   4,000-token prompt, A alone and A beside another request first differed at token 48.
   `FRANKENSTEIN_MUSE_TILED_MIN_B=2` reproduces it.
 
-Past 8K tokens, Muse isn't run-to-run reproducible even on upstream. Two upstream runs of a
-9,000-token prompt first differed at tokens 124–238, so solo streams at that length can't be
-compared between builds.
+Past 8K tokens, Muse isn't fully run-to-run reproducible. Two upstream runs of a 9,000-token prompt
+first differed at tokens 124–238, on all four variants. There were two causes:
+- `k_muse_global_block_select` filled the last of its 92 block slots from the blocks tied at the score
+  cutoff in the order GPU threads arrived. It now takes the lowest-numbered ones.
+- The adaptive controller picks the copy-draft length from measured step times. This remains. In a
+  traced pair of runs after the fix, two of the four streams were identical, and in the first that
+  was not, the draft length changed (15 against 13 tokens) before any token did.
 
 Checked with the daemon protocol:
 - A cancel after 40 tokens while two others continue.
@@ -820,6 +824,42 @@ ms per step` every 64 fused steps.
 `m5-pro` turns the knob on. `m3-max` keeps the dense passes: its B = 16 verify uses different
 GEMM kernels and was not measured here. To try it there, set `FRANKENSTEIN_MUSE_FUSED_SPEC=1` and
 compare aggregate throughput with 2–4 concurrent requests.
+
+## Shared system prompts across requests
+
+Agents of one client usually send the same system prompt (instructions and tool definitions) with
+different tasks. The daemons keep the state at the end of that prompt and start other requests from it.
+
+- **Qwen4** could only reuse the whole saved state of an idle slot, so a second agent prefilled the
+  system prompt again. It now keeps up to two system-prompt snapshots of 512 to 32,768 tokens
+  (recurrent state plus a copy of the KV rows and QSA index), and can also copy a snapshot of a slot
+  that is still busy. `FRANKENSTEIN_QWEN_SHARED_PREFIX=0` turns the reuse off.
+- **Muse and Nemotron** already had one snapshot each, of up to 16,384 tokens.
+- **All three:** agents started together were admitted before the first of them had captured the
+  snapshot, and each prefilled everything. Queued requests now pick it up as soon as it exists.
+
+Time to first token on M5 Pro, one run each, upstream `e2dac70` against this change. System prompt
+plus a one-line task, fresh daemon:
+
+| Case | Engine | Prompt | Before | After |
+|---|---|---|---|---|
+| Second agent, after the first finished | Qwen4 | 8,014 | 10.03 s | **0.17 s** |
+| | Qwen4 | 20,342 | 26.26 s | **0.16 s** |
+| Three more at once, slowest | Qwen4 | 8,014 | 30.93 s | **0.70 s** |
+| | Qwen4 | 20,342 | 79.51 s | **0.71 s** |
+| Four at once with nothing cached, slowest | Qwen4 | 8,014 | 41.55 s | **11.02 s** |
+| | Muse | 7,990 | 78.31 s | **18.77 s** |
+| | Nemotron | 7,987 | 45.57 s | **12.05 s** |
+
+The first agent still pays the full prefill. The Qwen4 footprint goes from 26.5 to 26.6 GB with an 8K
+system prompt and to 26.7 GB with a 20K one.
+
+`tests/test_shared_prefix.py` compares requests that start from copied state with cold runs. Qwen4 is
+identical token by token (Q4 and FP16 KV, draft length pinned), including after a cancel during the
+shared prefill and after eviction. On Nemotron a request restored from the snapshot can leave the cold
+stream at a near-tie; upstream's restore does the same at the same token. On Muse the draft length
+depends on measured step times. For those two, the test checks that attaching while queued gives the
+same tokens as restoring at admission.
 
 ## Nemotron decode: where a speculative step goes
 
@@ -1359,6 +1399,20 @@ A first version always ran the count pass, which meant one more dispatch and bar
 +0.18 ms per verify step at 2K (+1.0%). That is why there is a single-pass variant up to 32K tokens.
 `bench.py`'s decode figure uses a 60-token prompt and never reaches the sparse path (154.4 vs 155.5
 tok/s, noise).
+
+The daemon had a second source, in chunked prefill with the ANE on. In a 1,024-token chunk, the first
+128 tokens of each of the 16 busiest experts run on the ANE and the rest on the GPU, which round
+differently. `k_moe_gather_buckets_chunk` filled each expert's bucket in `atomic_fetch_add` order, so
+which tokens went where changed per run. Buckets now hold their tokens in token order. Daemon, fresh
+process per run, `FRANKENSTEIN_QWEN_FORCE_K=3`, up to 256 tokens:
+
+| Prompt | Before, 3 runs | After, 3 runs |
+|---|---|---|
+| 2,001 tokens | 3 streams | 1 stream |
+| 8,007–8,014 tokens | 3 streams (1 prompt) | 1 stream (each of 2 prompts) |
+
+`bench.py` prefill 2K / 6K, two interleaved rounds: 855, 890 / 775, 811 tok/s before and 880, 897 /
+798, 811 after.
 
 Still not bit-reproducible run to run:
 

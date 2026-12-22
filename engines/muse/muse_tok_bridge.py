@@ -295,8 +295,10 @@ def main():
             if op == "encode_chat":
                 msgs, image_srcs = normalize_messages_and_extract_images(req.get("messages", []))
                 tools = req.get("tools") or None
-                re_effort = req.get("reasoning_effort") or "medium"
-                if re_effort in ("off", "minimal"):
+                enable_thinking = req.get("enable_thinking", None)
+                raw_effort = req.get("reasoning_effort", None)
+                re_effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else None
+                if enable_thinking is False or re_effort in ("off", "none", "disabled", "false", "0", "minimal"):
                     re_effort = "low"
                 elif re_effort == "max":
                     re_effort = "xhigh"

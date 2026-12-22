@@ -76,6 +76,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onResetStats: { [weak self] in
                 self?.state.resetStats()
             },
+            onCycleGrit: { [weak self] in
+                guard let self = self else { return }
+                let seedOn = self.state.thinkSeedEnabled
+                let curA = self.state.steerAlpha
+                if !seedOn && curA < 0.05 {
+                    self.bridge.setGritMode(seed: true, alpha: 0.0)
+                } else if curA < 0.05 && self.state.steerReady {
+                    self.bridge.setGritMode(seed: true, alpha: 0.25)
+                } else if curA < 0.35 && self.state.steerReady {
+                    self.bridge.setGritMode(seed: true, alpha: 0.45)
+                } else {
+                    self.bridge.setGritMode(seed: false, alpha: 0.0)
+                }
+            },
             onClose: {
                 NSApp.terminate(nil)
             }

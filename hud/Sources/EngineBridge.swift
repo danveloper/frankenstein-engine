@@ -68,6 +68,10 @@ final class EngineBridge: @unchecked Sendable {
         if let w = ProcessInfo.processInfo.environment["QWEN4_WEIGHTS"], !w.isEmpty { return w }
         return "\(modelsDir)/Qwen4-35B-A3B-MXFP4xFP8"
     }()
+    static let qwenSteerFile: String = {
+        if let s = ProcessInfo.processInfo.environment["FRANKENSTEIN_QWEN4_STEER"], !s.isEmpty { return s }
+        return "\(repoRoot)/configs/qwen4_grit.steer"
+    }()
 
     static let museEngineBin  = "\(buildDir)/muse_engine"
     static let museMetallib   = "\(buildDir)/muse_kernels.metallib"
@@ -123,6 +127,17 @@ final class EngineBridge: @unchecked Sendable {
     private var currentMaxCtx: UInt32 = 262144
     /// Context window the running engine was started with (tokens).
     var maxContext: Int { Int(currentMaxCtx) }
+    private var desiredQwenSteerAlpha: Double? = {
+        if let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_GRIT_ALPHA"], let v = Double(raw) {
+            return v
+        }
+        return nil
+    }()
+    private var qwenThinkSeedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_THINK_SEED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !(raw == "0" || raw == "false" || raw == "off" || raw == "none")
+    }()
 
     // Per-model tokenizer subprocesses (tiny ~60 MB Python bridges)
     private final class TokProcess {
@@ -346,6 +361,8 @@ final class EngineBridge: @unchecked Sendable {
         Task { @MainActor in
             self.state.activeModel = target
             self.state.isReady = false
+            self.state.steerReady = false
+            self.state.steerAlpha = 0.0
             self.state.phase = "BOOT"
             self.state.bootPct = 5
             self.state.bootStage = "HOT-SWAPPING SILICON TO \(target.shortName)..."
@@ -399,6 +416,12 @@ final class EngineBridge: @unchecked Sendable {
         if let tools = tools { req["tools"] = tools }
         if let et = enableThinking { req["enable_thinking"] = et }
         if let re = reasoningEffort { req["reasoning_effort"] = re }
+        if model == .qwen4 {
+            swapLock.lock()
+            let seedOn = qwenThinkSeedEnabled
+            swapLock.unlock()
+            req["think_seed"] = seedOn
+        }
         guard let resp = tokProcess(for: model).rpc(req),
               (resp["ok"] as? Bool) == true,
               let nToks = resp["n_tokens"] as? Int else { return nil }
@@ -450,7 +473,7 @@ final class EngineBridge: @unchecked Sendable {
         switch model {
         case .qwen4:
             p.executableURL = URL(fileURLWithPath: Self.qwenEngineBin)
-            p.arguments = [
+            var qArgs = [
                 "--weights", Self.qwenWeightsDir,
                 "--metallib", Self.qwenMetallib,
                 "--daemon",
@@ -460,6 +483,13 @@ final class EngineBridge: @unchecked Sendable {
                 "--kv-quant", "q4",
                 "--chunk-size", "1024"
             ]
+            if FileManager.default.fileExists(atPath: Self.qwenSteerFile) {
+                qArgs.append(contentsOf: ["--steer", Self.qwenSteerFile])
+                if let a = desiredQwenSteerAlpha {
+                    qArgs.append(contentsOf: ["--steer-alpha", String(format: "%.2f", a)])
+                }
+            }
+            p.arguments = qArgs
         case .muse15:
             p.executableURL = URL(fileURLWithPath: Self.museEngineBin)
             p.arguments = [
@@ -562,6 +592,39 @@ final class EngineBridge: @unchecked Sendable {
         if let fh = engIn {
             try? fh.write(contentsOf: Data("PING\n".utf8))
         }
+    }
+
+    func setSteerAlpha(_ alpha: Double) {
+        let clamped = min(5.0, max(-5.0, alpha))
+        swapLock.lock()
+        desiredQwenSteerAlpha = clamped
+        let isQwen = (currentModel == .qwen4)
+        swapLock.unlock()
+        if isQwen {
+            engLock.lock()
+            if let fh = engIn {
+                let line = String(format: "STEER %.2f\n", clamped)
+                try? fh.write(contentsOf: Data(line.utf8))
+            }
+            engLock.unlock()
+            Task { @MainActor in
+                self.state.steerAlpha = clamped
+            }
+        }
+    }
+
+    func setThinkSeedEnabled(_ enabled: Bool) {
+        swapLock.lock()
+        qwenThinkSeedEnabled = enabled
+        swapLock.unlock()
+        Task { @MainActor in
+            self.state.thinkSeedEnabled = enabled
+        }
+    }
+
+    func setGritMode(seed: Bool, alpha: Double) {
+        setThinkSeedEnabled(seed)
+        setSteerAlpha(alpha)
     }
 
     private func engineStderrLoop(_ fh: FileHandle, proc: Process, model: FrankensteinModel) {
