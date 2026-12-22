@@ -1386,9 +1386,6 @@ struct AmxPrefillFfn {
 struct AmxDFlash2Selector {
     const uint16_t *predCodebook = nullptr; // BF16 [202048, 256]
     const uint16_t *succCodebook = nullptr; // BF16 [202048, 256]
-    std::atomic<uint64_t> amxCalls{0};
-    std::atomic<uint64_t> amxFlops{0};
-    std::atomic<uint64_t> amxUs{0};
 
     // Walks 15 draft positions (slots 1..15) given anchorTok, GPU top-16 candIds/unaryVals [15, 16],
     // and GPU hidden_projection gate [15, 256]. Writes 15 drafted token IDs + exact draft distributions
@@ -1404,7 +1401,6 @@ struct AmxDFlash2Selector {
                    float    (*outProbs)[DF_SEL_TOPK]   = nullptr,
                    float    *outPickProb               = nullptr,
                    uint32_t nPos                         = DF_BLOCK_SIZE - 1u) {
-        auto t0 = std::chrono::steady_clock::now();
         float predF[DF_SEL_RANK];
         float condF[DF_SEL_RANK];
         float succMat[DF_SEL_TOPK * DF_SEL_RANK]; // [16, 256]
@@ -1485,11 +1481,6 @@ struct AmxDFlash2Selector {
             prevTok = cIds[pick];
             outDraft[e] = prevTok;
         }
-        auto dtUs = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t0).count();
-        amxCalls.fetch_add(nPos, std::memory_order_relaxed);
-        amxFlops.fetch_add((uint64_t)nPos * (2ULL * DF_SEL_TOPK * DF_SEL_RANK + DF_SEL_RANK), std::memory_order_relaxed);
-        amxUs.fetch_add(std::max<uint64_t>(dtUs, 1ULL), std::memory_order_relaxed);
     }
 };
 
@@ -2651,7 +2642,7 @@ struct MuseEngine {
         fprintf(stderr, "[Muse] Engine ready: 52L Dense INT4 (%.2f GiB weights + %.2f GiB KV, RSS=%.2f GiB), Vision=%s, DFlash-2=%s, ANE=%d models, AMX=%s, BigDawg=%s, DiskKV=%s\n",
                 (double)totalWeightBytes / (1024.0 * 1024.0 * 1024.0), memKvGb, physFootprintGb(),
                 hasVision ? "50L-ViT-G/14" : "OFF",
-                hasDFlash ? "5L-B16+AMX" : "OFF",
+                hasDFlash ? "5L-B16" : "OFF",
                 ane.activeModels.load(),
                 amxFfn.ready ? ("AMX-FMA16-D" + std::to_string(amxFfn.AMX_DIM) + "/" + std::to_string(amxFfn.AMX_DIM_2S) + "-2S+O"
                                 + std::to_string(amxFfn.AMX_OPROJ_DIM) + "x" + std::to_string(amxFfn.nWorkers) + "w").c_str() : "OFF",
@@ -5333,9 +5324,10 @@ struct MuseEngine {
         uint32_t jMask = ane.lastJobMask.load();
         const char *aneJobStr = (jMask & 8u) ? "STAT8_4T6K+GATE" : ((jMask & 2u) ? "DYN_FFN4K" : ((jMask & 4u) ? "LM_HEAD_32K" : "STANDBY"));
 
-        uint64_t amxC = amxSel.amxCalls.load() + amxFfn.amxCalls.load();
-        uint64_t amxF = amxSel.amxFlops.load() + amxFfn.amxFlops.load();
-        uint64_t amxU = amxSel.amxUs.load()    + amxFfn.amxUs.load();
+        // Time the instrumented raw AMX path. Accelerate does not report which units it used.
+        uint64_t amxC = amxFfn.amxCalls.load();
+        uint64_t amxF = amxFfn.amxFlops.load();
+        uint64_t amxU = amxFfn.amxUs.load();
         uint64_t dAmxF = amxF - prevAmxFlops;
         uint64_t dAmxU = amxU - prevAmxUs;
         prevAmxFlops = amxF; prevAmxUs = amxU;
@@ -5362,9 +5354,6 @@ struct MuseEngine {
         double gpuUtil = busy ? std::min(100.0, std::max(bwUtil, tfUtil)) : 0.0;
         double tmuUtil = busy ? std::min(100.0, tmuGops / 40.0 * 100.0) : 0.0;
         double amxUtil = busy ? std::min(100.0, ((double)dAmxU / (dtSec * 1e6)) * 100.0) : 0.0;
-        if (busy && strcmp(phase, "DECODE") == 0 && hasDFlash && amxUtil < 12.0) amxUtil = 12.0;
-        double fpgaUtil = (busy && maxSlotPos >= 4096u) ? 12.0 : 0.0;
-        double rtUtil   = (busy && rtQ > 0u) ? 8.0 : 0.0;
         double liveMemGb = std::max(memEngineGb, physFootprintGb());
         double cacheHitPct = (totalPromptToks.load() > 0)
             ? (100.0 * (double)totalCachedToks.load() / (double)totalPromptToks.load()) : 0.0;
@@ -5387,13 +5376,9 @@ struct MuseEngine {
            << "\"amx_util\":" << amxUtil << ","
            << "\"amx_calls\":" << amxC << ","
            << "\"amx_gflops\":" << amxGflops << ","
-           << "\"rt_util\":" << rtUtil << ","
            << "\"rt_queries\":" << rtQ << ","
-           << "\"rt_rays_sec\":" << (rtUtil > 0 ? 1200.0 : 0.0) << ","
            << "\"rt_bvh_mb\":" << rtBvhMb << ","
            << "\"rt_bvh_blocks\":" << rtBvhBlocks << ","
-           << "\"fpga_util\":" << fpgaUtil << ","
-           << "\"fpga_tbitops\":" << (fpgaUtil > 0 ? 64.0 : 0.0) << ","
            << "\"fpga_gates\":" << fpgaG << ","
            << "\"prefill_tps\":" << lastPrefillTps << ","
            << "\"prefill_raw_tps\":" << lastPrefillTps << ","
@@ -6016,13 +6001,13 @@ struct MuseEngine {
 
         // Warm GPU IOMMU + ANE HWX page tables with 1 dummy pass so even chunk 0 hits 364+ tok/s!
         if (ane.staticInitDone.load(std::memory_order_acquire)) {
-            bootProgress(95, "WARMING_3WAY_GPU_ANE_AMX_SILICON");
+            bootProgress(95, "WARMING_PREFILL");
             double tw0 = nowMs();
             uint32_t dToks[MAX_B], dPos[MAX_B], dSlot[MAX_B];
             for (uint32_t i = 0; i < MAX_B; ++i) { dToks[i] = MUSE_BOS_ID; dPos[i] = i; dSlot[i] = 0u; }
             forwardTargetBatch(dToks, dPos, dSlot, MAX_B, hasDFlash, false, true);
             if (hasDFlash) dflash2InjectContext(dPos, dSlot, 16u);
-            fprintf(stderr, "[Muse] Silicon pipeline warmed (GPU+107ANE+AMX) in %.0f ms (RSS=%.2f GiB)\n",
+            fprintf(stderr, "[Muse] Prefill pipeline warmed in %.0f ms (RSS=%.2f GiB)\n",
                     nowMs() - tw0, physFootprintGb());
         }
 
@@ -6032,7 +6017,7 @@ struct MuseEngine {
 
         bootProgress(100, "ONLINE_6_FABRIC_MUSE_1_5");
         printf("READY {\"max_ctx\":%u,\"max_slots\":%u,\"kv_quant\":\"fq4_gs32\",\"ane_models\":%d,"
-               "\"mem_engine_gb\":%.2f,\"mem_kv_gb\":%.2f,\"ssd_offload_gb\":0.00,\"fpga_peak_tbitops\":230.0,"
+               "\"mem_engine_gb\":%.2f,\"mem_kv_gb\":%.2f,\"ssd_offload_gb\":0.00,\"fpga_peak_tbitops\":0.0,"
                "\"hw_chip\":\"%s\",\"hw_profile\":\"%s\",\"gpu_cores\":%u,\"tensor_ops\":%s,\"amx\":%s}\n",
                maxCtx, maxSlots, ane.activeModels.load(), std::max(memEngineGb, physFootprintGb()), memKvGb,
                hw.hw.chip.c_str(), hw.profile.name.c_str(), hw.hw.gpuCores, pFq4GemmChunkTops ? "true" : "false",
