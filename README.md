@@ -244,6 +244,16 @@ frankenstein-engine/
 
 ---
 
+## Regression Tests
+
+`./scripts/test.sh` runs the Responses API and launcher tests with Swift and Python, without loading model weights. Set `FRANKENSTEIN_TEST_BASH` to run the launcher tests against a second Bash binary as well.
+
+- `./scripts/test.sh --qwen4-cli` checks CLI validation using a built Qwen4 engine without loading weights.
+- `./scripts/test.sh --muse-restart` also checks token parity after restoring a Muse snapshot.
+- `./scripts/test.sh --shared-prefix qwen4` also checks live prefix reuse. Pass `muse` or `nemotron` to test those engines.
+
+The live tests require the corresponding built engine, model weights, and Python bridge dependencies. The runner respects `FRANKENSTEIN_BUILD_DIR`, `FRANKENSTEIN_MODELS_DIR`, and `FRANKENSTEIN_PYTHON`.
+
 ## Experimental / Low-Level Caveats
 
 - **Private Apple APIs & Undocumented Instructions:** This engine intentionally uses private `AppleNeuralEngine.framework` selectors and undocumented Apple Silicon `AMX_FMA16` inline assembly (`0x00201000` opcode family) for research and maximum bare-metal utilization. Future macOS updates or different Apple Silicon generations may change AMX/ANE behavior — flags like `--no-ane`, `--no-static-ane`, `--no-amx`, and `--no-sparse-attn` are built into the engine binaries for safe fallback and benchmarking.
