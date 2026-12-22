@@ -4717,6 +4717,24 @@ struct NemotronEngine {
                 }
             }
 
+            // Requests admitted before the system prompt they share was captured (agents started together)
+            // pick the snapshot up here instead of prefilling the same tokens again.
+            for (int i = 0; i < (int)slots.size(); ++i) {
+                auto &s = slots[i];
+                const size_t n = sysSnapToks.size();
+                if (!s.active || !s.prefilling || n < 128u || s.prefillDone >= n || n >= s.promptToks.size()) continue;
+                if (!std::equal(sysSnapToks.begin(), sysSnapToks.end(), s.promptToks.begin())) continue;
+                const uint32_t had = s.prefillDone;
+                double ms = restoreSystemSnapshot(i);
+                s.historyToks = sysSnapToks;
+                s.pos = s.prefillDone = s.lastMidCkptPos = (uint32_t)n;
+                s.e3Primed = false;
+                s.e3KvMinPos = (uint32_t)n;
+                s.cachedPromptToks += (uint32_t)n - had;
+                totalCachedToks.fetch_add(n - had);
+                fprintf(stderr, "[Nemotron SysSnap] Slot %d attached to the shared system prompt while queued (%zu toks in %.2f ms)\n", i, n, ms);
+            }
+
             // 2. Interleaved Shortest-Remaining-First Prefill Step (chunk = 256 toks)
             int pfSlot = -1;
             size_t minRem = SIZE_MAX;

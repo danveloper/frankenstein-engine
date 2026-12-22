@@ -11,12 +11,12 @@
           "reasoning": true,
           "thinkingLevelMap": {
             "off": null,
-            "minimal": "low",
+            "minimal": null,
             "low": "low",
             "medium": "medium",
             "high": "high",
             "xhigh": "xhigh",
-            "max": "xhigh"
+            "max": null
           },
           "input": [
             "text",
@@ -47,12 +47,12 @@
           "reasoning": true,
           "thinkingLevelMap": {
             "off": null,
-            "minimal": "low",
+            "minimal": null,
             "low": "low",
             "medium": "medium",
             "high": "high",
             "xhigh": "xhigh",
-            "max": "xhigh"
+            "max": null
           },
           "input": [
             "text",
@@ -119,12 +119,12 @@
           "reasoning": true,
           "thinkingLevelMap": {
             "off": "off",
-            "minimal": "low",
-            "low": "low",
-            "medium": "medium",
+            "minimal": null,
+            "low": null,
+            "medium": null,
             "high": "high",
-            "xhigh": "xhigh",
-            "max": "xhigh"
+            "xhigh": null,
+            "max": null
           },
           "input": [
             "text"

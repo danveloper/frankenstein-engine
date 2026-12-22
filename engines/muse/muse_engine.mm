@@ -6777,6 +6777,27 @@ struct MuseEngine {
                 }
             }
 
+            // Requests admitted before the system prompt they share was captured (agents started together)
+            // pick the snapshot up here instead of prefilling the same tokens again.
+            for (int i = 0; i < (int)slots.size(); ++i) {
+                auto &s = slots[i];
+                const size_t n = sysSnapToks.size();
+                if (!s.active || !s.prefilling || n < 256u || s.prefillDone >= n || n >= s.promptToks.size()) continue;
+                if (!s.reqImgs.empty() && s.reqImgs[0].firstPos < n) continue;
+                if (!std::equal(sysSnapToks.begin(), sysSnapToks.end(), s.promptToks.begin())) continue;
+                const uint32_t had = s.prefillDone;
+                double bMs = restoreSystemPrefixSnapshot(i, (uint32_t)n);
+                s.historyToks = sysSnapToks;
+                s.historyImgs.clear();
+                s.pos = s.dflashPos = s.prefillDone = (uint32_t)n;
+                s.dflashKvValid = true;
+                s.preDecPos = 0u;
+                s.sysSnapTarget = 0u;
+                s.cachedPromptToks += (uint32_t)n - had;
+                totalCachedToks.fetch_add(n - had);
+                fprintf(stderr, "[Muse SysSnap] Slot %d attached to the shared system prompt while queued (%zu toks in %.2f ms)\n", i, n, bMs);
+            }
+
             // 2. Interleaved Shortest-Remaining-First Prefill Step (1 chunk = up to 256 tokens)
             int pfSlot = -1;
             size_t minRem = SIZE_MAX;

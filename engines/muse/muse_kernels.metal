@@ -3150,7 +3150,6 @@ kernel void k_muse_global_block_select(device const float* Q             [[buffe
     threadgroup float sLoArr[16], sHiArr[16];
     threadgroup uint  sCnt[16];
     threadgroup uint  sOut[128];
-    threadgroup atomic_uint sFound;
     if (lane == 0u) { sLoArr[sg] = loLocal; sHiArr[sg] = hiLocal; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3174,33 +3173,48 @@ kernel void k_muse_global_block_select(device const float* Q             [[buffe
     }
 
     // 4. Gather Sinks [0..3] + Top-92 Middle Blocks + Locals [localStart..totalBlocks-1]
-    if (tid == 0u) atomic_store_explicit(&sFound, 0u, memory_order_relaxed);
     if (tid < p.sinkBlocks) sOut[tid] = tid;
     if (tid < p.localBlocks) sOut[p.sinkBlocks + topK + tid] = localStart + tid;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 1: strictly > hi (guaranteed <= topK elements, never drops a top scorer!)
-    for (uint m = tid; m < nMid; m += 512u) {
-        if (scores[m] > hi) {
-            uint pos = atomic_fetch_add_explicit(&sFound, 1u, memory_order_relaxed);
-            if (pos < topK) sOut[p.sinkBlocks + pos] = p.sinkBlocks + m;
-        }
+    // Middle blocks: everything strictly above hi (fewer than topK by the search invariant), then the
+    // lowest-numbered blocks in the boundary band [lo .. hi] until topK are taken. Handing slots out with an
+    // atomic counter let GPU scheduling choose among boundary blocks, so output changed from run to run.
+    uint nAbove = 0u;
+    for (uint m = tid; m < nMid; m += 512u) nAbove += (scores[m] > hi) ? 1u : 0u;
+    nAbove = simd_sum(nAbove);
+    if (lane == 0u) sCnt[sg] = nAbove;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint totAbove = 0u;
+    for (uint s = 0u; s < 16u; ++s) totAbove += sCnt[s];
+    uint takeBand = (totAbove < topK) ? (topK - totAbove) : 0u;
+    uint outPos = 0u, bandSeen = 0u; // same on every thread
+    for (uint w = 0u; w < nMid; w += 512u) {
+        uint m = w + tid;
+        float sv = (m < nMid) ? scores[m] : -INFINITY;
+        uint isAbove = (m < nMid && sv > hi) ? 1u : 0u;
+        uint isBand  = (m < nMid && sv <= hi && sv >= lo) ? 1u : 0u;
+        uint packed  = isAbove | (isBand << 16u);
+        uint before  = simd_prefix_exclusive_sum(packed);
+        uint sgTot   = simd_sum(packed);
+        if (lane == 0u) sCnt[sg] = sgTot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint tot = 0u;
+        for (uint s = 0u; s < 16u; ++s) { if (s == sg) before += tot; tot += sCnt[s]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint bandBefore = bandSeen + (before >> 16u);
+        bool take = (isAbove != 0u) || (isBand != 0u && bandBefore < takeBand);
+        uint pos = outPos + (before & 0xffffu) + (min(bandBefore, takeBand) - min(bandSeen, takeBand));
+        if (take && pos < topK) sOut[p.sinkBlocks + pos] = p.sinkBlocks + m;
+        uint bandNext = bandSeen + (tot >> 16u);
+        outPos  += (tot & 0xffffu) + (min(bandNext, takeBand) - min(bandSeen, takeBand));
+        bandSeen = bandNext;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass 2: boundary [lo .. hi] fills remaining slots up to topK
-    for (uint m = tid; m < nMid; m += 512u) {
-        float sv = scores[m];
-        if (sv <= hi && sv >= lo) {
-            uint pos = atomic_fetch_add_explicit(&sFound, 1u, memory_order_relaxed);
-            if (pos < topK) sOut[p.sinkBlocks + pos] = p.sinkBlocks + m;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Pass 3: deterministic tie/safety fill if still < topK
+    // Safety fill if still < topK (cannot happen with finite scores: [lo ..] holds at least topK blocks)
     if (tid == 0u) {
-        uint f = min(atomic_load_explicit(&sFound, memory_order_relaxed), topK);
+        uint f = min(outPos, topK);
         uint cand = p.sinkBlocks;
         while (f < topK && cand < localStart) {
             bool dup = false;

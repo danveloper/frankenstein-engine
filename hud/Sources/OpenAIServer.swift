@@ -917,6 +917,29 @@ final class OpenAIServer: @unchecked Sendable {
             DispatchQueue.main.sync { self.bridge.state.resetStats() }
             sendJSONObj(fd, obj: ["status": "ok", "reset": true])
 
+        case ("GET", "/steer"), ("GET", "/v1/steer"):
+            let (ready, alpha, seed, model) = DispatchQueue.main.sync {
+                (self.bridge.state.steerReady, self.bridge.state.steerAlpha, self.bridge.state.thinkSeedEnabled, self.bridge.state.activeModel.rawValue)
+            }
+            sendJSONObj(fd, obj: ["steer_ready": ready, "steer_alpha": alpha, "think_seed": seed, "model": model])
+
+        case ("POST", "/steer"), ("POST", "/v1/steer"):
+            if let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any],
+               (obj["alpha"] != nil || obj["seed"] != nil) {
+                if let rawA = obj["alpha"] as? Double {
+                    self.bridge.setSteerAlpha(rawA)
+                }
+                if let rawS = obj["seed"] as? Bool {
+                    self.bridge.setThinkSeedEnabled(rawS)
+                }
+                let (ready, alpha, seed) = DispatchQueue.main.sync {
+                    (self.bridge.state.steerReady, self.bridge.state.steerAlpha, self.bridge.state.thinkSeedEnabled)
+                }
+                sendJSONObj(fd, obj: ["status": "ok", "steer_ready": ready, "steer_alpha": alpha, "think_seed": seed])
+            } else {
+                sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Expected JSON {\"alpha\": number, \"seed\": bool}"]])
+            }
+
         case ("GET", "/v1/models"), ("GET", "/models"):
             let now = Int(Date().timeIntervalSince1970)
             sendJSONObj(fd, obj: [

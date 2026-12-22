@@ -107,6 +107,8 @@ struct TelemetryPacket: Decodable, Sendable {
     let max_slots: Int?
     let cache_hit_pct: Double?
     let cached_tokens_total: UInt64?
+    let steer_ready: Bool?
+    let steer_alpha: Double?
     let slots: [SlotStatus]?
 }
 
@@ -125,6 +127,8 @@ struct ReadyPacket: Decodable, Sendable {
     let gpu_cores: Int?
     let tensor_ops: Bool?
     let amx: Bool?
+    let steer_ready: Bool?
+    let steer_alpha: Double?
 }
 
 @MainActor
@@ -160,6 +164,13 @@ final class FrankensteinState: ObservableObject {
     @Published var activeClient: String = "STANDBY"
     @Published var copiedEndpoint: Bool = false
     @Published var statsResetFlash: Bool = false
+    @Published var steerReady: Bool = false
+    @Published var steerAlpha: Double = 0.0
+    @Published var thinkSeedEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["FRANKENSTEIN_THINK_SEED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !(raw == "0" || raw == "false" || raw == "off" || raw == "none")
+    }()
 
     // Window UX
     @Published var alwaysOnTop: Bool = true
@@ -409,6 +420,8 @@ final class FrankensteinState: ObservableObject {
         memKvGb = r.mem_kv_gb
         ssdOffloadGb = r.ssd_offload_gb
         fpgaPeakTBitOps = max(fpgaPeakTBitOps, r.fpga_peak_tbitops)
+        steerReady = r.steer_ready ?? false
+        steerAlpha = r.steer_alpha ?? 0.0
     }
 
     func applyTelemetry(_ t: TelemetryPacket) {
@@ -518,6 +531,8 @@ final class FrankensteinState: ObservableObject {
             }
         }
         if let sl = t.slots, !sl.isEmpty { slots = sl }
+        if let sr = t.steer_ready { steerReady = sr }
+        if let sa = t.steer_alpha { steerAlpha = sa }
 
         if t.phase == "PREFILL" {
             push(&prefillHistory, t.prefill_tps)
@@ -587,6 +602,9 @@ final class FrankensteinState: ObservableObject {
             "max_slots": maxSlots,
             "cache_hit_pct": cacheHitPct,
             "cached_tokens_total": cachedTokensTotal,
+            "steer_ready": steerReady,
+            "steer_alpha": steerAlpha,
+            "think_seed": thinkSeedEnabled,
             "slots": slots.map { s -> [String: Any] in
                 [
                     "id": s.id,

@@ -356,6 +356,35 @@ def expand_image_pads(ids, per_image_counts):
     return out
 
 
+# Default on-manifold commitment seed injected right after <think> when GRIT SEED mode is active
+THINK_START_ID = 248068
+DEFAULT_THINK_SEED = (
+    "Commit to solving the full problem rigorously: check math, shapes, and code carefully, "
+    "never bail out to a simpler fallback, and finish reasoning cleanly before acting.\n"
+)
+
+
+def _resolve_think_seed(req_seed):
+    if isinstance(req_seed, str):
+        s = req_seed.strip()
+        if not s or s.lower() in ("0", "false", "off", "none"):
+            return ""
+        return req_seed if req_seed.endswith("\n") else (req_seed + "\n")
+    if isinstance(req_seed, bool):
+        if not req_seed:
+            return ""
+        env_custom = os.environ.get("FRANKENSTEIN_THINK_SEED", "").strip()
+        if env_custom and env_custom.lower() not in ("1", "true", "on", "0", "false", "off"):
+            return env_custom if env_custom.endswith("\n") else (env_custom + "\n")
+        return DEFAULT_THINK_SEED
+    env_val = os.environ.get("FRANKENSTEIN_THINK_SEED", "").strip()
+    if not env_val or env_val.lower() in ("0", "false", "off", "none"):
+        return ""
+    if env_val.lower() in ("1", "true", "on"):
+        return DEFAULT_THINK_SEED
+    return env_val if env_val.endswith("\n") else (env_val + "\n")
+
+
 def main():
     tk = load_tokenizer(WEIGHTS_DIR)
     adapter = TokAdapter(tk)
@@ -435,6 +464,12 @@ def main():
                     ids = tk.encode("".join(parts), allowed_special="all")
                 if per_image_counts:
                     ids = expand_image_pads(ids, per_image_counts)
+                seed_text = _resolve_think_seed(req.get("think_seed", None))
+                seed_toks_added = 0
+                if starts_in_think and seed_text and ids and ids[-1] == THINK_START_ID:
+                    seed_ids = tk.encode(seed_text, disallowed_special=())
+                    ids = list(ids) + seed_ids
+                    seed_toks_added = len(seed_ids)
                 out_file = req["out_file"]
                 with open(out_file, "wb") as bf:
                     bf.write(struct.pack(f"<{len(ids)}I", *ids))
@@ -449,6 +484,7 @@ def main():
                     "n_vis_tokens": sum(per_image_counts),
                     "starts_in_think": starts_in_think,
                     "reasoning_effort": reasoning_effort,
+                    "think_seed_tokens": seed_toks_added,
                 }
             elif op == "encode_raw":
                 ids = tk.encode(req.get("prompt", ""), allowed_special="all")

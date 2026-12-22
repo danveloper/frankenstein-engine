@@ -269,6 +269,7 @@ struct CyberpunkHUDView: View {
     let onSelectModel: (FrankensteinModel) -> Void
     let onDemoPulse: () -> Void
     let onResetStats: () -> Void
+    let onCycleGrit: () -> Void
     let onClose: () -> Void
 
     private var accent: Color { Cyber.phaseColor(state.phase) }
@@ -336,6 +337,15 @@ struct CyberpunkHUDView: View {
 
             Spacer(minLength: 2)
 
+            if state.activeModel == .qwen4 && state.isReady {
+                let hasVec = state.steerReady && state.steerAlpha >= 0.05
+                let on = hasVec || state.thinkSeedEnabled
+                let lbl = hasVec ? String(format: "GRIT +%.2g", state.steerAlpha) : (state.thinkSeedEnabled ? "GRIT SEED" : "GRIT OFF")
+                let col: Color = hasVec ? Cyber.laserOrange : (state.thinkSeedEnabled ? Cyber.emerald : Cyber.dimText)
+                cyberIconButton(label: lbl, active: on, color: col) {
+                    onCycleGrit()
+                }
+            }
             cyberIconButton(label: state.statsResetFlash ? "RST✓" : "↻RST", active: state.statsResetFlash, color: Cyber.emerald) {
                 onResetStats()
             }
@@ -552,6 +562,17 @@ struct CyberpunkHUDView: View {
                 ctxButton("128K", 131072)
                 ctxButton("256K", 262144)
                 ctxButton("1M",   1048576)
+            }
+
+            if state.activeModel == .qwen4 && state.isReady {
+                let hasVec = state.steerReady && state.steerAlpha >= 0.05
+                let on = hasVec || state.thinkSeedEnabled
+                let lbl = hasVec ? String(format: "GRIT +%.2g", state.steerAlpha) : (state.thinkSeedEnabled ? "GRIT SEED" : "GRIT OFF")
+                let col: Color = hasVec ? Cyber.laserOrange : (state.thinkSeedEnabled ? Cyber.emerald : Cyber.dimText)
+                cyberIconButton(label: lbl, active: on, color: col) {
+                    onCycleGrit()
+                }
+                .help("Qwen4 grit mode: OFF (stock) -> SEED (on-manifold <think> seed) -> +0.25 -> +0.45 (decaying L20-L27 steer, tau=150)")
             }
 
             cyberIconButton(label: "⚡PULSE", active: false, color: Cyber.amber) {
