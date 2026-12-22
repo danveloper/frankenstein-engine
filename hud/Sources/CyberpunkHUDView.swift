@@ -183,13 +183,13 @@ struct SegmentedBar: View {
 struct FabricCard: View {
     let title: String
     let subtitle: String
-    let utilPct: Double
+    let utilPct: Double?
     let primaryMetric: String
     let secondaryMetric: String
     let badge: String
     let accent: Color
 
-    private var isActive: Bool { utilPct >= 2.0 }
+    private var isActive: Bool { (utilPct ?? 0) >= 2.0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -216,7 +216,7 @@ struct FabricCard: View {
             }
 
             HStack(alignment: .firstTextBaseline) {
-                Text(String(format: "%3.0f%%", utilPct))
+                Text(utilPct.map { String(format: "%3.0f%%", $0) } ?? "—")
                     .font(.system(size: 19, weight: .heavy, design: .monospaced))
                     .foregroundColor(isActive ? accent : Cyber.dimText)
                     .monospacedDigit()
@@ -235,7 +235,7 @@ struct FabricCard: View {
                 }
             }
 
-            SegmentedBar(fraction: utilPct / 100.0, color: accent)
+            if let utilPct { SegmentedBar(fraction: utilPct / 100.0, color: accent) }
 
             Text(subtitle)
                 .font(.system(size: 8.5, weight: .medium, design: .monospaced))
@@ -328,7 +328,7 @@ struct CyberpunkHUDView: View {
             miniChip("GPU", String(format: "%2.0f%%", state.gpuUtil), Cyber.cyan)
             miniChip("ANE", String(format: "%2.0f%%", state.aneUtil), Cyber.magenta)
             miniChip("TMU", String(format: "%2.0f%%", state.tmuUtil), Cyber.amber)
-            miniChip("FPGA", state.fpgaTBitOps > 0.1 ? String(format: "%.1fT", state.fpgaTBitOps) : "RDY", Cyber.acidLime)
+            miniChip("FPGA", state.fpgaUtil == nil ? "—" : (state.fpgaTBitOps > 0.1 ? String(format: "%.1fT", state.fpgaTBitOps) : "RDY"), Cyber.acidLime)
             miniChip("PF", formatTps(state.prefillTps), Cyber.cyan)
             miniChip("DEC", String(format: "%.1f", state.decodeTps), state.phase == "FUSED" ? Cyber.magenta : Cyber.emerald)
             miniChip("MTP", String(format: "K%d %.1fx", state.mtpK, state.mtpTokPerStep), Cyber.amber)
@@ -424,7 +424,7 @@ struct CyberpunkHUDView: View {
                     subtitle: state.activeModel == .nemotron3
                         ? "Accelerate SharedExpert Prefill"
                         : (state.activeModel == .muse15
-                            ? (state.engineAmx ? "Raw FMA16 FFN+O_proj split + DFlash-2" : "Idle: GPU tensor ops outrun AMX here")
+                            ? (state.engineAmx ? "Raw FMA16 FFN+O_proj split" : "Raw AMX disabled")
                             : "Layer-1 PLE GEMM Double-Buf"),
                     utilPct: state.amxUtil,
                     primaryMetric: String(format: "%.0f GFLOPS", state.amxGflops),
@@ -442,17 +442,17 @@ struct CyberpunkHUDView: View {
                         ? "6L Global NoPE BVH • 1M Sparse"
                         : (state.activeModel == .muse15 ? "Quest AABB + Soft-FPGA Sparse 8K" : "4-Tree Ortho BVH • 1M Sparse QSA"),
                     utilPct: state.rtUtil,
-                    primaryMetric: state.rtRaysSec > 0 ? String(format: "%.1f MRays/s", state.rtRaysSec / 1e6) : "\(state.rtQueries) rays",
+                    primaryMetric: state.rtRaysSec > 0 ? String(format: "%.1f MRays/s", state.rtRaysSec / 1e6) : "\(state.rtQueries) \(state.rtUtil == nil ? "queries" : "rays")",
                     secondaryMetric: String(format: "%.1f MiB BVH • %u blks", state.rtBvhMb, state.rtBvhBlocks),
                     badge: "40×BVH",
                     accent: Cyber.violet
                 )
                 FabricCard(
                     title: "SOFT-FPGA bitop10",
-                    subtitle: "163,840 1-bit LUT2/cyc • Binary KV",
+                    subtitle: state.fpgaUtil == nil ? "Binary KV candidate scoring" : "163,840 1-bit LUT2/cyc • Binary KV",
                     utilPct: state.fpgaUtil,
-                    primaryMetric: String(format: "%.1f TBitOps/s", state.fpgaTBitOps > 0 ? state.fpgaTBitOps : state.fpgaPeakTBitOps),
-                    secondaryMetric: "\(formatBig(state.fpgaGates)) 1-bit gates",
+                    primaryMetric: state.fpgaUtil == nil ? "Rate unavailable" : String(format: "%.1f TBitOps/s", state.fpgaTBitOps > 0 ? state.fpgaTBitOps : state.fpgaPeakTBitOps),
+                    secondaryMetric: "\(formatBig(state.fpgaGates)) \(state.fpgaUtil == nil ? "est. gate ops" : "1-bit gates")",
                     badge: "SWAR32",
                     accent: Cyber.acidLime
                 )

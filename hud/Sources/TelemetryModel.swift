@@ -76,13 +76,13 @@ struct TelemetryPacket: Decodable, Sendable {
     let amx_util: Double
     let amx_calls: UInt64
     let amx_gflops: Double
-    let rt_util: Double
+    let rt_util: Double?
     let rt_queries: UInt64
-    let rt_rays_sec: Double
+    let rt_rays_sec: Double?
     let rt_bvh_mb: Double
     let rt_bvh_blocks: UInt32
-    let fpga_util: Double
-    let fpga_tbitops: Double
+    let fpga_util: Double?
+    let fpga_tbitops: Double?
     let fpga_gates: UInt64
     let prefill_tps: Double
     let prefill_raw_tps: Double?
@@ -213,13 +213,13 @@ final class FrankensteinState: ObservableObject {
     @Published var amxCalls: UInt64 = 0
     @Published var amxGflops: Double = 0
 
-    @Published var rtUtil: Double = 0
+    @Published var rtUtil: Double?
     @Published var rtQueries: UInt64 = 0
     @Published var rtRaysSec: Double = 0
     @Published var rtBvhMb: Double = 0
     @Published var rtBvhBlocks: UInt32 = 0
 
-    @Published var fpgaUtil: Double = 0
+    @Published var fpgaUtil: Double?
     @Published var fpgaTBitOps: Double = 0
     @Published var fpgaPeakTBitOps: Double = 0
     @Published var fpgaGates: UInt64 = 0
@@ -379,8 +379,8 @@ final class FrankensteinState: ObservableObject {
             aneUtil = 0; aneEvalsSec = 0; aneTflops = 0; aneJob = "STANDBY"
             tmuUtil = 0; tmuGops = 0
             amxUtil = 0; amxGflops = 0
-            rtUtil = 0; rtRaysSec = 0
-            fpgaUtil = 0; fpgaTBitOps = 0
+            rtUtil = nil; rtRaysSec = 0
+            fpgaUtil = nil; fpgaTBitOps = 0
             ssdReadsSec = 0; ssdWaitUs = 0
             lastPromptPreview = "Stats reset — awaiting OpenAI request from pi-dot-dev or curl..."
         }
@@ -461,13 +461,13 @@ final class FrankensteinState: ObservableObject {
 
         rtUtil = t.rt_util
         rtQueries = deltaU64(t.rt_queries, base: &baseRtQueries)
-        rtRaysSec = t.rt_rays_sec
+        rtRaysSec = t.rt_rays_sec ?? 0
         rtBvhMb = t.rt_bvh_mb
         rtBvhBlocks = t.rt_bvh_blocks
 
         fpgaUtil = t.fpga_util
-        fpgaTBitOps = t.fpga_tbitops
-        fpgaPeakTBitOps = max(fpgaPeakTBitOps, t.fpga_tbitops)
+        fpgaTBitOps = t.fpga_tbitops ?? 0
+        fpgaPeakTBitOps = max(fpgaPeakTBitOps, fpgaTBitOps)
         fpgaGates = deltaU64(t.fpga_gates, base: &baseFpgaGates)
 
         if t.phase == "PREFILL" || (t.prefill_tps > 0 && abs(t.prefill_tps - resetSnapshotPrefillTps) > 1e-4) {
@@ -576,11 +576,11 @@ final class FrankensteinState: ObservableObject {
             "tmu_gops": tmuGops,
             "amx_util": amxUtil,
             "amx_calls": amxCalls,
-            "rt_util": rtUtil,
+            "rt_util": rtUtil as Any? ?? NSNull(),
             "rt_queries": rtQueries,
             "rt_bvh_mb": rtBvhMb,
-            "fpga_util": fpgaUtil,
-            "fpga_tbitops": fpgaTBitOps,
+            "fpga_util": fpgaUtil as Any? ?? NSNull(),
+            "fpga_tbitops": fpgaUtil == nil ? NSNull() as Any : fpgaTBitOps,
             "fpga_gates": fpgaGates,
             "prefill_tps": prefillTps,
             "prefill_raw_tps": prefillRawTps,
@@ -652,8 +652,14 @@ final class FrankensteinState: ObservableObject {
             aneUtil *= 0.65; if aneUtil < 0.5 { aneUtil = 0; aneEvalsSec = 0; aneTflops = 0; aneJob = "STANDBY" }
             tmuUtil *= 0.65; if tmuUtil < 0.5 { tmuUtil = 0; tmuGops = 0 }
             amxUtil *= 0.65; if amxUtil < 0.5 { amxUtil = 0; amxGflops = 0 }
-            rtUtil  *= 0.65; if rtUtil  < 0.5 { rtUtil = 0; rtRaysSec = 0 }
-            fpgaUtil *= 0.65; if fpgaUtil < 0.5 { fpgaUtil = 0; fpgaTBitOps = 0 }
+            if let util = rtUtil {
+                rtUtil = util < 0.5 ? 0 : util * 0.65
+                if util < 0.5 { rtRaysSec = 0 }
+            }
+            if let util = fpgaUtil {
+                fpgaUtil = util < 0.5 ? 0 : util * 0.65
+                if util < 0.5 { fpgaTBitOps = 0 }
+            }
             ssdReadsSec *= 0.65; if ssdReadsSec < 1.0 { ssdReadsSec = 0 }
             if tickCount % 4 == 0 {
                 push(&gpuHistory, gpuUtil)
