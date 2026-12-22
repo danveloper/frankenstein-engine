@@ -149,7 +149,7 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 ```
 
 ### Vision Input (Muse Glimmer 1.5)
-Pass standard OpenAI `image_url` content parts (base64 data URI or URL):
+Pass inline base64 image data URLs in OpenAI `image_url` content parts:
 ```bash
 IMG_B64=$(base64 -i screenshot.png | tr -d '\n')
 curl http://127.0.0.1:8420/v1/chat/completions \
@@ -170,6 +170,8 @@ curl http://127.0.0.1:8420/v1/chat/completions \
 - `GET /v1/models` — Lists available models (`nemotron-cascade-3-frankenstein`, `muse-glimmer-1.5-frankenstein`, `muse-wonder-1.5-frankenstein`, `qwen4-35b-a3b-frankenstein`)
 - `GET /health` — Server and active engine readiness status
 - `POST /reset_stats` — Resets HUD telemetry counters and peak speedometers live (also wired to the HUD `↻RST` button)
+
+The HTTP server accepts native clients on the loopback address. HTTP image inputs use inline data. Local paths and remote URLs are available through the trusted tokenizer CLI, outside the HTTP API. To require a bearer token for native clients, set `FRANKENSTEIN_API_KEY` in the HUD process environment and use the same value in the client's `Authorization: Bearer …` header.
 
 ### Codex CLI
 

@@ -4,6 +4,7 @@ import Darwin
 final class OpenAIServer: @unchecked Sendable {
     private let port: UInt16
     private let bridge: EngineBridge
+    private let apiKey = ProcessInfo.processInfo.environment["FRANKENSTEIN_API_KEY"]
     private var listenFD: Int32 = -1
     private var running = false
     private let acceptQueue = DispatchQueue(label: "frankenstein.http.accept", qos: .userInteractive)
@@ -148,10 +149,19 @@ final class OpenAIServer: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if headers[k] != nil && ["host", "authorization", "content-length", "transfer-encoding"].contains(k) {
+                    sendJSONObj(fd, status: "400 Bad Request", obj: ["error": ["message": "Duplicate HTTP header."]])
+                    return nil
+                }
                 headers[k] = v
             }
         }
 
+        if let status = LocalHTTPPolicy.rejection(headers: headers, method: method, port: port, apiKey: apiKey) {
+            let message = status.hasPrefix("401") ? "A valid API key is required." : "Only native loopback clients are allowed."
+            sendJSONObj(fd, status: status, obj: ["error": ["message": message]])
+            return nil
+        }
         var bodyBuf = raw.subdata(in: hEnd..<raw.endIndex)
         if let te = headers["transfer-encoding"], te.lowercased().contains("chunked") {
             let decoded = readChunkedBody(fd: fd, initial: bodyBuf)
@@ -858,9 +868,6 @@ final class OpenAIServer: @unchecked Sendable {
         let hdr = "HTTP/1.1 \(status)\r\n"
             + "Content-Type: application/json; charset=utf-8\r\n"
             + "Content-Length: \(body.count)\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
-            + "Access-Control-Allow-Headers: *\r\n"
-            + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
             + "Connection: close\r\n\r\n"
         sendAll(fd, Data(hdr.utf8))
         sendAll(fd, body)
@@ -879,16 +886,6 @@ final class OpenAIServer: @unchecked Sendable {
     private func handleClient(_ fd: Int32) {
         defer { Darwin.close(fd) }
         guard let req = readRequest(fd) else { return }
-
-        if req.method == "OPTIONS" {
-            let hdr = "HTTP/1.1 204 No Content\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
-                + "Access-Control-Allow-Headers: *\r\n"
-                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                + "Connection: close\r\n\r\n"
-            sendAll(fd, Data(hdr.utf8))
-            return
-        }
 
         switch (req.method, req.path) {
         case ("GET", "/health"), ("GET", "/"):
@@ -913,7 +910,7 @@ final class OpenAIServer: @unchecked Sendable {
             let js = DispatchQueue.main.sync { self.bridge.state.telemetryJSON() }
             sendJSON(fd, json: js)
 
-        case ("POST", "/reset_stats"), ("GET", "/reset_stats"):
+        case ("POST", "/reset_stats"):
             DispatchQueue.main.sync { self.bridge.state.resetStats() }
             sendJSONObj(fd, obj: ["status": "ok", "reset": true])
 
@@ -1062,7 +1059,13 @@ final class OpenAIServer: @unchecked Sendable {
                                       responses: ResponsesRequest? = nil) {
         let model = (bodyObj["model"] as? String) ?? bridge.activeModel.rawValue
         let resolvedModel = FrankensteinModel.resolve(model)
-        let messages = bodyObj["messages"] ?? []
+        guard let messages = LocalHTTPPolicy.inlineImageMessages(bodyObj["messages"] ?? []) else {
+            sendJSONObj(fd, status: "400 Bad Request", obj: ["error": [
+                "message": "HTTP image inputs require inline base64 image data URLs.",
+                "type": "invalid_request_error"
+            ]])
+            return
+        }
         let tools = bodyObj["tools"]
         let stream = responses?.stream ?? (bodyObj["stream"] as? Bool) ?? false
         let emitDeltas = stream || responses != nil
@@ -1127,7 +1130,6 @@ final class OpenAIServer: @unchecked Sendable {
             let hdr = "HTTP/1.1 200 OK\r\n"
                 + "Content-Type: text/event-stream; charset=utf-8\r\n"
                 + "Cache-Control: no-cache\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
                 + "Connection: close\r\n\r\n"
             guard writer.write(Data(hdr.utf8)) else { return }
             if let responsesOutput {
@@ -1574,7 +1576,7 @@ final class OpenAIServer: @unchecked Sendable {
 
         let writer = StreamGuard(fd: fd, isSSE: stream)
         if stream {
-            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
             guard writer.write(Data(hdr.utf8)) else { return }
         }
         writer.startWatchdog { [bridge = self.bridge, reqId] in
