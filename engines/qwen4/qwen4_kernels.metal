@@ -2329,6 +2329,97 @@ kernel void k_moe_gate_up_swiglu_dedup(device const uchar* shard2       [[buffer
 }
 
 
+inline float4 mxfp4_gate_up_weights(uint word) {
+    return float4(E2M1_LUT[word & 15u], E2M1_LUT[(word >> 4u) & 15u],
+                  E2M1_LUT[(word >> 8u) & 15u], E2M1_LUT[(word >> 12u) & 15u]);
+}
+
+template <uint N>
+inline void moe_gate_up_shared_weights(device const packed_uint4* gWp,
+                                       device const packed_uint4* uWp,
+                                       device const uchar* gWs, device const uchar* uWs,
+                                       device const half* xF16, device half* midOut,
+                                       uint mask, uint row, uint lane) {
+    uint tokens[N];
+    for (uint t = 0; t < N; t++) {
+        tokens[t] = ctz(mask);
+        mask &= mask - 1u;
+    }
+    float gAcc[N] = {}, uAcc[N] = {};
+    for (uint block = lane; block < 64u; block += 32u) {
+        uint4 gp = uint4(gWp[block]), up = uint4(uWp[block]);
+        float gs = e8m0_to_f32(gWs[block]), us = e8m0_to_f32(uWs[block]);
+        float gb[N] = {}, ub[N] = {};
+        for (uint word = 0; word < 4u; word++) {
+            float4 ga = mxfp4_gate_up_weights(gp[word]), gz = mxfp4_gate_up_weights(gp[word] >> 16u);
+            float4 ua = mxfp4_gate_up_weights(up[word]), uz = mxfp4_gate_up_weights(up[word] >> 16u);
+            for (uint t = 0; t < N; t++) {
+                device const H4Pair* x = (device const H4Pair*)(xF16 + tokens[t] * 2048u);
+                H4Pair pair = x[block * 4u + word];
+                float4 a = float4(pair.a), z = float4(pair.b);
+                gb[t] += dot(ga, a) + dot(gz, z);
+                ub[t] += dot(ua, a) + dot(uz, z);
+            }
+        }
+        for (uint t = 0; t < N; t++) {
+            gAcc[t] += gb[t] * gs;
+            uAcc[t] += ub[t] * us;
+        }
+    }
+    for (uint t = 0; t < N; t++) {
+        float g = simd_sum(gAcc[t]), u = simd_sum(uAcc[t]);
+        if (lane == 0u) midOut[tokens[t] * 512u + row] = half(silu_f32(g) * u);
+    }
+}
+
+// Dequantize gate/up weights once per expert row, keeping each token's FP32 reduction independent.
+kernel void k_moe_gate_up_swiglu_dedup_reuse(device const uchar* shard2       [[buffer(0)]],
+                                       device const uchar* shard3       [[buffer(1)]],
+                                       device const ExpertDesc* table   [[buffer(2)]],
+                                       device const UniqExpert* uniqIn  [[buffer(3)]],
+                                       device const uint* numUniqIn     [[buffer(4)]],
+                                       device const half* xF16          [[buffer(5)]], // [B * 2048]
+                                       device half* midOut               [[buffer(6)]], // [33 * 4 * 512]
+                                       texture1d<half, access::read> lut [[texture(0)]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg   [[simdgroup_index_in_threadgroup]],
+                                       uint2 tg  [[threadgroup_position_in_grid]]) {
+    uint u = tg.y;
+    if (u >= numUniqIn[0]) return;
+    uint row = tg.x * 8u + sg;
+    if (row >= 512u) return;
+
+    UniqExpert ue = uniqIn[u];
+    ExpertDesc ed = table[ue.eid];
+    device const uchar* gBase = (ed.shardMask & 1u) ? shard3 : shard2;
+    device const uchar* uBase = (ed.shardMask & 2u) ? shard3 : shard2;
+    device const packed_uint4* gWp = (device const packed_uint4*)(gBase + ed.gatePackOff + (ulong)row * 1024ul);
+    device const packed_uint4* uWp = (device const packed_uint4*)(uBase + ed.upPackOff + (ulong)row * 1024ul);
+    device const uchar* gWs = gBase + ed.gateScaleOff + (ulong)row * 64ul;
+    device const uchar* uWs = uBase + ed.upScaleOff + (ulong)row * 64ul;
+    device half* out = midOut + u * 4u * 512u;
+
+    switch (popcount(ue.tokMask)) {
+        case 1: {
+            uint tok = ctz(ue.tokMask);
+            device const H4Pair* x = (device const H4Pair*)(xF16 + tok * 2048u);
+            float g = 0.0f, uAcc = 0.0f;
+            for (uint block = lane; block < 64u; block += 32u) {
+                device const H4Pair* xb = x + block * 4u;
+                g += mxfp4_block_dot_h1(uint4(gWp[block]), xb, lut) * e8m0_to_f32(gWs[block]);
+                uAcc += mxfp4_block_dot_h1(uint4(uWp[block]), xb, lut) * e8m0_to_f32(uWs[block]);
+            }
+            g = simd_sum(g); uAcc = simd_sum(uAcc);
+            if (lane == 0u) out[tok * 512u + row] = half(silu_f32(g) * uAcc);
+            break;
+        }
+        case 2: moe_gate_up_shared_weights<2>(gWp, uWp, gWs, uWs, xF16, out, ue.tokMask, row, lane); break;
+        case 3: moe_gate_up_shared_weights<3>(gWp, uWp, gWs, uWs, xF16, out, ue.tokMask, row, lane); break;
+        case 4: moe_gate_up_shared_weights<4>(gWp, uWp, gWs, uWs, xF16, out, ue.tokMask, row, lane); break;
+    }
+}
+
+
 // Deduplicated MoE Down + Weighted Sum + HC Inject, with the same FP32 dot for every token.
 kernel void k_moe_down_sum_hc_inject_dedup(device const uchar* shard2       [[buffer(0)]],
                                            device const uchar* shard3       [[buffer(1)]],

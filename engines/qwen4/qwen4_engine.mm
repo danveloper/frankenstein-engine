@@ -1925,7 +1925,9 @@ public:
         pQsaAttendB        = mk(@"k_qsa_attend_b");
         pRouterFusedB      = mk(@"k_router_gemv_fused_b");
         pRouterDedupB      = mk(@"k_router_softmax_topk_dedup_b");
-        pMoeGateUpDedup    = mk(@"k_moe_gate_up_swiglu_dedup");
+        const char *moeGateUp = getenv("FRANKENSTEIN_QWEN_MOE_GATEUP");
+        pMoeGateUpDedup = mk(moeGateUp && std::string_view(moeGateUp) == "reuse"
+                            ? @"k_moe_gate_up_swiglu_dedup_reuse" : @"k_moe_gate_up_swiglu_dedup");
         pMoeDownHcInjDedup = mk(@"k_moe_down_sum_hc_inject_dedup");
         pBf16GemvB         = mk(@"k_bf16_gemv_b");
         pBf16HcInjB        = mk(@"k_bf16_gemv_hc_inject_b");
