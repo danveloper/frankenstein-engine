@@ -512,6 +512,9 @@ final class EngineBridge: @unchecked Sendable {
                 "--chunk-size", "512"
             ]
         }
+        let env = ProcessInfo.processInfo.environment
+        if env["FRANKENSTEIN_NO_ANE"] == "1" { p.arguments?.append("--no-ane") }
+        if env["FRANKENSTEIN_NO_AMX"] == "1" { p.arguments?.append("--no-amx") }
         let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()

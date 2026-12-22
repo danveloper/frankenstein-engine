@@ -905,7 +905,7 @@ final class OpenAIServer: @unchecked Sendable {
                 "hw_chip": HardwareInfo.current.chip,
                 "hw_profile": profile,
                 "fabrics": HardwareInfo.current.fabrics(model: activeM, profile: profile,
-                                                        amx: amx,
+                                                        ane: aneM > 0, amx: amx,
                                                         tensorOps: activeM == .muse15 ? tops : false)
             ])
 

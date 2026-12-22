@@ -13167,6 +13167,7 @@ int main(int argc, char **argv) {
         int topK = 20;
         std::vector<uint32_t> promptIds;
 
+        bool disableAne = false, disableAmx = false;
         for (int i = 1; i < argc; i++) {
             std::string a = argv[i];
             if (a == "--weights" && i + 1 < argc) weightsDir = argv[++i];
@@ -13201,7 +13202,8 @@ int main(int argc, char **argv) {
                 }
             }
             else if (a == "--steer-all-tokens") steerAllTokensFlag = true;
-            else if (a == "--no-ane") useAne = false;
+            else if (a == "--no-ane") disableAne = true;
+            else if (a == "--no-amx") disableAmx = true;
             else if (a == "--frankenstein") { frankensteinFlag = true; useMtp = true; useAmx = true; useAne = true; useRtQsa = true; useRtIndexer = true; }
             else if (a == "--hw-profile" && i + 1 < argc) hwProfileName = argv[++i];
             else if (a == "--print-hw-profile") printHwProfile = true;
@@ -13275,7 +13277,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (promptIds.empty() && imgBinPath.empty() && capturePairsPath.empty() && !daemonFlag && !testBatch && !testChunk && !testMultiSlot && !benchRt && !bench1M && !benchGridFlag && loadCtxPath.empty()) {
-            std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx] [--ane] [--frankenstein] [--steer f.steer] [--steer-alpha 1.0] [--steer-layers 14-26] [--capture-steer pairs.bin acts.bin]\n";
+            std::cerr << "Usage: qwen4_engine --tokens 1,2,3 | --tokens-file f.txt | --load-ctx c.ctx [--save-ctx c.ctx] [--max-ctx 1048576] [--kv-quant fp16|q8|q4] [--chunk-size 256] [--rt-indexer] [--bench-rt-indexer] [--bench-1m-decode] [--max-tokens 128] [--fast-q8] [--fast-q4] [--mtp] [--mtp-k 2] [--amx|--no-amx] [--ane|--no-ane] [--frankenstein] [--steer f.steer] [--steer-alpha 1.0] [--steer-layers 14-26] [--capture-steer pairs.bin acts.bin]\n";
             return 1;
         }
         if (!capturePairsPath.empty()) {
@@ -13307,10 +13309,12 @@ int main(int argc, char **argv) {
         frank::logProfile(hwc, "Qwen4");
         if (!mtpKGiven) mtpK = std::max(1u, std::min(6u, hwc.profile.qwenMtpK));
         if (frankensteinFlag) {
-            // --frankenstein turns every fabric on; the profile can veto the ones that do not pay off on this chip.
+            // The profile can veto ANE and AMX when the preset is selected.
             if (!hwc.profile.qwenAne) useAne = false;
             if (!hwc.profile.qwenAmx) useAmx = false;
         }
+        if (disableAne) useAne = false;
+        if (disableAmx) useAmx = false;
         std::cerr << "[Qwen4 HW] fabrics: ANE=" << (useAne ? "on" : "off") << " AMX=" << (useAmx ? "on" : "off")
                   << " MTP-K=" << mtpK << (mtpKGiven ? " (cli)" : " (profile)") << "\n";
         Qwen4MetalEngine eng;

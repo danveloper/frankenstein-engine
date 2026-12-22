@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
@@ -49,6 +50,14 @@ class MaxContextArgumentTests(unittest.TestCase):
                 self.assertIn("Usage: qwen4_engine", result.stderr)
                 self.assertNotIn("Invalid --max-ctx:", result.stderr)
 
+
+    def test_fabric_opt_outs_override_the_preset_in_either_order(self):
+        opts = ("--no-ane", "--no-amx")
+        with tempfile.TemporaryDirectory() as weights:
+            for args in (("--frankenstein", *opts), (*opts, "--frankenstein")):
+                with self.subTest(args=args):
+                    result = self.run_engine("--weights", weights, "--tokens", "1", *args)
+                    self.assertIn("fabrics: ANE=off AMX=off", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
