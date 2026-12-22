@@ -257,6 +257,16 @@ inline std::string chipSlug(const std::string &chip) {
     return s;
 }
 
+// Raw AMX instructions have no public feature query. Keep them off on unknown chips.
+inline bool supportsRawAmx(const std::string &chip) {
+    const std::string slug = chipSlug(chip);
+    for (char gen = '1'; gen <= '5'; ++gen) {
+        const std::string family = std::string("m") + gen;
+        if (slug == family || slug.rfind(family + "-", 0) == 0) return true;
+    }
+    return false;
+}
+
 // ----------------------------------------------------------------------------
 // Knob table: one place that maps a knob name to a profile field. Used by the
 // FRANKENSTEIN_<KNOB> env overrides, the local calibrated profile file and

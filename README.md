@@ -2,7 +2,7 @@
 
 **A zero-framework, multi-fabric Apple Silicon LLM & VLM inference engine + always-on-top cyberpunk telemetry HUD.**
 
-Frankenstein Engine bypasses standard ML runtimes to drive **every compute fabric on an Apple Silicon SoC simultaneously** — Metal GPU `simdgroup_matrix`, Apple Neural Engine (ANE), undocumented raw `AMX_FMA16` CPU matrix coprocessor instructions, Texture Mapping Unit (TMU) hardware lookup tables, hardware Ray-Tracing BVH cores, SWAR-32 `bitop` soft-FPGA bit-slicing, and asynchronous NVMe SSD weight streaming — behind a single multi-agent OpenAI-compatible HTTP server (`http://127.0.0.1:8420/v1`).
+Frankenstein Engine runs Apple Silicon inference directly through Metal, Accelerate, and the Apple Neural Engine (ANE). In Muse's split prefill, Metal GPU, ANE, and raw AMX CPU matrix instructions can run concurrently. The available paths depend on the model, chip, hardware profile, and phase. All three engines share a multi-agent OpenAI-compatible HTTP server (`http://127.0.0.1:8420/v1`).
 
 ---
 
@@ -18,9 +18,9 @@ All three models can be **hot-swapped live** from the HUD pill bar or automatica
 
 ---
 
-## The Six Silicon Fabrics
+## Hardware and Execution Paths
 
-Frankenstein dispatches heterogeneous matrix slices across six distinct hardware units concurrently within each transformer layer:
+These paths combine dedicated compute units, GPU techniques, and SSD I/O. The model and layer determine which paths can overlap:
 
 1. **Metal GPU (`simdgroup_matrix`)** — Primary INT4 / MXFP4 / affine `oQ4e` GEMM (`packed_uchar4` alignment-safe + `simdgroup_load` transpose), fused register-resident FP32 Mamba-2 SSM recurrence scan, GPU CSR MoE bucketing + indirect tiled MoE GEMM, Split-K FlashDecoding, `BQ=8` Lazy-Rescale `log2` FlashAttention, 50-layer ViT-G/14 vision encoder, and DFlash-2 / MTP verification.
 2. **16-Core Apple Neural Engine (ANE)** — Direct private `AppleNeuralEngine.framework` (`_ANEInMemoryModel` / `IOSurface` zero-copy) execution:
@@ -246,7 +246,7 @@ frankenstein-engine/
 
 ## Experimental / Low-Level Caveats
 
-- **Private Apple APIs & Undocumented Instructions:** This engine intentionally uses private `AppleNeuralEngine.framework` selectors and undocumented Apple Silicon `AMX_FMA16` inline assembly (`0x00201000` opcode family) for research and maximum bare-metal utilization. Future macOS updates or different Apple Silicon generations may change AMX/ANE behavior — flags like `--no-ane`, `--no-static-ane`, `--no-amx`, and `--no-sparse-attn` are built into the engine binaries for safe fallback and benchmarking.
+- **Private Apple APIs & Undocumented Instructions:** The engines use private `AppleNeuralEngine.framework` selectors. Muse also uses undocumented `AMX_FMA16` inline assembly for split prefill and disables that path on unrecognized chip families. All three engine CLIs accept `--no-ane` and `--no-amx` to disable their optional ANE and AMX offload paths. The equivalent HUD overrides are `FRANKENSTEIN_NO_ANE=1` and `FRANKENSTEIN_NO_AMX=1`. Muse additionally exposes `--no-static-ane` and `--no-sparse-attn`. Apple Accelerate calls may still use hardware internally.
 - **No Cloud Telemetry:** Everything binds strictly to `127.0.0.1` and runs 100% locally.
 
 ---

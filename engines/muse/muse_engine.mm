@@ -1922,6 +1922,7 @@ struct MuseEngine {
         p.museAmxOprojDim = std::min((p.museAmxOprojDim / 64u) * 64u, MUSE_H - 1024u);
         // 1-step AMX needs both its FFN slice and the o_proj split; 2-step uses only its FFN slice.
         if (p.museAmxFfnDim == 0u || p.museAmxOprojDim == 0u) { p.museAmxFfnDim = 0u; p.museAmxOprojDim = 0u; }
+        if (!frank::supportsRawAmx(hw.hw.chip)) useAmx = false;
         if (p.museAmxFfnDim == 0u && p.museAmxFfnDim2S == 0u) useAmx = false;
         if (!p.museTwoStep) useTwoStep = false;
         amxFfn.configure(p.museAmxFfnDim, p.museAmxFfnDim2S, ane.staticFfnOff(), p.museAmxOprojDim, p.amxWorkers);
