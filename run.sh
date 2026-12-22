@@ -123,7 +123,7 @@ if [[ "$HEADLESS" -eq 1 ]]; then
 
     engine="$BUILD_DIR/${target}_engine"
     library="$BUILD_DIR/${target}_kernels.metallib"
-    if [[ ! -x "$engine" || ! -f "$library" ]]; then
+    if [[ ! -x "$engine" ]] || { [[ ! -f "$library" ]] && [[ "$target" != qwen4 || ! -f "$BUILD_DIR/qwen4_kernels.metal" ]]; }; then
         echo "Native $target artifacts missing in $BUILD_DIR — building first..."
         "$ROOT/scripts/build.sh" "$target"
     fi

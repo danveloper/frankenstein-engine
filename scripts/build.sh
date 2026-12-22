@@ -47,17 +47,30 @@ build_muse() {
 
 build_qwen4() {
     cyan "[2/4] Compiling Qwen4-35B-A3B Metal shaders + C++20/ObjC++ engine..."
-    check_metal
-    xcrun -sdk macosx metal -O3 -c "$ROOT/engines/qwen4/qwen4_kernels.metal" -o "$BUILD_DIR/qwen4_kernels.air"
-    xcrun -sdk macosx metallib "$BUILD_DIR/qwen4_kernels.air" -o "$BUILD_DIR/qwen4_kernels.metallib"
-    rm -f "$BUILD_DIR/qwen4_kernels.air"
+    local src_dir build_real
+    src_dir="$(cd "$ROOT/engines/qwen4" && pwd -P)"
+    build_real="$(cd "$BUILD_DIR" && pwd -P)"
+    local metal_log="$BUILD_DIR/qwen4_kernels.log"
+    if xcrun -sdk macosx metal -O3 -c "$ROOT/engines/qwen4/qwen4_kernels.metal" -o "$BUILD_DIR/qwen4_kernels.air" 2>"$metal_log" && \
+       xcrun -sdk macosx metallib "$BUILD_DIR/qwen4_kernels.air" -o "$BUILD_DIR/qwen4_kernels.metallib" 2>>"$metal_log"; then
+        rm -f "$BUILD_DIR/qwen4_kernels.air" "$metal_log"
+        if [[ "$build_real" != "$src_dir" ]]; then
+            rm -f "$BUILD_DIR/qwen4_kernels.metal"
+        fi
+    else
+        rm -f "$BUILD_DIR/qwen4_kernels.air" "$BUILD_DIR/qwen4_kernels.metallib"
+        echo "  ! Offline MetalToolchain unavailable (see $metal_log) — copying qwen4_kernels.metal for runtime Metal compilation"
+        if [[ "$build_real" != "$src_dir" ]]; then
+            cp "$ROOT/engines/qwen4/qwen4_kernels.metal" "$BUILD_DIR/qwen4_kernels.metal"
+        fi
+    fi
 
     clang++ -std=c++20 -O3 -fobjc-arc \
         "$ROOT/engines/qwen4/qwen4_engine.mm" \
         -o "$BUILD_DIR/qwen4_engine" \
         -framework Metal -framework Foundation -framework Accelerate -framework IOSurface -framework CoreML -framework IOKit
 
-    green "  ✓ Built $BUILD_DIR/qwen4_engine + qwen4_kernels.metallib"
+    green "  ✓ Built $BUILD_DIR/qwen4_engine + qwen4_kernels"
 }
 
 build_nemotron() {
