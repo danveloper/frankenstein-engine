@@ -9139,11 +9139,13 @@ public:
         KvSet kv[11];            // 10 QSA layers + MTP
         uint32_t capToks = 0;    // rows per head in kv[]
         uint64_t lastUsed = 0;
+        uint64_t lastRepeated = 0;
     };
     SysPrefix sysPrefixes[2];
     uint64_t sysSnapGen = 0;     // bumped on every capture
     uint64_t sysSnapTick = 0;
     bool useSharedPrefix = true; // FRANKENSTEIN_QWEN_SHARED_PREFIX=0 turns sharing off (same chunking, no reuse)
+    bool retainRepeatedSysPrefix = false;
     int boundSlotIdx = 0;
 
     // Layer-sliced T=1024 interleaved prefill + double-buffered SSD+2xAMX state!
@@ -9480,9 +9482,22 @@ public:
         for (auto &sp : sysPrefixes) {
             if (sp.snap.hasSnap && sp.snap.tokens == sl.tokens) { sp.lastUsed = ++sysSnapTick; return; }
         }
-        SysPrefix &sp = !sysPrefixes[0].snap.hasSnap ? sysPrefixes[0]
-                      : !sysPrefixes[1].snap.hasSnap ? sysPrefixes[1]
-                      : (sysPrefixes[0].lastUsed <= sysPrefixes[1].lastUsed ? sysPrefixes[0] : sysPrefixes[1]);
+        // Keep one-off sessions from immediately replacing a recently reused system prompt.
+        // Age entries by cache events so a formerly busy prompt cannot occupy an entry forever.
+        auto evictionPreference = [&](const SysPrefix &entry) {
+            if (!entry.snap.hasSnap) return 0;
+            constexpr uint64_t repeatWindow = 16;
+            const bool recentlyRepeated = retainRepeatedSysPrefix && entry.lastRepeated &&
+                                          sysSnapTick - entry.lastRepeated <= repeatWindow;
+            return recentlyRepeated ? 2 : 1;
+        };
+        auto &first = sysPrefixes[0];
+        auto &second = sysPrefixes[1];
+        const int firstPref = evictionPreference(first);
+        const int secondPref = evictionPreference(second);
+        SysPrefix &sp = firstPref < secondPref ||
+                        (firstPref == secondPref && first.lastUsed <= second.lastUsed) ? first : second;
+        sp.lastRepeated = 0;
         if (sp.snap.hyper0 == nil) allocSnapshotBuffers(sp.snap);
         sp.snap.hasSnap = false;
         if (sp.capToks < sl.pos || sp.capToks > 2u * sl.pos + 4096u) {
@@ -11703,6 +11718,10 @@ public:
     }
 
     void runDaemon(uint32_t defaultMtpK) {
+        if (const char *retain = getenv("FRANKENSTEIN_QWEN_RETAIN_SYSTEM_PREFIX"); retain && strcmp(retain, "1") == 0) {
+            retainRepeatedSysPrefix = true;
+            std::cerr << "[Qwen4 SysSnap] Retaining recently repeated system prefixes\n";
+        }
         // Test hook: FRANKENSTEIN_QWEN_FORCE_K=k (1..6) takes the MTP step with K = min(k, request K) whenever
         // the MTP head is in sync, instead of letting measured step times choose between B=1, copy and MTP
         // steps. Greedy output then no longer depends on timing, which is what kernel A/B checks need.
@@ -12164,6 +12183,7 @@ public:
                 // too: the KV rows below a snapshot never change while its slot runs on). Copied into a free slot.
                 const size_t sysEnd = findSystemPromptEnd(promptIds, reqImgSpans.empty() ? SIZE_MAX : reqImgSpans[0].firstTok);
                 SysPrefix *shSys = matchSysPrefix(promptIds, sysEnd);
+                if (shSys && retainRepeatedSysPrefix) shSys->lastRepeated = ++sysSnapTick;
                 if (shSys && shSys->snap.pos <= bestReuse) shSys = nullptr;
                 int shSlot = -1, shSnap = 1;
                 size_t shReuse = shSys ? (size_t)shSys->snap.pos : bestReuse;
