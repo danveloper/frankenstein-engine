@@ -381,7 +381,8 @@ inline std::string knobValue(const HwProfile &p, const KnobDef &k) {
 // hands a larger share of the FFN to AMX (the ANE share is fixed-size tiles).
 inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     HwProfile p = base;
-    p.name = "generic-" + chipSlug(h.chip);
+    const std::string chip = chipSlug(h.chip);
+    p.name = "generic-" + chip;
     p.description = h.chip + " (derived from " + base.name + ", untuned)";
     p.gpuCoresHint = h.gpuCores ? h.gpuCores : base.gpuCoresHint;
     double r = (double)p.gpuCoresHint / (double)std::max(1u, base.gpuCoresHint);
@@ -396,7 +397,8 @@ inline HwProfile derivedProfile(const HwInfo &h, const HwProfile &base) {
     p.museFusedSpec = false; // fused multi-slot speculation was only measured on M5 Pro
     p.nemWideGemv = false;
     p.nemWideMoe  = false;
-    p.qwenAluGemv = false; // likewise the Qwen4 ALU-dequant decode GEMVs
+    p.qwenAluGemv = (chip == "m5-max" && h.gpuCores == 40u) ||
+                    (chip == "m3-max" && h.gpuCores == 30u);
     p.nemWideLargeB = false;
     return p;
 }

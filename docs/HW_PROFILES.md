@@ -86,8 +86,10 @@ FP16 weight copies.
 
 Running the `m3-max` profile reproduces the upstream code path exactly: on an M5 Pro, forcing it
 gives bit-identical Muse logits to the unmodified upstream build, and the same Nemotron token IDs.
-Derived (untuned) profiles keep the Nemotron knobs, `QWEN_ALU_GEMV`, `MUSE_WIDE_BF16` and
-`MUSE_FUSED_SPEC` off.
+Derived profiles keep the Nemotron knobs, `MUSE_WIDE_BF16`, and `MUSE_FUSED_SPEC` off.
+The 40-core M5 Max and 30-core M3 Max enable `QWEN_ALU_GEMV` after the startup
+self-test. The other derived profiles keep it off. Set `FRANKENSTEIN_QWEN_ALU_GEMV=0`
+to use the stock decode GEMVs for a run.
 
 ## M5-specific: Metal 4 tensor ops (GPU Neural Accelerators)
 
