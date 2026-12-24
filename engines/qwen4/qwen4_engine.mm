@@ -9141,7 +9141,7 @@ public:
         uint64_t lastUsed = 0;
         uint64_t lastRepeated = 0;
     };
-    SysPrefix sysPrefixes[2];
+    std::vector<SysPrefix> sysPrefixes = std::vector<SysPrefix>(2);
     uint64_t sysSnapGen = 0;     // bumped on every capture
     uint64_t sysSnapTick = 0;
     bool useSharedPrefix = true; // FRANKENSTEIN_QWEN_SHARED_PREFIX=0 turns sharing off (same chunking, no reuse)
@@ -9491,12 +9491,11 @@ public:
                                           sysSnapTick - entry.lastRepeated <= repeatWindow;
             return recentlyRepeated ? 2 : 1;
         };
-        auto &first = sysPrefixes[0];
-        auto &second = sysPrefixes[1];
-        const int firstPref = evictionPreference(first);
-        const int secondPref = evictionPreference(second);
-        SysPrefix &sp = firstPref < secondPref ||
-                        (firstPref == secondPref && first.lastUsed <= second.lastUsed) ? first : second;
+        SysPrefix &sp = *std::min_element(sysPrefixes.begin(), sysPrefixes.end(),
+            [&](const SysPrefix &a, const SysPrefix &b) {
+                const int pa = evictionPreference(a), pb = evictionPreference(b);
+                return pa != pb ? pa < pb : a.lastUsed < b.lastUsed;
+            });
         sp.lastRepeated = 0;
         if (sp.snap.hyper0 == nil) allocSnapshotBuffers(sp.snap);
         sp.snap.hasSnap = false;
@@ -9516,6 +9515,9 @@ public:
         double ms = copyKvPrefix(src, maxSeq, sp.kv, sp.capToks, sl.pos);
         sp.lastUsed = ++sysSnapTick;
         sysSnapGen++;
+        if (getenv("FRANKENSTEIN_QWEN_RAM_PREFIX_ENTRIES")) {
+            std::cerr << "[Qwen4 SysSnap] Metal bytes after capture " << dev.currentAllocatedSize << "\n";
+        }
         std::cerr << "[Qwen4 SysSnap] Captured " << sl.pos << "-token system prompt from slot " << idx << " in "
                   << std::fixed << std::setprecision(2) << ms << " ms\n";
     }
@@ -11718,6 +11720,11 @@ public:
     }
 
     void runDaemon(uint32_t defaultMtpK) {
+        if (const char *entries = getenv("FRANKENSTEIN_QWEN_RAM_PREFIX_ENTRIES")) {
+            sysPrefixes.resize((size_t)std::clamp(atoi(entries), 2, 8));
+            std::cerr << "[Qwen4 SysSnap] RAM entries " << sysPrefixes.size()
+                      << ", Metal bytes at configuration " << dev.currentAllocatedSize << "\n";
+        }
         if (const char *retain = getenv("FRANKENSTEIN_QWEN_RETAIN_SYSTEM_PREFIX"); retain && strcmp(retain, "1") == 0) {
             retainRepeatedSysPrefix = true;
             std::cerr << "[Qwen4 SysSnap] Retaining recently repeated system prefixes\n";
