@@ -46,6 +46,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -1960,6 +1961,7 @@ struct MuseEngine {
     uint64_t modelFingerprint = 0;
     uint32_t lastDiskSavedPos = 0;
     uint64_t lastDiskSavedHash = 0;
+    std::future<bool> diskKvWrite;
 
     // ------------------------------------------------------------------------
     // Tensor-op prefill FlashAttention (muse_tensor_kernels.metal): one kernel per cache type,
@@ -5781,23 +5783,36 @@ struct MuseEngine {
         uint32_t maxGlobBlocksUsed;
     };
 
+    static uint64_t diskKvHash(const MuseSlot &s) {
+        uint64_t hash = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) { hash ^= v; hash *= 1099511628211ULL; };
+        for (uint32_t i = 0; i < s.pos; ++i) mix(s.historyToks[i]);
+        for (const auto &img : s.historyImgs) {
+            mix(img.hash);
+            mix(img.nToks);
+            mix(img.firstPos);
+            mix(img.lastPos);
+        }
+        mix(s.dflashKvValid);
+        return hash;
+    }
+
     bool saveSlotToDisk(int slotId) {
         if (!useDiskCache || slotId < 0 || slotId >= (int)slots.size()) return false;
         const auto &s = slots[slotId];
         if (s.pos < 2048u || s.historyToks.size() < s.pos) return false;
-        uint64_t snapHash = 14695981039346656037ULL;
-        auto mix = [&](uint64_t v) { snapHash ^= v; snapHash *= 1099511628211ULL; };
-        mix(s.pos); mix(s.historyImgs.size());
-        mix(s.historyToks[0]); mix(s.historyToks[s.pos / 2u]); mix(s.historyToks[s.pos - 1u]);
-        if (s.pos == lastDiskSavedPos && snapHash == lastDiskSavedHash) return true;
 
-        std::string dir = getDiskCacheDir();
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        std::string dstPath = dir + "/muse_kv_v1.bin";
-        std::string tmpPath = dstPath + ".tmp." + std::to_string((int)getpid());
-        FILE *fp = fopen(tmpPath.c_str(), "wb");
-        if (!fp) return false;
+        // Bound staging memory to one snapshot. A busy writer keeps its current
+        // copy, and graceful shutdown retries with the longest remaining prefix.
+        if (diskKvWrite.valid()) {
+            if (diskKvWrite.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+            if (!diskKvWrite.get()) {
+                lastDiskSavedPos = 0;
+                fprintf(stderr, "[Muse DiskKV] Background snapshot write failed\n");
+            }
+        }
+        uint64_t snapHash = diskKvHash(s);
+        if (s.pos == lastDiskSavedPos && snapHash == lastDiskSavedHash) return true;
 
         double t0 = nowMs();
         uint32_t pos = s.pos;
@@ -5813,63 +5828,120 @@ struct MuseEngine {
         size_t bbBytes      = (size_t)nBlks * MUSE_HKV * MUSE_HD * 4ULL;
         size_t signBytes    = (size_t)pos * 32ULL;
         size_t dfSlotBytes  = (size_t)MUSE_SWA_STRIDE * DF_HKV * MUSE_HD * 2ULL;
-        size_t stageBytes   = std::max({swaSlotBytes, gpBytes, gmBytes, bbBytes, signBytes, dfSlotBytes});
-        id<MTLBuffer> stage = [device newBufferWithLength:stageBytes options:MTLResourceStorageModeShared];
-        if (!stage) { fclose(fp); unlink(tmpPath.c_str()); return false; }
-
-        bool ok = (fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
-        if (ok) ok = (fwrite(s.historyToks.data(), 4ULL, pos, fp) == pos);
-        if (ok && !s.historyImgs.empty()) ok = (fwrite(s.historyImgs.data(), sizeof(ImgSpan), s.historyImgs.size(), fp) == s.historyImgs.size());
-
-        auto blitAndWrite = [&](id<MTLBuffer> src, size_t srcOff, size_t len) -> bool {
-            if (!ok || len == 0) return ok;
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-                [bl copyFromBuffer:src sourceOffset:srcOff toBuffer:stage destinationOffset:0 size:len];
-                [bl endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-            }
-            ok = (fwrite(stage.contents, 1, len, fp) == len);
-            return ok;
+        size_t stageBytes = 2 * MUSE_N_SWA * swaSlotBytes
+                          + MUSE_N_GLOBAL * (2 * gpBytes + 2 * gmBytes + bbBytes)
+                          + signBytes + (hasDFlash ? 2 * DF_NL * dfSlotBytes : 0);
+        struct KvSlice { id<MTLBuffer> src; size_t offset; size_t bytes; };
+        std::vector<KvSlice> slices;
+        auto copy = [&](id<MTLBuffer> src, size_t srcOff, size_t len) {
+            slices.push_back({src, srcOff, len});
         };
-
         size_t swaOff = (size_t)slotId * swaSlotBytes;
-        for (uint32_t i = 0; i < MUSE_N_SWA && ok; ++i) {
-            blitAndWrite(kSwa[i], swaOff, swaSlotBytes);
-            blitAndWrite(vSwa[i], swaOff, swaSlotBytes);
+        for (uint32_t i = 0; i < MUSE_N_SWA; ++i) {
+            copy(kSwa[i], swaOff, swaSlotBytes);
+            copy(vSwa[i], swaOff, swaSlotBytes);
         }
         size_t gpOff = (size_t)slotId * maxCtx * MUSE_HKV * 64ULL;
         size_t gmOff = (size_t)slotId * maxCtx * MUSE_HKV * 16ULL;
         size_t bbOff = (size_t)slotId * maxGlobBlocks * MUSE_HKV * MUSE_HD * 4ULL;
-        for (uint32_t i = 0; i < MUSE_N_GLOBAL && ok; ++i) {
-            blitAndWrite(kGlobPack[i], gpOff, gpBytes);
-            blitAndWrite(vGlobPack[i], gpOff, gpBytes);
-            blitAndWrite(kGlobMeta[i], gmOff, gmBytes);
-            blitAndWrite(vGlobMeta[i], gmOff, gmBytes);
-            blitAndWrite(kGlobBBox[i], bbOff, bbBytes);
+        for (uint32_t i = 0; i < MUSE_N_GLOBAL; ++i) {
+            copy(kGlobPack[i], gpOff, gpBytes);
+            copy(vGlobPack[i], gpOff, gpBytes);
+            copy(kGlobMeta[i], gmOff, gmBytes);
+            copy(vGlobMeta[i], gmOff, gmBytes);
+            copy(kGlobBBox[i], bbOff, bbBytes);
         }
-        if (ok) blitAndWrite(bFpgaSignBits, (size_t)slotId * maxCtx * 32ULL, signBytes);
-        if (hasDFlash && ok) {
+        copy(bFpgaSignBits, (size_t)slotId * maxCtx * 32ULL, signBytes);
+        if (hasDFlash) {
             size_t dfOff = (size_t)slotId * dfSlotBytes;
-            for (uint32_t i = 0; i < DF_NL && ok; ++i) {
-                blitAndWrite(kDfSwa[i], dfOff, dfSlotBytes);
-                blitAndWrite(vDfSwa[i], dfOff, dfSlotBytes);
+            for (uint32_t i = 0; i < DF_NL; ++i) {
+                copy(kDfSwa[i], dfOff, dfSlotBytes);
+                copy(vDfSwa[i], dfOff, dfSlotBytes);
             }
         }
+        auto write = [hdr, stageBytes, t0, dir = getDiskCacheDir(),
+                      toks = std::vector<uint32_t>(s.historyToks.begin(), s.historyToks.begin() + pos),
+                      imgs = s.historyImgs](auto writeKv) {
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            std::string dstPath = dir + "/muse_kv_v1.bin";
+            std::string tmpPath = dstPath + ".tmp." + std::to_string((int)getpid());
+            FILE *fp = fopen(tmpPath.c_str(), "wb");
+            if (!fp) return false;
+            bool ok = fwrite(&hdr, sizeof(hdr), 1, fp) == 1
+                   && fwrite(toks.data(), sizeof(toks[0]), toks.size(), fp) == toks.size()
+                   && (imgs.empty() || fwrite(imgs.data(), sizeof(imgs[0]), imgs.size(), fp) == imgs.size())
+                   && writeKv(fp);
+            size_t totalBytes = sizeof(hdr) + toks.size() * sizeof(toks[0])
+                              + imgs.size() * sizeof(imgs[0]) + stageBytes;
+            if (fclose(fp) != 0) ok = false;
+            if (ok && rename(tmpPath.c_str(), dstPath.c_str()) == 0) {
+                fprintf(stderr, "[Muse DiskKV] Saved %u-tok prefix (%zu imgs, %.1f MiB) to SSD in %.0f ms\n",
+                        hdr.pos, imgs.size(), (double)totalBytes / (1024.0 * 1024.0), nowMs() - t0);
+                return true;
+            }
+            unlink(tmpPath.c_str());
+            return false;
+        };
 
-        size_t totalBytes = (size_t)ftell(fp);
-        fclose(fp);
-        if (ok && rename(tmpPath.c_str(), dstPath.c_str()) == 0) {
-            lastDiskSavedPos = pos;
-            lastDiskSavedHash = snapHash;
-            fprintf(stderr, "[Muse DiskKV] Saved %u-tok prefix (%zu imgs, %.1f MiB) to SSD in %.0f ms\n",
-                    pos, s.historyImgs.size(), (double)totalBytes / (1024.0 * 1024.0), nowMs() - t0);
-            return true;
+        // Use the old small staging buffer for large contexts or if the full allocation fails.
+        constexpr size_t maxBackgroundBytes = 512ULL * 1024 * 1024;
+        id<MTLBuffer> stage = stageBytes <= maxBackgroundBytes
+            ? [device newBufferWithLength:stageBytes options:MTLResourceStorageModeShared] : nil;
+        if (stage) {
+            @autoreleasepool {
+                // Submit on the inference queue before the slot can be reused, then hand off
+                // only the immutable copy. Disk I/O can overlap subsequent inference.
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                if (!bl) return false;
+                size_t stageOff = 0;
+                for (const auto &slice : slices) {
+                    [bl copyFromBuffer:slice.src sourceOffset:slice.offset
+                              toBuffer:stage destinationOffset:stageOff size:slice.bytes];
+                    stageOff += slice.bytes;
+                }
+                [bl endEncoding];
+                [cb commit];
+                auto finish = [cb, stage, stageBytes, write = std::move(write)] {
+                    @autoreleasepool {
+                        [cb waitUntilCompleted];
+                        return cb.status == MTLCommandBufferStatusCompleted &&
+                               write([&](FILE *fp) { return fwrite(stage.contents, 1, stageBytes, fp) == stageBytes; });
+                    }
+                };
+                try {
+                    diskKvWrite = std::async(std::launch::async, finish);
+                    fprintf(stderr, "[Muse DiskKV] Queued %u-tok prefix in %.2f ms\n", pos, nowMs() - t0);
+                } catch (const std::system_error &) {
+                    if (!finish()) return false;
+                }
+            }
+        } else {
+            size_t scratchBytes = std::max({swaSlotBytes, gpBytes, gmBytes, bbBytes, signBytes, dfSlotBytes});
+            id<MTLBuffer> scratch = [device newBufferWithLength:scratchBytes options:MTLResourceStorageModeShared];
+            if (!scratch || !write([&](FILE *fp) {
+                for (const auto &slice : slices) {
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [queue commandBuffer];
+                        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                        if (!bl) return false;
+                        [bl copyFromBuffer:slice.src sourceOffset:slice.offset
+                                  toBuffer:scratch destinationOffset:0 size:slice.bytes];
+                        [bl endEncoding];
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        if (cb.status != MTLCommandBufferStatusCompleted ||
+                            fwrite(scratch.contents, 1, slice.bytes, fp) != slice.bytes) return false;
+                    }
+                }
+                return true;
+            })) return false;
         }
-        unlink(tmpPath.c_str());
-        return false;
+
+        lastDiskSavedPos = pos;
+        lastDiskSavedHash = snapHash;
+        return true;
     }
 
     bool loadSlotFromDisk(int dstSlot) {
@@ -5884,6 +5956,7 @@ struct MuseEngine {
             hdr.magic != 0x46524B56u || hdr.version != 1u ||
             hdr.modelFingerprint != modelFingerprint ||
             hdr.pos == 0u || hdr.pos > maxCtx || hdr.nHistToks != hdr.pos ||
+            hdr.nHistImgs > hdr.pos || hdr.dflashKvValid > 1u ||
             hdr.hasDFlashFlag != (hasDFlash ? 1u : 0u)) {
             fclose(fp);
             return false;
@@ -5918,8 +5991,9 @@ struct MuseEngine {
                 [bl endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                ok = cb.status == MTLCommandBufferStatusCompleted;
             }
-            return true;
+            return ok;
         };
 
         size_t swaOff = (size_t)dstSlot * swaSlotBytes;
@@ -5961,11 +6035,7 @@ struct MuseEngine {
         s.clientTag = "SSD-WARM";
         s.lastUsedSeq = ++lruClock;
         lastDiskSavedPos = pos;
-        uint64_t snapHash = 14695981039346656037ULL;
-        auto mix = [&](uint64_t v) { snapHash ^= v; snapHash *= 1099511628211ULL; };
-        mix(s.pos); mix(s.historyImgs.size());
-        mix(s.historyToks[0]); mix(s.historyToks[s.pos / 2u]); mix(s.historyToks[s.pos - 1u]);
-        lastDiskSavedHash = snapHash;
+        lastDiskSavedHash = diskKvHash(s);
 
         fprintf(stderr, "[Muse DiskKV] Restored %u-tok prefix (%zu imgs, %.1f MiB) from SSD into Slot %d in %.0f ms!\n",
                 pos, s.historyImgs.size(), (double)totalBytes / (1024.0 * 1024.0), dstSlot, nowMs() - t0);
@@ -6894,7 +6964,11 @@ struct MuseEngine {
                     bestSlot = i;
                 }
             }
+            if (diskKvWrite.valid()) diskKvWrite.wait();
             if (bestSlot >= 0) saveSlotToDisk(bestSlot);
+            if (diskKvWrite.valid() && !diskKvWrite.get()) {
+                fprintf(stderr, "[Muse DiskKV] Final snapshot write failed\n");
+            }
         }
 
         if (reader.joinable()) reader.join();
